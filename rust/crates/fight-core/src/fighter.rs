@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::contracts::{
     FighterDef, FighterState, FighterStateKind, FighterStepping, Fixed, GameEvent, GameEventKind,
-    GameSnapshot, Hitbox, MatchRules, MoveDef, MoveFrameBoxes, MoveInputKind, PlayerSlot,
-    Projectile, ProjectileImpact, ProjectileSpawn, Vec2,
+    GameSnapshot, GuardLevel, Hitbox, MatchRules, MoveDef, MoveFrameBoxes, MoveInputKind,
+    PlayerSlot, Projectile, ProjectileImpact, ProjectileSpawn, Vec2,
 };
 
 pub struct FighterConstants;
@@ -589,7 +589,14 @@ impl ThrowLogic {
         defender.momentum_x = 0;
     }
 
-    /// A normal throw that meets another normal throw is broken; command grabs cannot be.
+    /// Every grab except the normal throw is a command grab.
+    pub fn is_command_grab(move_def: &MoveDef) -> bool {
+        move_def.guard_level == GuardLevel::ThrowAttack
+            && move_def.input_kind != MoveInputKind::ThrowMove
+    }
+
+    /// A normal throw that meets another normal throw is broken, even one still starting up. Command
+    /// grabs only break against a command grab landing on the same tick, which the resolver decides.
     pub fn breaks(move_def: &MoveDef, defender: &FighterState, defender_def: &FighterDef) -> bool {
         move_def.input_kind == MoveInputKind::ThrowMove
             && matches!(

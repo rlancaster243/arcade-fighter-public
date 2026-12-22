@@ -860,6 +860,14 @@ impl CollisionResolving for CollisionResolver {
                     && h.move_def.guard_level != GuardLevel::ThrowAttack
             })
         });
+        // Whose command grab lands this tick. Known before any grab is applied, so that two grabs
+        // meeting are settled by what they are and not by which player is resolved first.
+        let command_grabs = PlayerSlot::ALL.map(|slot| {
+            !struck[slot.index()]
+                && pending
+                    .iter()
+                    .any(|h| h.attacker == slot && ThrowLogic::is_command_grab(&h.move_def))
+        });
         for hit in &pending {
             if hit.move_def.guard_level == GuardLevel::ThrowAttack {
                 let thrower = &snapshot.fighters[hit.attacker.index()];
@@ -867,10 +875,17 @@ impl CollisionResolving for CollisionResolver {
                     continue;
                 }
                 let defender = &snapshot.fighters[hit.defender.index()];
-                let broken = self
-                    .context
-                    .def(hit.defender, snapshot)
-                    .is_some_and(|def| ThrowLogic::breaks(&hit.move_def, defender, def));
+                let meets_command_grab = command_grabs[hit.defender.index()];
+                let broken = if ThrowLogic::is_command_grab(&hit.move_def) {
+                    meets_command_grab
+                } else if meets_command_grab {
+                    // A command grab beats a normal throw.
+                    continue;
+                } else {
+                    self.context
+                        .def(hit.defender, snapshot)
+                        .is_some_and(|def| ThrowLogic::breaks(&hit.move_def, defender, def))
+                };
                 if broken {
                     let away = (thrower.position.x.raw - defender.position.x.raw).signum();
                     let away = if away == 0 { -1 } else { away };

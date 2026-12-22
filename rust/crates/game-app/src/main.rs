@@ -260,7 +260,12 @@ fn step_fixed_sim(
     let events = active.sfx_inbox.drain();
     let master_vol = (menu.0.preferences.sfx_volume_percent as f32 / 100.0).clamp(0.0, 1.0);
     for event in &events {
-        if let Some(clip_id) = clip_id_for_event(event, &active.snapshot, Some(&active.move_meta)) {
+        if let Some(clip_id) = clip_id_for_event(
+            event,
+            &active.snapshot,
+            Some(&active.move_meta),
+            active.builder.definitions(),
+        ) {
             sfx_bank.play_clip(&mut commands, clip_id, master_vol, audio_unlock.unlocked);
         }
     }

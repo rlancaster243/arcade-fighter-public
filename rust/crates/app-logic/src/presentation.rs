@@ -592,6 +592,11 @@ impl RenderSnapshotBuilder {
         self
     }
 
+    /// The frame data given to [`Self::with_definitions`], for feedback decided outside the builder.
+    pub const fn definitions(&self) -> &BTreeMap<String, FighterDef> {
+        &self.motion.definitions
+    }
+
     pub fn build(&mut self, snapshot: &GameSnapshot, stage_id: &str, dt: f64) -> RenderSnapshot {
         let fx_tick = self.fx_clock.advance(snapshot.tick, dt);
         self.inbox.receive(snapshot);

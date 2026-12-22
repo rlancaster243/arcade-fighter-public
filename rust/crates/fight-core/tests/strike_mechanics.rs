@@ -1062,6 +1062,75 @@ fn simultaneous_throws_break_and_strikes_beat_throws() {
     assert_eq!((bout.p1().kind, bout.p2().kind), (Kind::Hitstun, Kind::AttackActive));
 }
 
+/// Starts both moves so that they reach their first active tick together, then plays that tick.
+fn clash(p1: (&FighterDef, &MoveDef), p2: (&FighterDef, &MoveDef)) -> Bout {
+    let mut bout = Bout::new(p1.0, p2.0, 44);
+    for (f, m) in bout.snap.fighters.iter_mut().zip([p1.1, p2.1]) {
+        FighterStateMachine::begin_attack(f, m);
+        f.state_tick = m.startup - 1;
+    }
+    bout.wait(1);
+    bout
+}
+
+/// Returns where both fighters end up.
+fn assert_grabs_broke(bout: &mut Bout, what: &str) -> [i32; 2] {
+    assert_eq!((bout.p1().kind, bout.p2().kind), (Kind::BlockstunStand, Kind::BlockstunStand), "{what}");
+    assert_eq!(bout.p1().timer, bout.p2().timer, "{what}: one side recovers first");
+    bout.wait(30);
+    assert!(bout.events.is_empty(), "{what}: {:?}", bout.events);
+    let (x1, x2) = (bout.p1().position.x.raw, bout.p2().position.x.raw);
+    assert!(x2 - x1 > 80 * PX, "{what}: no shove");
+    [x1, x2]
+}
+
+#[test]
+fn command_grabs_that_meet_break_whichever_slot_they_are_in() {
+    let bruno = load("bruno");
+    let [bellows, anvil] =
+        ["sp_bellows", "super_anvil"].map(|id| bruno.moves.iter().find(|m| m.id == id).unwrap());
+    for (p1, p2) in [(bellows, bellows), (anvil, anvil), (bellows, anvil)] {
+        let what = format!("{} against {}", p1.id, p2.id);
+        let [x1, x2] = assert_grabs_broke(&mut clash((&bruno, p1), (&bruno, p2)), &what);
+        let swapped = assert_grabs_broke(&mut clash((&bruno, p2), (&bruno, p1)), &what);
+        // Separating bodies by an odd distance rounds by one sub-pixel unit.
+        let mirrored = (swapped[0] + x2).abs() <= 1 && (swapped[1] + x1).abs() <= 1;
+        assert!(mirrored, "{what}: {:?} became {swapped:?} with the slots swapped", [x1, x2]);
+    }
+    // The same with real inputs.
+    let mut bout = Bout::mirror("bruno", 44);
+    for (p1, p2, buttons) in [(2, 2, 0), (3, 1, 0), (6, 4, LK)] {
+        bout.step(pad(p1, buttons), pad(p2, buttons));
+    }
+    assert_eq!([bout.p1(), bout.p2()].map(|f| f.active_move_id.as_str()), ["sp_bellows"; 2]);
+    bout.until(NEUTRAL, NEUTRAL, "break", |s| s.fighters[0].kind == Kind::BlockstunStand);
+    assert_grabs_broke(&mut bout, "sp_bellows mirror");
+}
+
+#[test]
+fn a_command_grab_beats_a_normal_throw_from_either_slot() {
+    let bruno = load("bruno");
+    for id in SHIPPED_FIGHTER_IDS {
+        let other = load(id);
+        let throw = other.moves.iter().find(|m| m.input_kind == MoveInputKind::ThrowMove).unwrap();
+        for grab_id in ["sp_bellows", "super_anvil"] {
+            let grab = bruno.moves.iter().find(|m| m.id == grab_id).unwrap();
+            for grabber in [0, 1] {
+                let (command, normal) = ((&bruno, grab), (&other, throw));
+                let bout =
+                    if grabber == 0 { clash(command, normal) } else { clash(normal, command) };
+                let what = format!("{grab_id} in slot {grabber} against {id}");
+                let [winner, loser] = [grabber, 1 - grabber].map(|i| &bout.snap.fighters[i]);
+                assert_eq!((winner.kind, loser.kind), (Kind::Throwing, Kind::BeingThrown), "{what}");
+                assert_eq!(winner.health, bruno.health, "{what}");
+                assert_eq!(loser.health, other.health - grab.damage, "{what}");
+                let expected = [(GameEventKind::ThrowHit, grab_id.to_string(), grab.damage)];
+                assert_eq!(bout.events, expected, "{what}");
+            }
+        }
+    }
+}
+
 /// Grabs are unblockable and do not scale, so one that caught the last tick of hitstun would be an
 /// inescapable combo. The defender always gets one tick to jump away first.
 #[test]

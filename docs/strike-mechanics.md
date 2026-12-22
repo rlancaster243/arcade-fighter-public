@@ -40,7 +40,10 @@ How attacks move, connect and link together in `fight-core`. Constants live in `
   drops by 2 ticks per attack, which ends every link loop.
 - **Corner**: pushback the wall leaves over goes to the attacker.
 - **Knockdown** and getup are untouchable. Guard is available from the first tick after getup or blockstun.
-- **Trades**: two strikes both land; a strike beats a throw; two normal throws break.
+- **Trades**: two strikes both land; a strike beats a throw or command grab. When two grabs connect on the
+  same tick, a command grab (special or super) beats a normal throw, and equals break: normal against normal,
+  or any command grab against any other. A break deals no damage and shoves both fighters apart. A normal
+  throw also breaks against one still starting up; a command grab does not. Player slot never matters.
 
 ## Showing it
 
