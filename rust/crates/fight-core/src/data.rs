@@ -25,6 +25,10 @@ pub enum FighterLoadError {
     MissingSpriteName(String),
     #[error("unblockable non-throw: {0}")]
     UnblockableNonThrow(String),
+    #[error("overhead without mid guard: {0}")]
+    OverheadNonMid(String),
+    #[error("overhead on a projectile move: {0}")]
+    OverheadProjectile(String),
     #[error("empty game plan")]
     EmptyGamePlan,
     #[error("invalid guard: {0}")]
@@ -179,6 +183,7 @@ pub struct MoveJSON {
     pub hitstop: i32,
     #[serde(rename = "guard")]
     pub guard_kind: String,
+    pub overhead: Option<bool>,
     pub unblockable: Option<bool>,
     pub armor_hits: Option<i32>,
     pub projectile: Option<ProjectileJSON>,
@@ -306,6 +311,14 @@ impl FighterValidator {
             if unblockable && guard_level != GuardLevel::ThrowAttack {
                 return Err(FighterLoadError::UnblockableNonThrow(move_json.id.clone()));
             }
+            let overhead = move_json.overhead.unwrap_or(false);
+            if overhead && guard_level != GuardLevel::Mid {
+                return Err(FighterLoadError::OverheadNonMid(move_json.id.clone()));
+            }
+            // Projectiles always hit as a plain mid, so the flag would be silently ignored.
+            if overhead && move_json.projectile.is_some() {
+                return Err(FighterLoadError::OverheadProjectile(move_json.id.clone()));
+            }
             let armor_hits = move_json.armor_hits.unwrap_or(0);
             if armor_hits < 0 {
                 return Err(FighterLoadError::NegativeArmorHits(move_json.id.clone()));
@@ -359,6 +372,7 @@ impl FighterValidator {
                 meter_gain: move_json.meter_gain,
                 hitstop: move_json.hitstop,
                 guard_level,
+                overhead,
                 unblockable,
                 armor_hits,
                 projectile,

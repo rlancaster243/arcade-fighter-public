@@ -282,6 +282,9 @@ pub struct MoveDef {
     pub meter_gain: i32,
     pub hitstop: i32,
     pub guard_level: GuardLevel,
+    /// Only valid with [`GuardLevel::Mid`]: beats a crouching guard, so it must be blocked standing.
+    /// Unlike [`GuardLevel::High`], it does not whiff over crouching defenders.
+    pub overhead: bool,
     pub unblockable: bool,
     pub armor_hits: i32,
     pub projectile: Option<ProjectileSpawn>,

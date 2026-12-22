@@ -3,7 +3,7 @@
   "id": "vance",
   "displayName": "Vance Reyes",
   "archetype": "polearm duelist",
-  "gamePlan": "Polearm duelist. Glaive normals out-range the rest of the roster but start slower up close. Crescent Reave (236+P) is a wide sweeping arc, LP quick and HP a two-hit follow-through. Vaulting Lance (236+K) plants the haft and vaults into a descending thrust that clears low attacks. Horizon Cleaver (236236+P) is a four-hit full-reach glaive storm.",
+  "gamePlan": "Polearm duelist. The glaive jab, heavy punch and heavy kick each strike from farther away than any other fighter's same button but start slower up close; the light kick is a short-range check. Crescent Reave (236+P) is a wide sweeping arc, LP quick and HP a two-hit follow-through. Vaulting Lance (236+K) plants the haft and vaults into a descending thrust that clears low attacks. Horizon Cleaver (236236+P) is a four-hit full-reach glaive storm.",
   "health": 1020,
   "walkForward": 384,
   "walkBack": 448,
@@ -1399,23 +1399,15 @@
       "velocities": [
         {
           "x": 768,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 768,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 768,
-          "y": -1536
-        },
-        {
-          "x": 768,
-          "y": -1536
-        },
-        {
-          "x": 768,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 768,
@@ -1423,23 +1415,31 @@
         },
         {
           "x": 768,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 768,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 768,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 768,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 768,
-          "y": 1536
+          "y": 3584
+        },
+        {
+          "x": 768,
+          "y": 3584
+        },
+        {
+          "x": 768,
+          "y": 3584
         },
         {
           "x": 0,

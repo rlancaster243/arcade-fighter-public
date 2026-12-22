@@ -329,3 +329,42 @@ fn every_shipped_pairing_is_deterministic_and_stays_in_bounds() {
         }
     }
 }
+
+/// Gloamfall performed with real inputs against a defender holding one direction throughout.
+#[test]
+fn gloamfall_beats_held_crouch_but_not_held_back() {
+    use fight_core::GameEventKind::{Chip, Hit};
+    let (vesper, kestrel) = (load("vesper"), load("kestrel"));
+    for button in [Button::LightPunch, Button::HeavyPunch] {
+        // P2 faces left, so Right is back and DownRight is down-back.
+        for (held, expected) in [
+            (Direction::Down, Hit),
+            (Direction::DownRight, Hit),
+            (Direction::Neutral, Hit),
+            (Direction::Right, Chip),
+        ] {
+            let (mut sim, mut snap) = roster_match(&vesper, &kestrel, 1);
+            snap.fighters[0].position.x = Fixed::from_pixels(-30);
+            snap.fighters[1].position.x = Fixed::from_pixels(30);
+            let mut contact = None;
+            for tick in 0..30 {
+                let mut p1 = InputFrame::new(
+                    match tick {
+                        0 => Direction::Down,
+                        1 => Direction::DownRight,
+                        2 => Direction::Right,
+                        _ => Direction::Neutral,
+                    },
+                    0,
+                );
+                p1.set(button, tick == 2);
+                sim.step(&[p1, InputFrame::new(held, 0)], &mut snap);
+                if let Some(e) = snap.events.first() {
+                    contact = Some(e.kind);
+                    break;
+                }
+            }
+            assert_eq!(contact, Some(expected), "{button:?} vs {held:?}");
+        }
+    }
+}

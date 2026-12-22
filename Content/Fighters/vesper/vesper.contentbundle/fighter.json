@@ -3,7 +3,7 @@
   "id": "vesper",
   "displayName": "Vesper Nyx",
   "archetype": "mix-up trickster",
-  "gamePlan": "Mix-up trickster. Gloamfall (236+P) is a hopping strike from above that must be blocked standing and sails over low attacks. Undertow Reap (236+K) is a low sweep that must be blocked crouching. Hollow Step (214+K) is a brief vanish, LK forward and HK back, with short recovery. Midnight Masquerade (236236+K) is a six-hit flurry of illusions.",
+  "gamePlan": "Mix-up trickster. Gloamfall (236+P) is an overhead: a hop that sails over low attacks into a strike that hits crouchers and must be blocked standing. Undertow Reap (236+K) is a low sweep that must be blocked crouching. Hollow Step (214+K) is a brief vanish, LK forward and HK back, with short recovery. Midnight Masquerade (236236+K) is a six-hit flurry of illusions.",
   "health": 920,
   "walkForward": 576,
   "walkBack": 704,
@@ -804,24 +804,21 @@
       "pushbackBlock": 2,
       "meterGain": 110,
       "hitstop": 8,
-      "guard": "high",
+      "guard": "mid",
+      "overhead": true,
       "unblockable": false,
       "velocities": [
         {
           "x": 640,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 640,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 640,
-          "y": -1536
-        },
-        {
-          "x": 640,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 640,
@@ -829,19 +826,23 @@
         },
         {
           "x": 640,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 640,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 640,
-          "y": 1536
+          "y": 3584
         },
         {
           "x": 640,
-          "y": 1536
+          "y": 3584
+        },
+        {
+          "x": 640,
+          "y": 3584
         },
         {
           "x": 0,
@@ -993,28 +994,21 @@
       "pushbackBlock": 2,
       "meterGain": 120,
       "hitstop": 9,
-      "guard": "high",
+      "guard": "mid",
+      "overhead": true,
       "unblockable": false,
       "velocities": [
         {
           "x": 832,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 832,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 832,
-          "y": -1536
-        },
-        {
-          "x": 832,
-          "y": -1536
-        },
-        {
-          "x": 832,
-          "y": -1536
+          "y": -3584
         },
         {
           "x": 832,
@@ -1026,23 +1020,31 @@
         },
         {
           "x": 832,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 832,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 832,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 832,
-          "y": 1536
+          "y": 0
         },
         {
           "x": 832,
-          "y": 1536
+          "y": 3584
+        },
+        {
+          "x": 832,
+          "y": 3584
+        },
+        {
+          "x": 832,
+          "y": 3584
         },
         {
           "x": 0,

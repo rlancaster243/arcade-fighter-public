@@ -40,6 +40,15 @@ pub struct FighterTotal {
     pub win_rate: f64,
 }
 
+/// A non-mirror pairing one side never took anything from: 100% for `winner`, 0% for `loser`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DegenerateMatchup {
+    pub winner: String,
+    pub loser: String,
+    pub matches: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatrixReport {
@@ -57,6 +66,8 @@ pub struct MatrixReport {
     pub cells: Vec<MatrixCell>,
     /// Non-mirror matches only.
     pub totals: Vec<FighterTotal>,
+    /// Only meaningful over enough seeds: a one-seed run flags most pairings by chance.
+    pub degenerate_matchups: Vec<DegenerateMatchup>,
 }
 
 fn rate(wins: i32, losses: i32, draws: i32) -> f64 {
@@ -65,6 +76,18 @@ fn rate(wins: i32, losses: i32, draws: i32) -> f64 {
         return 0.5;
     }
     (f64::from(wins) + f64::from(draws) * 0.5) / f64::from(n)
+}
+
+fn degenerate_matchups(cells: &[MatrixCell]) -> Vec<DegenerateMatchup> {
+    cells
+        .iter()
+        .filter(|c| c.fighter != c.opponent && c.wins > 0 && c.losses == 0 && c.draws == 0)
+        .map(|c| DegenerateMatchup {
+            winner: c.fighter.clone(),
+            loser: c.opponent.clone(),
+            matches: c.wins,
+        })
+        .collect()
 }
 
 pub fn run(config: &MatrixConfig, repo_root: &Path) -> Result<MatrixReport, RosterMatchError> {
@@ -141,6 +164,7 @@ pub fn run(config: &MatrixConfig, repo_root: &Path) -> Result<MatrixReport, Rost
         tick_limit: config.tick_limit,
         matches_run,
         incomplete_matches,
+        degenerate_matchups: degenerate_matchups(&cells),
         cells,
         totals,
     })
@@ -165,16 +189,24 @@ pub fn format_table(report: &MatrixReport) -> String {
         out.push_str(&format!("{:>9.1}\n", total.win_rate * 100.0));
     }
     out.push_str(&format!(
-        "{} matches, {} incomplete, 0 invariant violations\n",
-        report.matches_run, report.incomplete_matches
+        "{} matches, {} incomplete, 0 invariant violations, {} degenerate matchups\n",
+        report.matches_run,
+        report.incomplete_matches,
+        report.degenerate_matchups.len()
     ));
+    for d in &report.degenerate_matchups {
+        out.push_str(&format!(
+            "DEGENERATE: {} won all {} matches against {}\n",
+            d.winner, d.matches, d.loser
+        ));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fight_core::ContentPaths;
+    use fight_core::{ContentPaths, SHIPPED_FIGHTER_IDS};
 
     fn config(fighters: &[&str]) -> MatrixConfig {
         MatrixConfig {
@@ -221,8 +253,86 @@ mod tests {
         assert_eq!(run(&config, &root).expect("second run"), report);
 
         let table = format_table(&report);
-        assert_eq!(table.lines().count(), 6, "{table}");
+        assert_eq!(
+            table.lines().count(),
+            6 + report.degenerate_matchups.len(),
+            "{table}"
+        );
         assert!(table.contains("16 matches, 0 incomplete"), "{table}");
+    }
+
+    /// Plays `a` vs `b` on seeds 1..=20 from both sides (40 matches), stopping as soon as both have
+    /// taken something. Stopping early cannot change the verdict: a rate that has left 0% and 100%
+    /// never returns to either.
+    fn is_degenerate(a: &str, b: &str) -> bool {
+        const SEEDS: u64 = 20;
+        let root = ContentPaths::repo_root();
+        let (mut a_scored, mut b_scored) = (false, false);
+        for seed in 1..=SEEDS {
+            let report = run(
+                &MatrixConfig {
+                    seed_start: seed,
+                    seed_end: seed,
+                    ..config(&[a, b])
+                },
+                &root,
+            )
+            .expect("matrix run");
+            assert_eq!(report.incomplete_matches, 0, "{a} vs {b} seed {seed}");
+            let cell = &report.cells[1];
+            assert_eq!((cell.fighter.as_str(), cell.opponent.as_str()), (a, b));
+            a_scored |= cell.wins + cell.draws > 0;
+            b_scored |= cell.losses + cell.draws > 0;
+            if a_scored && b_scored {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn no_shipped_matchup_is_all_or_nothing() {
+        let degenerate: Vec<String> = std::thread::scope(|scope| {
+            let mut pairs = Vec::new();
+            for (i, a) in SHIPPED_FIGHTER_IDS.into_iter().enumerate() {
+                for b in &SHIPPED_FIGHTER_IDS[i + 1..] {
+                    pairs.push((a, *b, scope.spawn(move || is_degenerate(a, b))));
+                }
+            }
+            pairs
+                .into_iter()
+                .filter_map(|(a, b, h)| h.join().unwrap().then(|| format!("{a} vs {b}")))
+                .collect()
+        });
+        assert!(degenerate.is_empty(), "0%/100% matchups: {degenerate:?}");
+    }
+
+    #[test]
+    fn degenerate_matchups_flag_only_non_mirror_shutouts() {
+        let cell = |fighter: &str, opponent: &str, wins, losses, draws| MatrixCell {
+            fighter: fighter.into(),
+            opponent: opponent.into(),
+            wins,
+            losses,
+            draws,
+            win_rate: rate(wins, losses, draws),
+        };
+        let cells = [
+            cell("a", "a", 4, 0, 0),
+            cell("a", "b", 4, 0, 0),
+            cell("b", "a", 0, 4, 0),
+            cell("a", "c", 3, 0, 1),
+            cell("b", "c", 3, 1, 0),
+            cell("c", "d", 0, 0, 0),
+        ];
+        assert_eq!(
+            degenerate_matchups(&cells),
+            [DegenerateMatchup {
+                winner: "a".into(),
+                loser: "b".into(),
+                matches: 4
+            }]
+        );
     }
 
     #[test]
