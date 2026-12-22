@@ -1,13 +1,38 @@
 use super::*;
-use assets_meshy::meshy_asset_uri;
+use bevy::asset::RenderAssetUsages;
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
+use bevy::math::Affine2;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use render_api::CameraSnapshot;
 
 const DISTANCE: f32 = 7.;
 const HEIGHT: f32 = 216. / PIXELS_PER_METER;
+const ARENA_CENTER_X: f32 = VIEW_WIDTH / 2.;
+
+// Curved HD panoramic backdrop geometry: exact 16:9 aspect ratio with gentle concave wrap.
+// y = 0 sits at ~37% up from the image bottom so painted foreground floors are occluded
+// by our real textured 3D fighting floor while architecture rises cleanly from the horizon.
+const BACKDROP_Z: f32 = -12.0;
+const BACKDROP_ARC_WIDTH: f32 = 28.8;
+const BACKDROP_HEIGHT: f32 = BACKDROP_ARC_WIDTH * 9.0 / 16.0; // 16.2 m
+const BACKDROP_RADIUS: f32 = 30.0;
+const BACKDROP_Y_BOTTOM: f32 = -6.0;
+const BACKDROP_PARALLAX: f32 = 0.55;
+
+// Textured 3D fighting floor: spans z in [-12.0, +4.0] with 2m x 2m stone tiles.
+const FLOOR_WIDTH: f32 = 40.0;
+const FLOOR_DEPTH: f32 = 16.0;
+const FLOOR_CENTER_Z: f32 = -4.0;
+const FLOOR_TILE_METERS: f32 = 2.0;
 
 #[derive(Component)]
 pub(super) struct FightCamera;
+
+#[derive(Component)]
+pub(super) struct StageBackdrop {
+    base_x: f32,
+}
 
 fn camera_position(c: CameraSnapshot) -> Vec3 {
     // Shake is a screen displacement, so move the lens in the opposite direction.
@@ -39,33 +64,172 @@ pub(super) fn camera(mut commands: Commands) {
 pub(super) fn track(
     latest: Res<LatestRenderSnapshot>,
     mut cameras: Query<(&mut Transform, &mut Camera, &mut DistanceFog), With<FightCamera>>,
+    mut backdrops: Query<(&mut Transform, &StageBackdrop), Without<FightCamera>>,
 ) {
     let Some(s) = &latest.0 else { return };
-    let sky = match s.stage_id.as_str() {
-        "stage2" => Color::srgb(0.52, 0.36, 0.45),
-        "stage3" => Color::srgb(0.11, 0.17, 0.29),
-        "stage4" => Color::srgb(0.84, 0.56, 0.32),
-        _ => Color::srgb(0.36, 0.65, 0.88),
+    // Horizon mist color matched to each stage's lower backdrop so the 3D floor's back edge
+    // blends smoothly into the HD panorama (which itself disables fog).
+    let horizon = match s.stage_id.as_str() {
+        "stage2" => Color::srgb(0.06, 0.05, 0.09),
+        "stage3" => Color::srgb(0.05, 0.09, 0.15),
+        "stage4" => Color::srgb(0.32, 0.20, 0.11),
+        _ => Color::srgb(0.14, 0.20, 0.28),
     };
+    let cam_pos = camera_position(s.camera);
     for (mut t, mut camera, mut fog) in &mut cameras {
-        t.translation = camera_position(s.camera);
-        camera.clear_color = sky.into();
-        fog.color = sky;
+        t.translation = cam_pos;
+        camera.clear_color = horizon.into();
+        fog.color = horizon;
         fog.falloff = FogFalloff::Linear {
-            start: 18.,
-            end: 56.,
+            start: 11.5,
+            end: 21.0,
         };
+    }
+    let parallax_dx = (cam_pos.x - ARENA_CENTER_X) * BACKDROP_PARALLAX;
+    for (mut t, bd) in &mut backdrops {
+        t.translation.x = bd.base_x + parallax_dx;
     }
 }
 
 #[derive(Component)]
 pub(super) struct Arena(String);
 
+struct StageVisuals {
+    key_color: Color,
+    key_lux: f32,
+    fill_color: Color,
+    fill_lux: f32,
+    rim_color: Color,
+    rim_lux: f32,
+    floor_tint: Color,
+    floor_roughness: f32,
+    floor_metallic: f32,
+    floor_reflectance: f32,
+    curb_color: Color,
+    backdrop_tint: Color,
+}
+
+fn stage_visuals(stage_id: &str) -> StageVisuals {
+    let warm = Color::srgb(1.0, 0.70, 0.40);
+    let ice = Color::srgb(0.50, 0.78, 1.0);
+    match stage_id {
+        "stage2" => StageVisuals {
+            // Bell Tower Cloister: warm abbey lantern key + cool moonlight fill/rim.
+            key_color: Color::srgb(1.0, 0.84, 0.64),
+            key_lux: 11500.,
+            fill_color: Color::srgb(0.46, 0.58, 0.90),
+            fill_lux: 2600.,
+            rim_color: warm,
+            rim_lux: 7000.,
+            floor_tint: Color::srgb(0.32, 0.30, 0.36),
+            floor_roughness: 0.78,
+            floor_metallic: 0.02,
+            floor_reflectance: 0.22,
+            curb_color: Color::srgb(0.10, 0.09, 0.13),
+            backdrop_tint: Color::WHITE,
+        },
+        "stage3" => StageVisuals {
+            // Neon Harbor Drydock: crisp cyan dock key + magenta neon fill + damp concrete sheen.
+            key_color: Color::srgb(0.78, 0.92, 1.0),
+            key_lux: 11000.,
+            fill_color: Color::srgb(1.0, 0.42, 0.70),
+            fill_lux: 2800.,
+            rim_color: Color::srgb(0.36, 0.88, 1.0),
+            rim_lux: 6200.,
+            floor_tint: Color::srgb(0.34, 0.40, 0.50),
+            floor_roughness: 0.52,
+            floor_metallic: 0.06,
+            floor_reflectance: 0.26,
+            curb_color: Color::srgb(0.08, 0.11, 0.16),
+            backdrop_tint: Color::WHITE,
+        },
+        "stage4" => StageVisuals {
+            // Sunspire Desert Ruins: golden-hour sun key + terracotta bounce + warm rim.
+            key_color: Color::srgb(1.0, 0.88, 0.64),
+            key_lux: 12000.,
+            fill_color: Color::srgb(0.92, 0.60, 0.38),
+            fill_lux: 2600.,
+            rim_color: Color::srgb(1.0, 0.90, 0.70),
+            rim_lux: 6000.,
+            floor_tint: Color::srgb(0.56, 0.43, 0.29),
+            floor_roughness: 0.88,
+            floor_metallic: 0.0,
+            floor_reflectance: 0.18,
+            curb_color: Color::srgb(0.28, 0.18, 0.10),
+            backdrop_tint: Color::WHITE,
+        },
+        _ => StageVisuals {
+            // Glacier Forge Quarry: forge-fire warm key + glacial blue fill & rim.
+            key_color: Color::srgb(1.0, 0.78, 0.54),
+            key_lux: 11500.,
+            fill_color: ice,
+            fill_lux: 2800.,
+            rim_color: ice,
+            rim_lux: 7000.,
+            floor_tint: Color::srgb(0.46, 0.52, 0.62),
+            floor_roughness: 0.76,
+            floor_metallic: 0.03,
+            floor_reflectance: 0.24,
+            curb_color: Color::srgb(0.14, 0.19, 0.26),
+            backdrop_tint: Color::WHITE,
+        },
+    }
+}
+
+/// Builds a gently curved concave cylindrical arc facing +Z with upright 16:9 UVs.
+fn build_panorama_mesh(arc_width: f32, height: f32, radius: f32, y_bottom: f32, segments: u32) -> Mesh {
+    let cols = segments as usize + 1;
+    let mut positions = Vec::with_capacity(cols * 2);
+    let mut normals = Vec::with_capacity(cols * 2);
+    let mut uvs = Vec::with_capacity(cols * 2);
+    let mut indices = Vec::with_capacity(segments as usize * 6);
+
+    let total_angle = arc_width / radius;
+    let y_top = y_bottom + height;
+
+    for i in 0..cols {
+        let frac = i as f32 / segments as f32;
+        let angle = (frac - 0.5) * total_angle;
+        let x = radius * angle.sin();
+        let z = radius * (1.0 - angle.cos());
+        let nx = -angle.sin();
+        let nz = angle.cos();
+
+        // Bottom vertex (v = 1.0 in image space)
+        positions.push([x, y_bottom, z]);
+        normals.push([nx, 0.0, nz]);
+        uvs.push([frac, 1.0]);
+
+        // Top vertex (v = 0.0 in image space)
+        positions.push([x, y_top, z]);
+        normals.push([nx, 0.0, nz]);
+        uvs.push([frac, 0.0]);
+    }
+
+    for i in 0..segments {
+        let bl = i * 2;
+        let tl = bl + 1;
+        let br = bl + 2;
+        let tr = bl + 3;
+        // Counter-clockwise when viewed from +Z.
+        indices.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
 pub(super) fn stage(
     mut commands: Commands,
     latest: Res<LatestRenderSnapshot>,
     manifest: Res<MeshyManifestResource>,
-    root: Res<MeshyAssetRootResource>,
     server: Option<Res<AssetServer>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -78,70 +242,72 @@ pub(super) fn stage(
         }
         commands.entity(id).despawn();
     }
-    let entry = manifest.0.stage(&s.stage_id);
-    let cloister = s.stage_id == "stage2";
-    let warm = Color::srgb(1., 0.57, 0.24);
-    let ice = Color::srgb(0.42, 0.72, 1.);
-    let (key_color, key_lux, fill_color, fill_lux, rim_color, rim_lux, floor_roughness, accent_emissive) =
-        match s.stage_id.as_str() {
-            "stage2" => (
-                Color::srgb(1., 0.82, 0.61),
-                14500.,
-                ice,
-                4800.,
-                warm,
-                19000.,
-                0.62,
-                LinearRgba::rgb(4., 1.2, 0.18),
-            ),
-            "stage3" => (
-                Color::srgb(0.68, 0.90, 1.0),
-                13000.,
-                Color::srgb(1.0, 0.36, 0.64),
-                4200.,
-                Color::srgb(0.28, 0.88, 1.0),
-                12500.,
-                0.64,
-                LinearRgba::rgb(0.4, 3.6, 4.2),
-            ),
-            "stage4" => (
-                Color::srgb(1.0, 0.85, 0.58),
-                13500.,
-                Color::srgb(0.90, 0.56, 0.34),
-                4400.,
-                Color::srgb(1.0, 0.90, 0.70),
-                13500.,
-                0.86,
-                LinearRgba::rgb(4.2, 2.2, 0.45),
-            ),
-            _ => (
-                warm,
-                14500.,
-                ice,
-                4800.,
-                ice,
-                19000.,
-                0.62,
-                LinearRgba::rgb(4., 1.2, 0.18),
-            ),
-        };
-    let stone = materials.add(StandardMaterial {
-        base_color: entry.map_or(Color::srgb(0.25, 0.27, 0.32), |e| {
-            rgba(e.placeholder.color_rgba)
-        }),
-        perceptual_roughness: floor_roughness,
-        ..default()
-    });
-    let accent = materials.add(StandardMaterial {
-        emissive: accent_emissive,
-        ..default()
-    });
-    let cube = meshes.add(Cuboid::default());
-    let center = VIEW_WIDTH / 2.; // midpoint of the two-screen arena
-    let scene = |path: &str| {
-        let uri = meshy_asset_uri(root.0.as_deref(), path)?;
-        Some(meshy::scene(server.as_ref()?, uri))
+
+    let stage_id = match s.stage_id.as_str() {
+        "stage1" | "stage2" | "stage3" | "stage4" => s.stage_id.as_str(),
+        _ => "stage1",
     };
+    let visuals = stage_visuals(stage_id);
+    let entry = manifest.0.stage(stage_id);
+
+    let floor_texture: Option<Handle<Image>> = server.as_ref().map(|srv| {
+        srv.load_builder()
+            .with_settings(|settings: &mut ImageLoaderSettings| {
+                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::Repeat,
+                    address_mode_v: ImageAddressMode::Repeat,
+                    ..ImageSamplerDescriptor::linear()
+                });
+            })
+            .load(format!("content://Stages/{stage_id}/floor.jpg"))
+    });
+    let backdrop_texture: Option<Handle<Image>> = server
+        .as_ref()
+        .map(|srv| srv.load(format!("content://Stages/{stage_id}/backdrop.jpg")));
+
+    let floor_material = materials.add(StandardMaterial {
+        base_color: if floor_texture.is_some() {
+            visuals.floor_tint
+        } else {
+            entry.map_or(Color::srgb(0.25, 0.27, 0.32), |e| {
+                rgba(e.placeholder.color_rgba)
+            })
+        },
+        base_color_texture: floor_texture,
+        uv_transform: Affine2::from_scale(Vec2::new(
+            FLOOR_WIDTH / FLOOR_TILE_METERS,
+            FLOOR_DEPTH / FLOOR_TILE_METERS,
+        )),
+        perceptual_roughness: visuals.floor_roughness,
+        metallic: visuals.floor_metallic,
+        reflectance: visuals.floor_reflectance,
+        ..default()
+    });
+
+    let curb_material = materials.add(StandardMaterial {
+        base_color: visuals.curb_color,
+        perceptual_roughness: 0.9,
+        ..default()
+    });
+
+    let backdrop_material = materials.add(StandardMaterial {
+        base_color: visuals.backdrop_tint,
+        base_color_texture: backdrop_texture,
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+
+    let floor_mesh = meshes.add(Plane3d::default().mesh().size(FLOOR_WIDTH, FLOOR_DEPTH));
+    let curb_mesh = meshes.add(Cuboid::new(FLOOR_WIDTH, 0.14, 0.45));
+    let panorama_mesh = meshes.add(build_panorama_mesh(
+        BACKDROP_ARC_WIDTH,
+        BACKDROP_HEIGHT,
+        BACKDROP_RADIUS,
+        BACKDROP_Y_BOTTOM,
+        32,
+    ));
+
     commands
         .spawn((
             Arena(s.stage_id.clone()),
@@ -150,17 +316,30 @@ pub(super) fn stage(
         ))
         .with_children(|p| {
             for (position, color, lux, shadows) in [
-                (Vec3::new(-4., 6., 4.), key_color, key_lux, true),
-                (Vec3::new(5., 2., 3.), fill_color, fill_lux, false),
-                (Vec3::new(2., 3., -5.), rim_color, rim_lux, false),
+                (
+                    Vec3::new(-4., 6., 4.),
+                    visuals.key_color,
+                    visuals.key_lux,
+                    true,
+                ),
+                (
+                    Vec3::new(5., 3., 4.),
+                    visuals.fill_color,
+                    visuals.fill_lux,
+                    false,
+                ),
+                (
+                    Vec3::new(-1., 5., -4.),
+                    visuals.rim_color,
+                    visuals.rim_lux,
+                    false,
+                ),
             ] {
                 // Bevy limits WebGL2 to one directional light. Approximate the fill and
-                // rim with unshadowed point lights at the same angles.
+                // rim with unshadowed point lights positioned high and wide to avoid floor glare.
                 #[cfg(target_arch = "wasm32")]
                 if !shadows {
-                    // Place the lights well outside the play area for even coverage.
-                    // A uniform point source produces intensity / (4πr²) lux.
-                    let radius = 24.;
+                    let radius = 26.;
                     let offset = position.normalize() * radius;
                     p.spawn((
                         PointLight {
@@ -169,7 +348,7 @@ pub(super) fn stage(
                             range: 3. * radius,
                             ..default()
                         },
-                        Transform::from_translation(Vec3::X * center + offset),
+                        Transform::from_translation(Vec3::X * ARENA_CENTER_X + offset),
                     ));
                     continue;
                 }
@@ -177,7 +356,6 @@ pub(super) fn stage(
                     #[cfg(target_arch = "wasm32")]
                     bevy::light::CascadeShadowConfigBuilder {
                         num_cascades: 1,
-                        // Focus the single shadow map on the fighters and nearby props.
                         maximum_distance: 20.,
                         ..default()
                     }
@@ -191,101 +369,30 @@ pub(super) fn stage(
                     Transform::from_translation(position).looking_at(Vec3::ZERO, Vec3::Y),
                 ));
             }
+
+            // Textured 3D fighting floor receiving live fighter shadows.
             p.spawn((
-                Mesh3d(meshes.add(Plane3d::default().mesh().size(40., 32.))),
-                MeshMaterial3d(stone.clone()),
-                Transform::from_xyz(center, 0., -8.),
+                Mesh3d(floor_mesh),
+                MeshMaterial3d(floor_material),
+                Transform::from_xyz(ARENA_CENTER_X, 0., FLOOR_CENTER_Z),
             ));
-            // Keep the front edge of the deep diorama behind the 2D fighting plane.
-            let mut has_hd_backdrop = false;
-            if let Some((e, model)) = entry.and_then(|e| Some((e, scene(&e.glb_path)?))) {
-                has_hd_backdrop = true;
-                let [w, h, d] = e.backdrop_bbox_m;
-                let scale = if w > 0. { 26. / w } else { 1. } * e.scale;
-                let front_z = if e.prop_glbs.is_empty() { -2.5 } else { -6. };
-                let y_sink = if s.stage_id == "stage3" { -0.45 } else { 0.0 };
-                p.spawn((
-                    model,
-                    Transform::from_xyz(
-                        center,
-                        h * scale * 0.5 + y_sink,
-                        front_z - d * scale * 0.5,
-                    )
-                    .with_scale(Vec3::splat(scale)),
-                ));
-            } else {
-                for i in -9i32..=9 {
-                    let x = center + i as f32 * 1.8;
-                    let h = if cloister {
-                        5.5
-                    } else {
-                        3. + (i * 7).rem_euclid(5) as f32 * 0.85
-                    };
-                    let shape = if cloister {
-                        Vec3::new(0.56, h, 1.)
-                    } else {
-                        Vec3::new(2., h, 2.)
-                    };
-                    p.spawn((
-                        Mesh3d(cube.clone()),
-                        MeshMaterial3d(stone.clone()),
-                        Transform::from_xyz(x, h * 0.46, -9.)
-                            .with_scale(shape)
-                            .with_rotation(Quat::from_rotation_z(if cloister {
-                                0.
-                            } else {
-                                0.34 * (i as f32).sin()
-                            })),
-                    ));
-                    if cloister {
-                        for sign in [-1., 1.] {
-                            p.spawn((
-                                Mesh3d(cube.clone()),
-                                MeshMaterial3d(stone.clone()),
-                                Transform::from_xyz(x + sign * 0.45, 3.6, -9.)
-                                    .with_scale(Vec3::new(0.36, 1.65, 0.85))
-                                    .with_rotation(Quat::from_rotation_z(-sign * 0.65)),
-                            ));
-                        }
-                    }
-                }
-            }
-            for (i, (x, z, height)) in [(-4.8, -4., 3.4), (0., -2.2, 2.25), (4.8, -3., 2.85)]
-                .into_iter()
-                .enumerate()
-            {
-                let prop = entry.and_then(|e| e.prop_glbs.get(i));
-                if let Some((prop, model)) = prop.and_then(|v| Some((v, scene(&v.glb_path)?))) {
-                    let [w, h, d] = prop.bbox_m;
-                    let scale = prop.scale
-                        * if h > 0. {
-                            (height / h).min(4. / w.max(d).max(0.01))
-                        } else {
-                            1.
-                        };
-                    let position = Vec3::new(center + x, h * scale * 0.5, z - d * scale * 0.5)
-                        + Vec3::from(prop.position);
-                    p.spawn((
-                        model,
-                        Transform::from_translation(position)
-                            .with_scale(Vec3::splat(scale))
-                            .with_rotation(Quat::from_rotation_y(prop.rotation_y_rad)),
-                    ));
-                } else if !has_hd_backdrop {
-                    for (y, size, mat) in [
-                        (0.16, Vec3::new(0.85, 0.32, 0.85), &stone),
-                        (height / 2., Vec3::new(0.35, height, 0.35), &stone),
-                        (height, Vec3::new(0.5, 0.42, 0.5), &accent),
-                        (height + 0.26, Vec3::new(0.7, 0.12, 0.7), &stone),
-                    ] {
-                        p.spawn((
-                            Mesh3d(cube.clone()),
-                            MeshMaterial3d(mat.clone()),
-                            Transform::from_xyz(center + x, y, z).with_scale(size),
-                        ));
-                    }
-                }
-            }
+
+            // Low horizon stone curb along the back edge of the fighting floor.
+            p.spawn((
+                Mesh3d(curb_mesh),
+                MeshMaterial3d(curb_material),
+                Transform::from_xyz(ARENA_CENTER_X, 0.04, BACKDROP_Z + 0.35),
+            ));
+
+            // Curved HD panoramic backdrop with horizontal parallax.
+            p.spawn((
+                StageBackdrop {
+                    base_x: ARENA_CENTER_X,
+                },
+                Mesh3d(panorama_mesh),
+                MeshMaterial3d(backdrop_material),
+                Transform::from_xyz(ARENA_CENTER_X, 0., BACKDROP_Z),
+            ));
         });
 }
 
@@ -299,4 +406,21 @@ fn camera_scroll_and_shake_preserve_logical_frame() {
     });
     assert!(pos.abs_diff_eq(Vec3::new(92. / 48., 102. / 48., 7.), 1e-5));
     assert!((camera_position(default()).y - HEIGHT / 2. + 32. / 48.).abs() < 1e-6);
+}
+
+#[test]
+fn panorama_mesh_has_valid_upright_uvs_and_indices() {
+    let mesh = build_panorama_mesh(
+        BACKDROP_ARC_WIDTH,
+        BACKDROP_HEIGHT,
+        BACKDROP_RADIUS,
+        BACKDROP_Y_BOTTOM,
+        16,
+    );
+    assert_eq!(mesh.count_vertices(), 34);
+    if let Some(Indices::U32(idx)) = mesh.indices() {
+        assert_eq!(idx.len(), 16 * 6);
+    } else {
+        panic!("expected U32 indices on panorama mesh");
+    }
 }

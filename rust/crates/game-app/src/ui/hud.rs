@@ -32,6 +32,7 @@ pub enum HudPart {
     /// Round-win socket `n`, counted from the timer outward.
     Pip(usize, i32),
     Crest(usize),
+    CrestPortrait(usize),
     CrestText(usize),
     P2Tag,
     TimerFrame,
@@ -138,6 +139,7 @@ fn spawn_side(parent: &mut ChildSpawnerCommands, side: usize) {
                         align_items: AlignItems::Center,
                         border: UiRect::all(px(3.0)),
                         border_radius: BorderRadius::all(px(8.0)),
+                        overflow: Overflow::clip(),
                         ..default()
                     },
                     BackgroundColor(PANEL),
@@ -145,6 +147,17 @@ fn spawn_side(parent: &mut ChildSpawnerCommands, side: usize) {
                     drop_shadow(),
                 ))
                 .with_children(|crest| {
+                    crest.spawn((
+                        HudPart::CrestPortrait(side),
+                        ImageNode::default(),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            width: pct(100.0),
+                            height: pct(100.0),
+                            ..default()
+                        },
+                        Visibility::Hidden,
+                    ));
                     heavy(crest, HudPart::CrestText(side), "", 38.0, WHITE, INK);
                 });
 
@@ -494,6 +507,8 @@ fn set_text(text: Option<Mut<Text>>, value: String) {
 pub fn sync_hud(
     ui: Res<ArcadeUiState>,
     time: Res<Time>,
+    asset_server: Option<Res<AssetServer>>,
+    mut loaded_portraits: Local<[Option<String>; 2]>,
     mut parts: Query<(
         &HudPart,
         Option<&mut Node>,
@@ -503,13 +518,15 @@ pub fn sync_hud(
         Option<&mut Text>,
         Option<&mut TextColor>,
         Option<&mut UiTransform>,
+        Option<&mut ImageNode>,
+        Option<&mut Visibility>,
     )>,
 ) {
     let Some(frame) = &ui.frame else { return };
     let secs = time.elapsed_secs_wrapped();
     let profiles = [0, 1].map(|s| fighter_profile(&frame.sides[s].fighter_id));
 
-    for (part, node, fill, border, shadow, text, text_color, transform) in &mut parts {
+    for (part, node, fill, border, shadow, text, text_color, transform, image_node, visibility) in &mut parts {
         let set_width = |node: Option<Mut<Node>>, fraction: f32| {
             if let Some(mut n) = node {
                 let width = pct(fraction * 100.0);
@@ -611,9 +628,39 @@ pub fn sync_hud(
                 );
             }
             HudPart::Crest(s) => paint(fill, profiles[s].accent.mix(&INK, 0.55)),
+            HudPart::CrestPortrait(s) => {
+                if let Some(server) = asset_server.as_deref() {
+                    let fid = frame.sides[s].fighter_id.as_str();
+                    if let Some(mut img) = image_node {
+                        if loaded_portraits[s].as_deref() != Some(fid) {
+                            img.image = server.load(format!("content://UI/portraits/{fid}.png"));
+                            loaded_portraits[s] = Some(fid.to_string());
+                        }
+                    }
+                    if let Some(mut vis) = visibility {
+                        if *vis != Visibility::Visible {
+                            *vis = Visibility::Visible;
+                        }
+                    }
+                } else if let Some(mut vis) = visibility {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                }
+            }
             HudPart::CrestText(s) => {
                 set_text(text, profiles[s].monogram());
                 ink(text_color, profiles[s].accent.mix(&WHITE, 0.45));
+                if let Some(mut vis) = visibility {
+                    let want = if asset_server.is_some() {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Inherited
+                    };
+                    if *vis != want {
+                        *vis = want;
+                    }
+                }
             }
             HudPart::P2Tag => {
                 set_text(text, if p2_is_cpu(&ui.menu) { "CPU" } else { "P2" }.into());
