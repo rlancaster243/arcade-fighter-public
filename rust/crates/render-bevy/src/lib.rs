@@ -18,7 +18,7 @@ impl Default for MeshyManifestResource {
     }
 }
 
-/// Optional on-disk root directory for Meshy `.glb` and texture assets (mounted as `meshy://` in Bevy).
+/// Meshy asset root. On web, its presence enables the host’s `meshy://` HTTP source.
 #[derive(Resource, Default, Clone)]
 pub struct MeshyAssetRootResource(pub Option<PathBuf>);
 
@@ -33,9 +33,6 @@ use bevy::{app::AnimationSystems, transform::TransformSystems};
 pub struct ArcadeRenderPlugin;
 
 impl Plugin for ArcadeRenderPlugin {
-    fn finish(&self, app: &mut App) {
-        meshy::register(app);
-    }
     fn build(&self, app: &mut App) {
         app.init_resource::<LatestRenderSnapshot>()
             .init_resource::<MeshyManifestResource>()
@@ -49,8 +46,9 @@ impl Plugin for ArcadeRenderPlugin {
                     (arena::stage, fighter::sync, effects::sync)
                         .run_if(resource_exists::<Assets<Mesh>>)
                         .run_if(resource_exists::<Assets<StandardMaterial>>),
-                    (meshy::ready, fighter::bind)
-                        .run_if(resource_exists::<Assets<meshy::Converted>>),
+                    fighter::bind
+                        .run_if(resource_exists::<Assets<Gltf>>)
+                        .run_if(resource_exists::<Assets<AnimationGraph>>),
                     fighter::sample.run_if(resource_exists::<Assets<AnimationClip>>),
                     fighter::materials.run_if(resource_exists::<Assets<StandardMaterial>>),
                     mannequin::pose,

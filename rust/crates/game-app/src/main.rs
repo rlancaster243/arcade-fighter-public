@@ -3,6 +3,8 @@ mod cli;
 mod input;
 mod ui;
 
+include!(concat!(env!("OUT_DIR"), "/embedded_meshy_manifest.rs"));
+
 use app_logic::{
     ArcadeRunState, FXEventInbox, FighterDefinitionMap, FighterPick, MatchMode, MatchSetup,
     MatchSimulationFactory, MenuReducer, MenuScreen, MenuShellState, MoveMetadataTable,
@@ -10,6 +12,7 @@ use app_logic::{
 };
 use assets_meshy::MeshyManifest;
 use bevy::app::AppExit;
+use bevy::asset::AssetMetaCheck;
 use bevy::asset::io::AssetSourceBuilder;
 use bevy::prelude::*;
 use fight_core::{
@@ -19,7 +22,10 @@ use render_bevy::{
     ArcadeRenderPlugin, LatestRenderSnapshot, MeshyAssetRootResource, MeshyManifestResource,
 };
 
-use crate::audio::{AmbientStageAudio, SfxBank, clip_id_for_event, sync_stage_ambient};
+use crate::audio::{
+    AmbientStageAudio, AudioUnlockState, SfxBank, clip_id_for_event, sync_stage_ambient,
+    unlock_audio_on_gesture,
+};
 use crate::cli::AppConfig;
 use crate::input::{MatchInputState, collect_menu_commands, sample_combat_inputs};
 use crate::ui::{
@@ -134,6 +140,7 @@ fn handle_menu_and_transitions(
     keys: Res<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
     config: Res<AppConfig>,
+    audio_unlock: Res<AudioUnlockState>,
     mut menu: ResMut<MenuStateResource>,
     mut active_match: ResMut<ActiveMatchResource>,
     mut latest: ResMut<LatestRenderSnapshot>,
@@ -193,6 +200,7 @@ fn handle_menu_and_transitions(
         &ambient_query,
         active_stage,
         master_vol,
+        audio_unlock.unlocked,
     );
 }
 
@@ -202,6 +210,7 @@ fn step_fixed_sim(
     mut menu: ResMut<MenuStateResource>,
     mut active_match: ResMut<ActiveMatchResource>,
     input_state: Res<MatchInputState>,
+    audio_unlock: Res<AudioUnlockState>,
     sfx_bank: Res<SfxBank>,
     mut latest: ResMut<LatestRenderSnapshot>,
 ) {
@@ -227,7 +236,7 @@ fn step_fixed_sim(
     let master_vol = (menu.0.preferences.sfx_volume_percent as f32 / 100.0).clamp(0.0, 1.0);
     for event in &events {
         if let Some(clip_id) = clip_id_for_event(event, &active.snapshot, Some(&active.move_meta)) {
-            sfx_bank.play_clip(&mut commands, clip_id, master_vol);
+            sfx_bank.play_clip(&mut commands, clip_id, master_vol, audio_unlock.unlocked);
         }
     }
 
@@ -275,13 +284,55 @@ fn sync_ui_system(
     );
 }
 
+fn load_meshy_assets(config: &AppConfig) -> (MeshyManifest, Option<std::path::PathBuf>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let manifest = EMBEDDED_MESHY_MANIFEST
+            .and_then(|json| MeshyManifest::from_json_str(json).ok())
+            .unwrap_or_else(MeshyManifest::placeholder_default);
+        (manifest, config.assets_dir.clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = EMBEDDED_MESHY_MANIFEST;
+        let loaded = MeshyManifest::load_from_dir_or_default(config.assets_dir.as_deref());
+        (loaded.manifest, loaded.asset_root)
+    }
+}
+
+fn primary_window() -> Window {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Window {
+            title: "Arcade Fighter 2.5D".into(),
+            canvas: Some("#arcade-fighter-canvas".into()),
+            fit_canvas_to_parent: true,
+            prevent_default_event_handling: true,
+            ..default()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Window {
+            title: "Arcade Fighter 2.5D".into(),
+            resolution: (1280, 720).into(),
+            ..default()
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    console_error_panic_hook::set_once();
+
     let config = AppConfig::parse_from_env_and_args();
-    let loaded_meshy = MeshyManifest::load_from_dir_or_default(config.assets_dir.as_deref());
+    let (meshy_manifest, meshy_asset_root) = load_meshy_assets(&config);
 
     let mut app = App::new();
 
-    if let Some(ref meshy_dir) = loaded_meshy.asset_root {
+    if let Some(ref meshy_dir) = meshy_asset_root {
         let dir_str = meshy_dir.to_string_lossy().into_owned();
         app.register_asset_source("meshy", AssetSourceBuilder::platform_default(&dir_str, None));
     }
@@ -291,26 +342,31 @@ fn main() {
         AssetSourceBuilder::platform_default(&content_dir_str, None),
     );
 
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "Arcade Fighter 2.5D".into(),
-            resolution: (1280, 720).into(),
-            ..default()
-        }),
-        ..default()
-    }))
+    app.add_plugins(
+        DefaultPlugins
+            .set(AssetPlugin {
+                meta_check: AssetMetaCheck::Never,
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(primary_window()),
+                ..default()
+            }),
+    )
     .add_plugins(ArcadeRenderPlugin)
     .insert_resource(config)
-    .insert_resource(MeshyManifestResource(loaded_meshy.manifest))
-    .insert_resource(MeshyAssetRootResource(loaded_meshy.asset_root))
+    .insert_resource(MeshyManifestResource(meshy_manifest))
+    .insert_resource(MeshyAssetRootResource(meshy_asset_root))
     .insert_resource(MenuStateResource(MenuShellState::default()))
     .insert_resource(ActiveMatchResource::default())
     .insert_resource(MatchInputState::default())
+    .insert_resource(AudioUnlockState::default())
     .insert_resource(Time::<Fixed>::from_hz(60.0))
     .add_systems(Startup, (setup_ui_overlay, init_app_state))
     .add_systems(
         Update,
         (
+            unlock_audio_on_gesture,
             sample_combat_inputs,
             handle_menu_and_transitions,
             sync_ui_system,

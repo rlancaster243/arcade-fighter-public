@@ -1,6 +1,6 @@
 use super::*;
 use assets_meshy::meshy_asset_uri;
-use bevy::{core_pipeline::tonemapping::Tonemapping, post_process::bloom::Bloom};
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use render_api::CameraSnapshot;
 
 const DISTANCE: f32 = 7.;
@@ -27,7 +27,11 @@ pub(super) fn camera(mut commands: Commands) {
         }),
         Transform::from_translation(camera_position(default())),
         Tonemapping::AcesFitted,
-        Bloom::NATURAL,
+        #[cfg(not(target_arch = "wasm32"))]
+        bevy::post_process::bloom::Bloom::NATURAL,
+        // Bloom requires HDR. Use single-sample LDR with edge smoothing on WebGL2.
+        #[cfg(target_arch = "wasm32")]
+        (Msaa::Off, bevy::anti_alias::fxaa::Fxaa::default()),
         DistanceFog::default(),
     ));
 }
@@ -120,7 +124,34 @@ pub(super) fn stage(
                     false,
                 ),
             ] {
+                // Bevy limits WebGL2 to one directional light. Approximate the fill and
+                // rim with unshadowed point lights at the same angles.
+                #[cfg(target_arch = "wasm32")]
+                if !shadows {
+                    // Place the lights well outside the play area for even coverage.
+                    // A uniform point source produces intensity / (4πr²) lux.
+                    let radius = 24.;
+                    let offset = position.normalize() * radius;
+                    p.spawn((
+                        PointLight {
+                            color,
+                            intensity: lux * 4. * std::f32::consts::PI * radius * radius,
+                            range: 3. * radius,
+                            ..default()
+                        },
+                        Transform::from_translation(Vec3::X * center + offset),
+                    ));
+                    continue;
+                }
                 p.spawn((
+                    #[cfg(target_arch = "wasm32")]
+                    bevy::light::CascadeShadowConfigBuilder {
+                        num_cascades: 1,
+                        // Focus the single shadow map on the fighters and nearby props.
+                        maximum_distance: 20.,
+                        ..default()
+                    }
+                    .build(),
                     DirectionalLight {
                         color,
                         illuminance: lux,

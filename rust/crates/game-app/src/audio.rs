@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::Path;
 
@@ -7,6 +8,10 @@ use bevy::audio::{PlaybackMode, Volume};
 use bevy::prelude::*;
 use fight_core::{GameEvent, GameEventKind, GameSnapshot, MoveInputKind};
 use serde::Deserialize;
+
+#[cfg(target_arch = "wasm32")]
+const EMBEDDED_AUDIO_MANIFEST: &[u8] =
+    include_bytes!("../../../../Content/Audio/manifest.json");
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +36,43 @@ pub struct LoadedSfxClip {
     pub looping: bool,
 }
 
+/// Tracks whether browser autoplay audio has been unlocked by a user gesture.
+/// Always unlocked on native targets; unlocks on the first key, mouse, touch,
+/// or gamepad press on `wasm32` so audio never fails or panics before interaction.
+#[derive(Resource, Debug, Clone)]
+pub struct AudioUnlockState {
+    pub unlocked: bool,
+}
+
+impl Default for AudioUnlockState {
+    fn default() -> Self {
+        Self {
+            unlocked: !cfg!(target_arch = "wasm32"),
+        }
+    }
+}
+
+pub fn unlock_audio_on_gesture(
+    mut state: ResMut<AudioUnlockState>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    touches: Res<Touches>,
+    gamepads: Query<&Gamepad>,
+) {
+    if state.unlocked {
+        return;
+    }
+    let interacted = keys.get_just_pressed().next().is_some()
+        || mouse.get_just_pressed().next().is_some()
+        || touches.any_just_pressed()
+        || gamepads
+            .iter()
+            .any(|g| g.get_just_pressed().next().is_some());
+    if interacted {
+        state.unlocked = true;
+    }
+}
+
 /// Loaded WAV clip table from `Content/Audio/manifest.json`.
 #[derive(Resource, Default)]
 pub struct SfxBank {
@@ -42,12 +84,8 @@ pub struct SfxBank {
 pub struct AmbientStageAudio;
 
 impl SfxBank {
-    pub fn load_from_content(content_dir: &Path, asset_server: &AssetServer) -> Self {
-        let manifest_path = content_dir.join("Audio").join("manifest.json");
-        let Ok(bytes) = fs::read(&manifest_path) else {
-            return Self::default();
-        };
-        let Ok(parsed) = serde_json::from_slice::<AudioManifestFile>(&bytes) else {
+    fn from_manifest_bytes(bytes: &[u8], asset_server: &AssetServer) -> Self {
+        let Ok(parsed) = serde_json::from_slice::<AudioManifestFile>(bytes) else {
             return Self::default();
         };
 
@@ -72,7 +110,33 @@ impl SfxBank {
         }
     }
 
-    pub fn play_clip(&self, commands: &mut Commands, clip_id: &str, master_volume: f32) {
+    pub fn load_from_content(content_dir: &Path, asset_server: &AssetServer) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = content_dir;
+            Self::from_manifest_bytes(EMBEDDED_AUDIO_MANIFEST, asset_server)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let manifest_path = content_dir.join("Audio").join("manifest.json");
+            let Ok(bytes) = fs::read(&manifest_path) else {
+                return Self::default();
+            };
+            Self::from_manifest_bytes(&bytes, asset_server)
+        }
+    }
+
+    pub fn play_clip(
+        &self,
+        commands: &mut Commands,
+        clip_id: &str,
+        master_volume: f32,
+        audio_unlocked: bool,
+    ) {
+        if !audio_unlocked {
+            return;
+        }
         let Some(clip) = self.clips.get(clip_id) else {
             return;
         };
@@ -131,8 +195,13 @@ pub fn sync_stage_ambient(
     ambient_query: &Query<Entity, With<AmbientStageAudio>>,
     stage_id: Option<&str>,
     master_volume: f32,
+    audio_unlocked: bool,
 ) {
-    let desired = stage_id.map(str::to_string);
+    let desired = if audio_unlocked {
+        stage_id.map(str::to_string)
+    } else {
+        None
+    };
     if bank.active_ambient_stage == desired {
         return;
     }
@@ -149,7 +218,11 @@ pub fn sync_stage_ambient(
                     AmbientStageAudio,
                     AudioPlayer::new(clip.handle.clone()),
                     PlaybackSettings {
-                        mode: if clip.looping { PlaybackMode::Loop } else { PlaybackMode::Once },
+                        mode: if clip.looping {
+                            PlaybackMode::Loop
+                        } else {
+                            PlaybackMode::Once
+                        },
                         volume: Volume::Linear(linear),
                         ..default()
                     },

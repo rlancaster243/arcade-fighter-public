@@ -263,8 +263,23 @@ pub struct FighterValidator;
 impl FighterValidator {
     pub fn validate(
         fighter: &FighterJSON,
-        _sheet: &[SheetFrameJSON],
+        sheet: &[SheetFrameJSON],
         fighter_dir: &Path,
+    ) -> Result<FighterDef, FighterLoadError> {
+        Self::validate_inner(fighter, sheet, Some(fighter_dir))
+    }
+
+    pub fn validate_embedded(
+        fighter: &FighterJSON,
+        sheet: &[SheetFrameJSON],
+    ) -> Result<FighterDef, FighterLoadError> {
+        Self::validate_inner(fighter, sheet, None)
+    }
+
+    fn validate_inner(
+        fighter: &FighterJSON,
+        _sheet: &[SheetFrameJSON],
+        fighter_dir: Option<&Path>,
     ) -> Result<FighterDef, FighterLoadError> {
         if fighter.schema_version != 1 {
             return Err(FighterLoadError::WrongSchemaVersion(fighter.schema_version));
@@ -364,9 +379,11 @@ impl FighterValidator {
             }
         }
 
-        let sprite_path = fighter_dir.join(&fighter.sprite_sheet);
-        if !sprite_path.exists() {
-            return Err(FighterLoadError::FileNotFound(fighter.sprite_sheet.clone()));
+        if let Some(dir) = fighter_dir {
+            let sprite_path = dir.join(&fighter.sprite_sheet);
+            if !sprite_path.exists() {
+                return Err(FighterLoadError::FileNotFound(fighter.sprite_sheet.clone()));
+            }
         }
 
         let mut hurtboxes = Vec::with_capacity(fighter.hurtboxes.len());
@@ -530,27 +547,65 @@ impl FighterValidator {
     }
 }
 
+fn embedded_fighter_files(id: &str) -> Option<(&'static [u8], &'static [u8])> {
+    match id {
+        "kestrel" => Some((
+            include_bytes!("../../../../Content/Fighters/kestrel/kestrel.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/kestrel/kestrel.contentbundle/sheet.json"),
+        )),
+        "bruno" => Some((
+            include_bytes!("../../../../Content/Fighters/bruno/bruno.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/bruno/bruno.contentbundle/sheet.json"),
+        )),
+        "ilse" => Some((
+            include_bytes!("../../../../Content/Fighters/ilse/ilse.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/ilse/ilse.contentbundle/sheet.json"),
+        )),
+        "rook" => Some((
+            include_bytes!("../../../../Content/Fighters/rook/rook.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/rook/rook.contentbundle/sheet.json"),
+        )),
+        "greybox" => Some((
+            include_bytes!("../../../../Content/Fighters/greybox/greybox.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/greybox/greybox.contentbundle/sheet.json"),
+        )),
+        _ => None,
+    }
+}
+
+fn embedded_stage_bytes(stage_id: &str) -> Option<&'static [u8]> {
+    match stage_id {
+        "stage1" => Some(include_bytes!(
+            "../../../../Content/Stages/stage1/stage1.contentbundle/stage.json"
+        )),
+        "stage2" => Some(include_bytes!(
+            "../../../../Content/Stages/stage2/stage2.contentbundle/stage.json"
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fighter_id_from_directory(directory: &Path) -> Option<String> {
+    let name = directory.file_name()?.to_str()?;
+    Some(name.strip_suffix(".contentbundle").unwrap_or(name).to_string())
+}
+
 pub struct FighterLoader;
 
 impl FighterLoader {
-    pub fn load_fighter(directory: &Path) -> Result<FighterDef, FighterLoadError> {
-        let fighter_url = directory.join("fighter.json");
-        let data = fs::read(&fighter_url)
-            .map_err(|e| FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display())))?;
-        let fighter: FighterJSON = serde_json::from_slice(&data)
+    pub fn load_fighter_from_slices(
+        fighter_data: &[u8],
+        sheet_data: &[u8],
+        fighter_dir: Option<&Path>,
+    ) -> Result<FighterDef, FighterLoadError> {
+        let fighter: FighterJSON = serde_json::from_slice(fighter_data)
             .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))?;
-
-        let sheet_url = directory.join(&fighter.sheet_meta);
-        if !sheet_url.exists() {
-            return Err(FighterLoadError::MissingSheetFile);
-        }
-        let sheet_data = fs::read(&sheet_url)
-            .map_err(|_| FighterLoadError::MissingSheetFile)?;
-        let sheet: Vec<SheetFrameJSON> = if SheetJSONShape::is_bare_array(&sheet_data) {
-            serde_json::from_slice(&sheet_data)
+        let sheet: Vec<SheetFrameJSON> = if SheetJSONShape::is_bare_array(sheet_data) {
+            serde_json::from_slice(sheet_data)
                 .map_err(|e| FighterLoadError::DecodeFailed(format!("sheet: {e}")))?
         } else {
-            let scaled: ScaledSheetJSON = serde_json::from_slice(&sheet_data)
+            let scaled: ScaledSheetJSON = serde_json::from_slice(sheet_data)
                 .map_err(|e| FighterLoadError::DecodeFailed(format!("sheet: {e}")))?;
             scaled.frames
         };
@@ -564,14 +619,73 @@ impl FighterLoader {
             }
         }
 
-        FighterValidator::validate(&fighter, &sheet, directory)
+        match fighter_dir {
+            Some(dir) => FighterValidator::validate(&fighter, &sheet, dir),
+            None => FighterValidator::validate_embedded(&fighter, &sheet),
+        }
+    }
+
+    pub fn load_embedded_fighter(id: &str) -> Result<FighterDef, FighterLoadError> {
+        let Some((fighter_data, sheet_data)) = embedded_fighter_files(id) else {
+            return Err(FighterLoadError::FileNotFound(format!("embedded fighter {id}")));
+        };
+        Self::load_fighter_from_slices(fighter_data, sheet_data, None)
+    }
+
+    pub fn load_embedded_fighter_json(id: &str) -> Result<FighterJSON, FighterLoadError> {
+        let Some((fighter_data, _)) = embedded_fighter_files(id) else {
+            return Err(FighterLoadError::FileNotFound(format!("embedded fighter {id}")));
+        };
+        serde_json::from_slice(fighter_data)
+            .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))
+    }
+
+    pub fn load_fighter(directory: &Path) -> Result<FighterDef, FighterLoadError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(id) = fighter_id_from_directory(directory) {
+                return Self::load_embedded_fighter(&id);
+            }
+            return Err(FighterLoadError::FileNotFound(directory.display().to_string()));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fighter_url = directory.join("fighter.json");
+            let data = fs::read(&fighter_url).map_err(|e| {
+                FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display()))
+            })?;
+            let fighter: FighterJSON = serde_json::from_slice(&data)
+                .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))?;
+
+            let sheet_url = directory.join(&fighter.sheet_meta);
+            if !sheet_url.exists() {
+                return Err(FighterLoadError::MissingSheetFile);
+            }
+            let sheet_data =
+                fs::read(&sheet_url).map_err(|_| FighterLoadError::MissingSheetFile)?;
+            Self::load_fighter_from_slices(&data, &sheet_data, Some(directory))
+        }
     }
 
     pub fn load_fighter_json(directory: &Path) -> Result<FighterJSON, FighterLoadError> {
-        let fighter_url = directory.join("fighter.json");
-        let data = fs::read(&fighter_url)
-            .map_err(|e| FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display())))?;
-        serde_json::from_slice(&data).map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(id) = fighter_id_from_directory(directory) {
+                return Self::load_embedded_fighter_json(&id);
+            }
+            return Err(FighterLoadError::FileNotFound(directory.display().to_string()));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fighter_url = directory.join("fighter.json");
+            let data = fs::read(&fighter_url).map_err(|e| {
+                FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display()))
+            })?;
+            serde_json::from_slice(&data)
+                .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))
+        }
     }
 }
 
@@ -644,20 +758,46 @@ impl StageBoundsLoader {
         Self::SHIPPED_STAGE_IDS[clamped]
     }
 
-    pub fn load_stage_json(
+    pub fn load_embedded_stage_json(
         stage_id: &str,
-        repo_root: &Path,
     ) -> Result<serde_json::Value, StageBoundsError> {
-        let path = ContentPaths::stage_directory(stage_id, repo_root).join("stage.json");
-        let data = fs::read(&path).map_err(|e| {
-            StageBoundsError::StageFileUnreadable(stage_id.to_string(), e.to_string())
-        })?;
-        let val: serde_json::Value = serde_json::from_slice(&data)
+        let Some(data) = embedded_stage_bytes(stage_id) else {
+            return Err(StageBoundsError::StageFileUnreadable(
+                stage_id.to_string(),
+                "not embedded".to_string(),
+            ));
+        };
+        let val: serde_json::Value = serde_json::from_slice(data)
             .map_err(|_| StageBoundsError::InvalidStageJSON(stage_id.to_string()))?;
         if !val.is_object() {
             return Err(StageBoundsError::InvalidStageJSON(stage_id.to_string()));
         }
         Ok(val)
+    }
+
+    pub fn load_stage_json(
+        stage_id: &str,
+        repo_root: &Path,
+    ) -> Result<serde_json::Value, StageBoundsError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = repo_root;
+            Self::load_embedded_stage_json(stage_id)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = ContentPaths::stage_directory(stage_id, repo_root).join("stage.json");
+            let data = fs::read(&path).map_err(|e| {
+                StageBoundsError::StageFileUnreadable(stage_id.to_string(), e.to_string())
+            })?;
+            let val: serde_json::Value = serde_json::from_slice(&data)
+                .map_err(|_| StageBoundsError::InvalidStageJSON(stage_id.to_string()))?;
+            if !val.is_object() {
+                return Err(StageBoundsError::InvalidStageJSON(stage_id.to_string()));
+            }
+            Ok(val)
+        }
     }
 
     pub fn play_bounds(

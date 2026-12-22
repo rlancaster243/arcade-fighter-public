@@ -14,6 +14,16 @@ fn count<T: Component>(app: &mut App) -> usize {
 }
 
 #[test]
+fn bevy_supports_meshy_texture_formats() {
+    for ext in ["jpg", "jpeg", "png"] {
+        assert!(
+            bevy::image::ImageLoader::SUPPORTED_FILE_EXTENSIONS.contains(&ext),
+            "{ext}"
+        );
+    }
+}
+
+#[test]
 fn registers_without_window_or_asset_server() {
     let mut app = App::new();
     app.add_plugins(ArcadeRenderPlugin);
@@ -95,9 +105,21 @@ fn offline_scene_switch_and_fx_lifetime() {
     s.fx_tick += 15;
     app.update();
     assert_eq!(count::<arena::Arena>(&mut app), 1);
-    assert_eq!(count::<DirectionalLight>(&mut app), 3);
+    assert_eq!(
+        count::<DirectionalLight>(&mut app),
+        if cfg!(target_arch = "wasm32") { 1 } else { 3 }
+    );
     assert_eq!(count::<mannequin::Segment>(&mut app), 11);
     assert_eq!(count::<effects::Burst>(&mut app), 0);
+}
+
+fn scenes_loaded(app: &mut App) -> bool {
+    let world = app.world_mut();
+    let mut roots = world.query::<&WorldAssetRoot>();
+    let server = world.resource::<AssetServer>();
+    roots
+        .iter(world)
+        .all(|root| server.is_loaded_with_dependencies(root.0.id()))
 }
 
 // Set ARCADE_FIGHTER_ASSETS_DIR to exercise the real asset pipeline without a GPU.
@@ -142,8 +164,7 @@ fn mounted_meshy_assets() {
     app.finish();
     app.cleanup();
     let start = std::time::Instant::now();
-    while count::<fighter::StripMotion>(&mut app) < 2 || count::<meshy::PendingScene>(&mut app) > 0
-    {
+    while count::<fighter::StripMotion>(&mut app) < 2 || !scenes_loaded(&mut app) {
         assert!(start.elapsed().as_secs() < 60, "rigs did not start");
         app.update();
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -212,7 +233,12 @@ fn mounted_meshy_assets() {
                     .to_string()
                     .contains("ilse_p2_basecolor")
             );
-            assert!(mat.metallic_roughness_texture.is_some() && mat.normal_map_texture.is_some());
+            let images = world.resource::<Assets<Image>>();
+            let is_srgb =
+                |h: &Handle<Image>| images.get(h).unwrap().texture_descriptor.format.is_srgb();
+            assert!(is_srgb(base));
+            assert!(!is_srgb(mat.metallic_roughness_texture.as_ref().unwrap()));
+            assert!(!is_srgb(mat.normal_map_texture.as_ref().unwrap()));
             break;
         }
         assert!(
@@ -237,8 +263,7 @@ fn mounted_meshy_assets() {
     next.fighters[1].pose_key = "land_0".into();
     next.fighters[1].pose_tick = 0;
     app.update();
-    while count::<fighter::StripMotion>(&mut app) < 2 || count::<meshy::PendingScene>(&mut app) > 0
-    {
+    while count::<fighter::StripMotion>(&mut app) < 2 || !scenes_loaded(&mut app) {
         assert!(start.elapsed().as_secs() < 90, "second stage did not load");
         app.update();
         std::thread::sleep(std::time::Duration::from_millis(5));

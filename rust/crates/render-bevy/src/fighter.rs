@@ -19,7 +19,7 @@ impl Fighter {
 }
 
 #[derive(Component)]
-pub(super) struct Bundles(Vec<(String, meshy::Model)>);
+pub(super) struct Bundles(Vec<(String, Handle<Gltf>)>);
 
 fn textures(
     server: &AssetServer,
@@ -106,7 +106,7 @@ pub(super) fn sync(
             let bundles = e
                 .anim_glb_paths
                 .iter()
-                .filter_map(|path| Some((path.clone(), meshy::Model::load(server, uri(path)?))))
+                .filter_map(|path| Some((path.clone(), server.load(uri(path)?))))
                 .collect();
             entity.insert((meshy::scene(server, path), Bundles(bundles)));
         } else {
@@ -148,7 +148,6 @@ pub(super) fn bind(
     mut commands: Commands,
     manifest: Res<MeshyManifestResource>,
     gltfs: Res<Assets<Gltf>>,
-    converted: Res<Assets<meshy::Converted>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     rigs: Query<(Entity, &Fighter, &Bundles)>,
     children: Query<&Children>,
@@ -171,17 +170,13 @@ pub(super) fn bind(
                 .is_ok_and(|n| n.as_str() == entry.root_motion.root_bone)
         });
         // Don't publish a partial graph while the second bundle is still loading.
-        if bundles
-            .0
-            .iter()
-            .any(|(_, h)| h.get(&converted, &gltfs).is_none())
-        {
+        if bundles.0.iter().any(|(_, h)| !gltfs.contains(h)) {
             continue;
         }
         let mut graph = AnimationGraph::new();
         let mut clips = Vec::new();
         for (path, handle) in &bundles.0 {
-            let Some(gltf) = handle.get(&converted, &gltfs) else {
+            let Some(gltf) = gltfs.get(handle) else {
                 continue;
             };
             for (name, clip) in &gltf.named_animations {

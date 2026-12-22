@@ -554,6 +554,10 @@ impl MeshyManifest {
         Self::from_json_bytes(&data)
     }
 
+    pub fn from_json_str(data: &str) -> Result<Self, ManifestError> {
+        Self::from_json_bytes(data.as_bytes())
+    }
+
     pub fn from_json_bytes(data: &[u8]) -> Result<Self, ManifestError> {
         if let Ok(raw) = serde_json::from_slice::<RawMeshyManifest>(data) {
             return Ok(Self::from(raw));
@@ -935,12 +939,36 @@ pub fn is_valid_glb_file(path: &Path) -> bool {
 /// Converts an on-disk Meshy asset path into a Bevy `meshy://<rel>` asset URI when the file exists
 /// under `asset_root` (or `DEFAULT_MESHY_ASSETS_DIR`). Returns `None` when absent so callers fall back
 /// cleanly to procedural placeholder meshes.
+/// Normalizes a Meshy manifest relative (or default-root absolute) path into a `meshy://<rel>` URI
+/// without touching the local filesystem (used on `wasm32` where assets are fetched over HTTP).
+pub fn normalize_meshy_uri(raw_path: &str) -> Option<String> {
+    let normalized = raw_path.replace('\\', "/");
+    let stripped = normalized
+        .strip_prefix(DEFAULT_MESHY_ASSETS_DIR)
+        .unwrap_or(&normalized)
+        .trim_start_matches('/');
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(format!("meshy://{stripped}"))
+    }
+}
+
 pub fn meshy_asset_uri(asset_root: Option<&Path>, raw_path: &str) -> Option<String> {
-    let resolved = resolve_existing_asset(asset_root, raw_path)?;
-    let root = asset_root?;
-    let rel = resolved.strip_prefix(root).ok()?;
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    Some(format!("meshy://{rel_str}"))
+    #[cfg(target_arch = "wasm32")]
+    {
+        asset_root?;
+        normalize_meshy_uri(raw_path)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let resolved = resolve_existing_asset(asset_root, raw_path)?;
+        let root = asset_root?;
+        let rel = resolved.strip_prefix(root).ok()?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        Some(format!("meshy://{rel_str}"))
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Arcade Fighter 2.5D</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b0e14;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #stage-wrap {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+    }
+    #arcade-fighter-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+    }
+    #loading-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: radial-gradient(circle at center, #161d2b 0%, #0b0e14 70%);
+      transition: opacity 0.25s ease;
+      z-index: 10;
+    }
+    #loading-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #loading-title {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    #loading-status {
+      font-size: 0.9rem;
+      color: #9ba7b4;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage-wrap">
+    <canvas id="arcade-fighter-canvas" tabindex="0"></canvas>
+    <div id="loading-overlay">
+      <div id="loading-title">Arcade Fighter 2.5D</div>
+      <div id="loading-status">Loading WebAssembly runtime and 3D assets...</div>
+    </div>
+  </div>
+  <script type="module">
+    import init from "./game-app.js";
+
+    const overlay = document.getElementById("loading-overlay");
+    const status = document.getElementById("loading-status");
+    const canvas = document.getElementById("arcade-fighter-canvas");
+
+    function hideOverlay() {
+      overlay.classList.add("hidden");
+      canvas.focus();
+    }
+
+    init()
+      .then(() => {
+        hideOverlay();
+      })
+      .catch((err) => {
+        // Bevy/winit on web intentionally throws a control-flow sentinel when starting the event loop.
+        if (err && String(err).includes("Using exceptions for control flow")) {
+          hideOverlay();
+          return;
+        }
+        console.error("Arcade Fighter WASM init failed:", err);
+        status.textContent = "Failed to start WebAssembly runtime: " + (err?.message || err);
+      });
+  </script>
+</body>
+</html>
