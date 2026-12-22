@@ -1,10 +1,14 @@
 use std::collections::HashSet;
 
 use app_logic::{
-    DirectionComposer, FXClock, FXEventInbox, KeyCode, MenuCommand, MenuReducer, MenuScreen,
-    MenuShellState, PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, ViewScaleMath,
+    DirectionComposer, FXClock, FXEventInbox, FighterPick, FighterRoster, KeyCode,
+    MatchSimulationFactory, MenuCommand, MenuReducer, MenuScreen, MenuShellState,
+    PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, ViewScaleMath,
 };
-use fight_core::{Button, Direction, FighterState, FighterStateKind, GameEvent, GameEventKind, SimulationBootstrap};
+use fight_core::{
+    Button, ContentPaths, Direction, FighterState, FighterStateKind, GameEvent, GameEventKind,
+    InputFrame, MoveInputKind, SimulationBootstrap,
+};
 
 #[test]
 fn menu_reducer_walks_title_to_arcade_match_and_pause() {
@@ -70,4 +74,102 @@ fn presentation_and_render_snapshot_builder() {
     let mut f = FighterState::default();
     f.kind = FighterStateKind::Idle;
     assert_eq!(SpriteSelection::candidates(&f, 0)[0], "idle_0");
+}
+
+#[test]
+fn roster_lists_eight_fighters_and_wraps_in_both_directions() {
+    assert_eq!(
+        FighterRoster::ENTRIES,
+        ["kestrel", "bruno", "ilse", "rook", "solis", "vance", "vesper", "kuroi"]
+    );
+    assert_eq!(FighterRoster::count(), 8);
+    for (i, id) in FighterRoster::ENTRIES.into_iter().enumerate() {
+        let index = i as isize;
+        assert_eq!(FighterRoster::index_of(id), i);
+        for wrapped in [index - 16, index - 8, index, index + 8] {
+            assert_eq!(FighterRoster::id(wrapped), id);
+            let pick = FighterPick::from_index(wrapped);
+            assert_eq!((pick.roster_index, pick.id.as_str()), (i, id));
+        }
+        assert!(!FighterRoster::NON_SELECTABLE_CONTENT_IDS.contains(&id));
+    }
+}
+
+fn character_select() -> MenuShellState {
+    let mut state = MenuShellState::default();
+    MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+    MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+    assert!(matches!(state.screen, MenuScreen::CharacterSelect(_)));
+    state
+}
+
+#[test]
+fn character_cursor_visits_all_eight_fighters_and_wraps() {
+    let mut state = character_select();
+    for expected in [1, 2, 3, 4, 5, 6, 7, 0] {
+        MenuReducer::reduce(&mut state, MenuCommand::Right);
+        assert_eq!(state.character_cursor, expected);
+    }
+    for expected in [7, 6, 5, 4, 3, 2, 1, 0] {
+        MenuReducer::reduce(&mut state, MenuCommand::Left);
+        assert_eq!(state.character_cursor, expected);
+    }
+}
+
+#[test]
+fn confirming_each_cursor_picks_that_fighter_and_the_next_opponent() {
+    for (i, id) in FighterRoster::ENTRIES.into_iter().enumerate() {
+        let mut state = character_select();
+        for _ in 0..i {
+            MenuReducer::reduce(&mut state, MenuCommand::Right);
+        }
+        MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+        let MenuScreen::InMatch(setup) = &state.screen else {
+            panic!("{id}: expected a match, got {:?}", state.screen);
+        };
+        assert_eq!(setup.p1.id, id);
+        assert_eq!(setup.p2.id, FighterRoster::ENTRIES[(i + 1) % 8]);
+    }
+}
+
+#[test]
+fn match_factory_builds_playable_matches_for_new_fighters() {
+    let root = ContentPaths::repo_root();
+    for (id, health, special, super_move) in [
+        ("solis", 1000, "sp_sunflare_lp", "super_zenith"),
+        ("vance", 1020, "sp_crescent_lp", "super_horizon"),
+        ("vesper", 920, "sp_gloamfall_lp", "super_masquerade"),
+        ("kuroi", 860, "sp_static_lp", "super_blackout"),
+    ] {
+        // `load_fighter` silently substitutes greybox on failure, so check the id.
+        let def = MatchSimulationFactory::load_fighter(id, &root);
+        assert_eq!((def.id.as_str(), def.health), (id, health));
+
+        for opponent_id in FighterRoster::ENTRIES {
+            let opponent = MatchSimulationFactory::load_fighter(opponent_id, &root);
+            let (mut sim, meta) =
+                MatchSimulationFactory::make(id, &def, opponent_id, &opponent, "stage1", &root)
+                    .unwrap_or_else(|e| panic!("{id} vs {opponent_id}: {e}"));
+            assert_eq!(meta.move_input_kind(id, special), Some(MoveInputKind::Special));
+            assert_eq!(meta.move_input_kind(id, super_move), Some(MoveInputKind::SuperMove));
+            assert!(meta.metadata(id, super_move).is_some_and(|m| m.is_super));
+
+            let ids = vec![id.to_string(), opponent_id.to_string()];
+            let mut snap = MatchSimulationFactory::match_snapshot(3, &def, &opponent, ids);
+            assert_eq!(snap.fighters[0].health, health);
+            assert_eq!(snap.fighters[1].health, opponent.health);
+
+            // 236+LP is a special for all four new fighters.
+            for (dir, lp) in [
+                (Direction::Down, false),
+                (Direction::DownRight, false),
+                (Direction::Right, true),
+            ] {
+                let mut frame = InputFrame::new(dir, 0);
+                frame.set(Button::LightPunch, lp);
+                sim.step(&[frame, InputFrame::default()], &mut snap);
+            }
+            assert_eq!(snap.fighters[0].active_move_id, special, "{id} vs {opponent_id}");
+        }
+    }
 }

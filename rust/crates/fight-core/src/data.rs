@@ -547,6 +547,11 @@ impl FighterValidator {
     }
 }
 
+/// Every selectable fighter shipped under `Content/Fighters/`, in roster order (excludes `greybox`).
+pub const SHIPPED_FIGHTER_IDS: [&str; 8] = [
+    "kestrel", "bruno", "ilse", "rook", "solis", "vance", "vesper", "kuroi",
+];
+
 fn embedded_fighter_files(id: &str) -> Option<(&'static [u8], &'static [u8])> {
     match id {
         "kestrel" => Some((
@@ -564,6 +569,22 @@ fn embedded_fighter_files(id: &str) -> Option<(&'static [u8], &'static [u8])> {
         "rook" => Some((
             include_bytes!("../../../../Content/Fighters/rook/rook.contentbundle/fighter.json"),
             include_bytes!("../../../../Content/Fighters/rook/rook.contentbundle/sheet.json"),
+        )),
+        "solis" => Some((
+            include_bytes!("../../../../Content/Fighters/solis/solis.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/solis/solis.contentbundle/sheet.json"),
+        )),
+        "vance" => Some((
+            include_bytes!("../../../../Content/Fighters/vance/vance.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/vance/vance.contentbundle/sheet.json"),
+        )),
+        "vesper" => Some((
+            include_bytes!("../../../../Content/Fighters/vesper/vesper.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/vesper/vesper.contentbundle/sheet.json"),
+        )),
+        "kuroi" => Some((
+            include_bytes!("../../../../Content/Fighters/kuroi/kuroi.contentbundle/fighter.json"),
+            include_bytes!("../../../../Content/Fighters/kuroi/kuroi.contentbundle/sheet.json"),
         )),
         "greybox" => Some((
             include_bytes!("../../../../Content/Fighters/greybox/greybox.contentbundle/fighter.json"),

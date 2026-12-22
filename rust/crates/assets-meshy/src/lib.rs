@@ -80,6 +80,7 @@ pub struct FighterAssetEntry {
     #[serde(default)]
     pub display_name: String,
     /// Rigged bind-pose `.glb` path (20k tris, 24-bone biped rooted at `Hips`, facing `+Z`).
+    /// Empty when no rig has been authored yet; see [`FighterAssetEntry::is_procedural`].
     pub glb_path: String,
     /// Separate animation bundle `.glb` files (`*_anims_anim1.glb`, `*_anims_anim2.glb`).
     #[serde(default)]
@@ -107,6 +108,17 @@ pub struct FighterAssetEntry {
     /// Maps `SpriteSelection` pose keys and semantic roles to glTF animation clips.
     pub clip_map: BTreeMap<String, AnimationClipMapping>,
     pub placeholder: PlaceholderMeshDescriptor,
+}
+
+impl FighterAssetEntry {
+    /// True when the entry references no files at all, so renderers draw the articulated fallback
+    /// rig from `model_height_m` and the tints.
+    pub fn is_procedural(&self) -> bool {
+        self.glb_path.is_empty()
+            && self.anim_glb_paths.is_empty()
+            && self.p1_textures.is_none()
+            && self.p2_textures.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -295,7 +307,46 @@ fn default_fighter_colors(id: &str) -> ([f32; 4], [f32; 4]) {
         "bruno" => ([0.24, 0.54, 0.86, 1.0], [0.92, 0.48, 0.22, 1.0]),
         "ilse" => ([0.88, 0.70, 0.22, 1.0], [0.72, 0.36, 0.88, 1.0]),
         "rook" => ([0.28, 0.76, 0.48, 1.0], [0.92, 0.32, 0.56, 1.0]),
+        "solis" => ([0.98, 0.56, 0.04, 1.0], [0.90, 0.90, 0.84, 1.0]),
+        "vance" => ([0.10, 0.58, 0.56, 1.0], [0.76, 0.62, 0.50, 1.0]),
+        "vesper" => ([0.46, 0.20, 0.72, 1.0], [0.66, 0.86, 0.30, 1.0]),
+        "kuroi" => ([0.12, 0.26, 0.50, 1.0], [0.50, 0.06, 0.12, 1.0]),
         _ => ([0.65, 0.65, 0.68, 1.0], [0.35, 0.42, 0.52, 1.0]),
+    }
+}
+
+/// Shipped fighters without authored Meshy `.glb` files yet: id, display name, height in meters.
+/// A manifest that lists one of these ids replaces the built-in entry.
+const PROCEDURAL_FIGHTERS: [(&str, &str, f32); 4] = [
+    ("solis", "Solis Drax", 1.78),
+    ("vance", "Vance Reyes", 1.88),
+    ("vesper", "Vesper Nyx", 1.68),
+    ("kuroi", "Kuroi Ren", 1.74),
+];
+
+/// Builds an entry that references no files. The empty `glb_path` matters on `wasm32`, where
+/// `meshy_asset_uri` cannot check for existence: any other path would yield a URI that 404s and
+/// leaves the fighter invisible instead of drawing the fallback rig.
+fn procedural_fighter(id: &str, display_name: &str, height_m: f32) -> FighterAssetEntry {
+    let (color, alt_tint) = default_fighter_colors(id);
+    FighterAssetEntry {
+        fighter_id: id.to_string(),
+        display_name: display_name.to_string(),
+        glb_path: String::new(),
+        anim_glb_paths: Vec::new(),
+        p1_textures: None,
+        p2_textures: None,
+        alt_material_tint: Some(alt_tint),
+        scale: 1.0,
+        facing_yaw_rad: std::f32::consts::FRAC_PI_2,
+        model_height_m: height_m,
+        feet_offset_y: 0.0,
+        root_motion: RootMotionConfig::default(),
+        clip_map: pilot_combat_clip_map(None),
+        placeholder: PlaceholderMeshDescriptor {
+            half_extents: [0.42, height_m * 0.5, 0.32],
+            color_rgba: color,
+        },
     }
 }
 
@@ -560,9 +611,22 @@ impl MeshyManifest {
 
     pub fn from_json_bytes(data: &[u8]) -> Result<Self, ManifestError> {
         if let Ok(raw) = serde_json::from_slice::<RawMeshyManifest>(data) {
-            return Ok(Self::from(raw));
+            return Ok(Self::from(raw).with_procedural_fighters());
         }
-        serde_json::from_slice::<Self>(data).map_err(|e| ManifestError::Decode(e.to_string()))
+        serde_json::from_slice::<Self>(data)
+            .map(Self::with_procedural_fighters)
+            .map_err(|e| ManifestError::Decode(e.to_string()))
+    }
+
+    /// Adds a built-in entry for each shipped fighter the manifest does not list.
+    fn with_procedural_fighters(mut self) -> Self {
+        for (id, display_name, height_m) in PROCEDURAL_FIGHTERS {
+            if self.fighter(id).is_none() {
+                self.fighters
+                    .push(procedural_fighter(id, display_name, height_m));
+            }
+        }
+        self
     }
 
     /// Loads `manifest.json` from `assets_dir` (or `ARCADE_FIGHTER_ASSETS_DIR` / default path)
@@ -675,10 +739,11 @@ impl MeshyManifest {
             fighters,
             stages,
         }
+        .with_procedural_fighters()
     }
 
     /// Validates schema integrity; when `asset_root` is `Some`, checks every referenced `.glb`
-    /// and texture file (excluding optional `greybox`) exists on disk.
+    /// and texture file (excluding optional `greybox` and procedural entries) exists on disk.
     pub fn validate(&self, asset_root: Option<&Path>) -> Result<(), ManifestError> {
         if self.schema_version != Self::CURRENT_SCHEMA_VERSION {
             return Err(ManifestError::UnsupportedSchemaVersion(self.schema_version));
@@ -701,7 +766,7 @@ impl MeshyManifest {
                 }
             }
             if let Some(root) = asset_root {
-                if f.fighter_id == "greybox" {
+                if f.fighter_id == "greybox" || f.is_procedural() {
                     continue;
                 }
                 if resolve_existing_asset(Some(root), &f.glb_path).is_none() {
@@ -1118,6 +1183,158 @@ mod tests {
             for prop in &s.prop_glbs {
                 let pp = resolve_existing_asset(Some(root), &prop.glb_path).expect("prop glb");
                 assert!(is_valid_glb_file(&pp), "invalid prop glb: {:?}", pp);
+            }
+        }
+    }
+
+    const NEW_FIGHTERS: [(&str, &str, f32); 4] = [
+        ("solis", "Solis Drax", 1.78),
+        ("vance", "Vance Reyes", 1.88),
+        ("vesper", "Vesper Nyx", 1.68),
+        ("kuroi", "Kuroi Ren", 1.74),
+    ];
+
+    fn fighter_json(id: &str) -> String {
+        format!(
+            r#""{id}": {{
+                "display_name": "From Manifest",
+                "height_m": 2.0,
+                "files": {{ "rigged_bind_pose": {{ "path": "{id}/{id}_rigged.glb" }} }},
+                "animation_clips": {{
+                    "idle": {{ "clip_name": "Idle", "file": "a.glb", "loop": true }},
+                    "walk_forward": {{ "clip_name": "Walk", "file": "a.glb", "loop": true }},
+                    "crouch": {{ "clip_name": "Crouch", "file": "a.glb" }},
+                    "jump": {{ "clip_name": "Jump", "file": "a.glb" }},
+                    "hit": {{ "clip_name": "Hit", "file": "a.glb" }},
+                    "block": {{ "clip_name": "Block", "file": "a.glb" }}
+                }}
+            }}"#
+        )
+    }
+
+    /// Production-schema manifest listing only `id`, as on a box without the new rigs.
+    fn raw_manifest(id: &str) -> MeshyManifest {
+        let json = format!(
+            r#"{{ "schema": 1, "fighters": {{ {} }}, "stages": {{}} }}"#,
+            fighter_json(id)
+        );
+        MeshyManifest::from_json_str(&json).expect("raw manifest")
+    }
+
+    #[test]
+    fn new_fighters_have_procedural_entries_with_and_without_a_manifest() {
+        for manifest in [MeshyManifest::placeholder_default(), raw_manifest("kestrel")] {
+            assert_eq!(manifest.validate(None), Ok(()));
+            for (id, name, height) in NEW_FIGHTERS {
+                let f = manifest.fighter(id).unwrap_or_else(|| panic!("missing {id}"));
+                assert_eq!(f.display_name, name);
+                assert_eq!(f.model_height_m, height, "{id}");
+                assert_eq!(f.placeholder.half_extents[1], height * 0.5, "{id}");
+                assert!(f.is_procedural(), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_manifest_without_new_fighters_is_backfilled() {
+        let mut manifest = MeshyManifest::placeholder_default();
+        manifest
+            .fighters
+            .retain(|f| NEW_FIGHTERS.iter().all(|(id, ..)| f.fighter_id != *id));
+        let json = serde_json::to_string(&manifest).expect("serialize");
+        let decoded = MeshyManifest::from_json_str(&json).expect("deserialize");
+        assert_eq!(decoded, MeshyManifest::placeholder_default());
+    }
+
+    #[test]
+    fn new_fighters_never_resolve_to_a_glb_uri() {
+        let manifest = MeshyManifest::placeholder_default();
+        let root = std::env::temp_dir();
+        for (id, ..) in NEW_FIGHTERS {
+            let f = manifest.fighter(id).unwrap();
+            assert_eq!(meshy_asset_uri(Some(&root), &f.glb_path), None, "{id}");
+            assert_eq!(meshy_asset_uri(None, &f.glb_path), None, "{id}");
+            // The wasm32 branch of `meshy_asset_uri`.
+            assert_eq!(normalize_meshy_uri(&f.glb_path), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn manifest_entry_replaces_procedural_entry_and_is_checked_on_disk() {
+        for (id, ..) in NEW_FIGHTERS {
+            let manifest = raw_manifest(id);
+            assert_eq!(manifest.validate(None), Ok(()));
+            let f = manifest.fighter(id).unwrap();
+            assert_eq!(f.display_name, "From Manifest");
+            assert_eq!(f.model_height_m, 2.0);
+            assert_eq!(f.alt_material_tint, Some(default_fighter_colors(id).1));
+            assert!(!f.is_procedural());
+            // Only fighters with no files at all skip the disk check.
+            assert_eq!(
+                manifest.validate(Some(Path::new("/nonexistent"))),
+                Err(ManifestError::MissingAssetFile(
+                    id.to_string(),
+                    format!("{id}/{id}_rigged.glb")
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_tints_are_distinct_across_the_roster() {
+        let ids = [
+            "kestrel", "bruno", "ilse", "rook", "solis", "vance", "vesper", "kuroi", "greybox",
+        ];
+        let tints: Vec<_> = ids
+            .iter()
+            .flat_map(|id| {
+                let (p1, p2) = default_fighter_colors(id);
+                [(*id, "P1", p1), (*id, "P2", p2)]
+            })
+            .collect();
+        for (i, a) in tints.iter().enumerate() {
+            assert!(a.2.iter().all(|c| (0.0..=1.0).contains(c)) && a.2[3] == 1.0);
+            for b in &tints[i + 1..] {
+                let dist = (0..3).map(|c| (a.2[c] - b.2[c]).powi(2)).sum::<f32>().sqrt();
+                assert!(dist > 0.15, "{a:?} too close to {b:?}: {dist}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_fighter_poses_and_moves_map_to_fallback_clips() {
+        let manifest = MeshyManifest::placeholder_default();
+        for (id, special, super_move) in [
+            ("solis", "sp_corona_kick_hk", "super_zenith"),
+            ("vance", "sp_vault_lk", "super_horizon"),
+            ("vesper", "sp_hollow_hk", "super_masquerade"),
+            ("kuroi", "sp_ghostwire_lk", "super_blackout"),
+        ] {
+            let clip = |pose: &str| {
+                manifest
+                    .resolve_clip(id, pose, &["idle_0".to_string()])
+                    .map(|c| c.clip_name.as_str())
+            };
+            for (pose, expected) in [
+                ("idle_0".to_string(), "Combat_Stance"),
+                ("walk_3".to_string(), "Walk_Fight_Forward"),
+                ("crouch_0".to_string(), "Squat_Stance"),
+                ("ko_0".to_string(), "Knock_Down"),
+                (format!("{id}_norm_lp_0"), "Left_Jab_from_Guard"),
+                (format!("{id}_norm_hp_1"), "Right_Uppercut_from_Guard"),
+                (format!("{id}_norm_lk_0"), "Simple_Kick"),
+                (format!("{id}_norm_hk_2"), "Lunge_Roundhouse_Kick_inplace"),
+                (format!("{id}_throw_lp_lk_0"), "Over_Shoulder_Throw"),
+            ] {
+                assert_eq!(clip(&pose), Some(expected), "{id} {pose}");
+            }
+            let entry = manifest.fighter(id).unwrap();
+            for (pose, key) in [(special, "attack_special"), (super_move, "attack_super")] {
+                assert_eq!(
+                    manifest.resolve_clip(id, &format!("{pose}_1"), &[]),
+                    entry.clip_map.get(key),
+                    "{id} {pose}"
+                );
             }
         }
     }
