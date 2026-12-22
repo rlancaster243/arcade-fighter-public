@@ -1,0 +1,340 @@
+use super::*;
+use assets_meshy::{FighterAssetEntry, facing_yaw_rad, meshy_asset_uri, sample_clip_time_secs};
+use bevy::image::ImageLoaderSettings;
+use render_api::{FighterRenderState, FighterSkinId};
+
+#[derive(Component)]
+pub(super) struct Fighter {
+    pub(super) slot: u8,
+    id: String,
+    skin: FighterSkinId,
+    textures: Option<[Handle<Image>; 3]>,
+    tint: Option<Color>,
+}
+
+impl Fighter {
+    fn state<'a>(&self, s: &'a RenderSnapshot) -> Option<&'a FighterRenderState> {
+        s.fighters.iter().find(|f| f.slot == self.slot)
+    }
+}
+
+#[derive(Component)]
+pub(super) struct Bundles(Vec<(String, meshy::Model)>);
+
+fn textures(
+    server: &AssetServer,
+    root: &MeshyAssetRootResource,
+    e: &FighterAssetEntry,
+) -> Option<[Handle<Image>; 3]> {
+    let t = e.p2_textures.as_ref()?;
+    let uri = |path: &str| meshy_asset_uri(root.0.as_deref(), path);
+    let linear = |path: String| {
+        server
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
+            .load(path)
+    };
+    Some([
+        server.load(uri(&t.basecolor)?),
+        linear(uri(&t.metallic_roughness)?),
+        linear(uri(&t.normal)?),
+    ])
+}
+
+fn placement(f: &FighterRenderState, entry: Option<&FighterAssetEntry>) -> Transform {
+    let yaw = entry.map_or(
+        if f.facing_right { 1. } else { -1. } * std::f32::consts::FRAC_PI_2,
+        |e| facing_yaw_rad(e, f.facing_right),
+    );
+    Transform::from_translation(
+        world(f.scene_x, f.scene_y) + Vec3::Y * entry.map_or(0., |e| e.feet_offset_y),
+    )
+    .with_rotation(Quat::from_rotation_y(yaw))
+    .with_scale(Vec3::splat(entry.map_or(1., |e| e.scale)))
+}
+
+pub(super) fn sync(
+    mut commands: Commands,
+    latest: Res<LatestRenderSnapshot>,
+    manifest: Res<MeshyManifestResource>,
+    root: Res<MeshyAssetRootResource>,
+    server: Option<Res<AssetServer>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut fighters: Query<(Entity, &Fighter, &mut Transform)>,
+) {
+    let Some(s) = &latest.0 else { return };
+    let mut occupied = [false; 2];
+    for (entity, rig, mut transform) in &mut fighters {
+        if let Some(f) = rig
+            .state(s)
+            .filter(|f| f.fighter_id == rig.id && f.skin == rig.skin)
+        {
+            *transform = placement(f, manifest.0.fighter(&rig.id));
+            occupied[rig.slot as usize] = true;
+        } else {
+            commands.entity(entity).despawn();
+        }
+    }
+    for f in &s.fighters {
+        if f.slot > 1 || std::mem::replace(&mut occupied[f.slot as usize], true) {
+            continue;
+        }
+        let entry = manifest.0.fighter(&f.fighter_id);
+        let alt = f.skin == FighterSkinId::Alternate;
+        let tint = entry
+            .and_then(|e| e.alt_material_tint)
+            .map(rgba)
+            .filter(|_| alt);
+        let mut rig = Fighter {
+            slot: f.slot,
+            id: f.fighter_id.clone(),
+            skin: f.skin,
+            textures: None,
+            tint,
+        };
+        let mut entity = commands.spawn((placement(f, entry), Visibility::default()));
+        let uri = |path: &str| meshy_asset_uri(root.0.as_deref(), path);
+        if let (Some(server), Some(e), Some(path)) = (
+            server.as_deref(),
+            entry,
+            entry.and_then(|e| uri(&e.glb_path)),
+        ) {
+            if alt {
+                rig.textures = textures(server, &root, e);
+            }
+            let bundles = e
+                .anim_glb_paths
+                .iter()
+                .filter_map(|path| Some((path.clone(), meshy::Model::load(server, uri(path)?))))
+                .collect();
+            entity.insert((meshy::scene(server, path), Bundles(bundles)));
+        } else {
+            let color = tint
+                .or_else(|| entry.map(|e| rgba(e.placeholder.color_rgba)))
+                .unwrap_or(Color::WHITE);
+            rig.tint = None;
+            mannequin::spawn(
+                &mut entity,
+                &mut meshes,
+                &mut materials,
+                f.slot,
+                entry.map_or(1.75, |e| e.model_height_m),
+                color,
+            );
+        }
+        entity.insert(rig);
+    }
+}
+
+struct Clip {
+    source: String,
+    name: String,
+    handle: Handle<AnimationClip>,
+    node: AnimationNodeIndex,
+}
+
+#[derive(Component)]
+pub(super) struct Playback {
+    slot: u8,
+    clips: Vec<Clip>,
+    hips: Option<Entity>,
+}
+
+#[derive(Component)]
+pub(super) struct StripMotion;
+
+pub(super) fn bind(
+    mut commands: Commands,
+    manifest: Res<MeshyManifestResource>,
+    gltfs: Res<Assets<Gltf>>,
+    converted: Res<Assets<meshy::Converted>>,
+    mut graphs: ResMut<Assets<AnimationGraph>>,
+    rigs: Query<(Entity, &Fighter, &Bundles)>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    players: Query<(), With<AnimationPlayer>>,
+) {
+    for (entity, rig, bundles) in &rigs {
+        let Some(player) = children
+            .iter_descendants(entity)
+            .find(|id| players.contains(*id))
+        else {
+            continue;
+        };
+        let Some(entry) = manifest.0.fighter(&rig.id) else {
+            continue;
+        };
+        let hips = children.iter_descendants(entity).find(|id| {
+            names
+                .get(*id)
+                .is_ok_and(|n| n.as_str() == entry.root_motion.root_bone)
+        });
+        // Don't publish a partial graph while the second bundle is still loading.
+        if bundles
+            .0
+            .iter()
+            .any(|(_, h)| h.get(&converted, &gltfs).is_none())
+        {
+            continue;
+        }
+        let mut graph = AnimationGraph::new();
+        let mut clips = Vec::new();
+        for (path, handle) in &bundles.0 {
+            let Some(gltf) = handle.get(&converted, &gltfs) else {
+                continue;
+            };
+            for (name, clip) in &gltf.named_animations {
+                let node = graph.add_clip(clip.clone(), 1., graph.root);
+                clips.push(Clip {
+                    source: path.clone(),
+                    name: name.to_string(),
+                    handle: clip.clone(),
+                    node,
+                });
+            }
+        }
+        commands.entity(player).insert((
+            AnimationGraphHandle(graphs.add(graph)),
+            Playback {
+                slot: rig.slot,
+                clips,
+                hips,
+            },
+        ));
+        commands.entity(entity).remove::<Bundles>();
+    }
+}
+
+pub(super) fn sample(
+    mut commands: Commands,
+    latest: Res<LatestRenderSnapshot>,
+    manifest: Res<MeshyManifestResource>,
+    clips: Res<Assets<AnimationClip>>,
+    mut players: Query<(&Playback, &mut AnimationPlayer)>,
+) {
+    let Some(s) = &latest.0 else { return };
+    for (playback, mut player) in &mut players {
+        let Some(f) = s.fighters.iter().find(|f| f.slot == playback.slot) else {
+            continue;
+        };
+        let Some(mapping) = manifest
+            .0
+            .resolve_clip(&f.fighter_id, &f.pose_key, &f.pose_fallbacks)
+        else {
+            continue;
+        };
+        let Some(clip) = playback
+            .clips
+            .iter()
+            .filter(|c| c.name == mapping.clip_name)
+            .max_by_key(|c| Some(&c.source) == mapping.source_glb.as_ref())
+        else {
+            continue;
+        };
+        let Some(asset) = clips.get(&clip.handle) else {
+            continue;
+        };
+        // A KO holds the authored final pose even as the round clock runs.
+        let tick = if f.pose_key == "ko_0" { 0 } else { f.pose_tick };
+        let time = sample_clip_time_secs(tick, mapping, asset.duration());
+        if !player.is_playing_animation(clip.node) {
+            player.stop_all();
+            if let Some(hips) = playback.hips {
+                if mapping.strip_hips_xz
+                    && manifest
+                        .0
+                        .fighter(&f.fighter_id)
+                        .is_some_and(|e| e.root_motion.strip_hips_xz)
+                {
+                    commands.entity(hips).insert(StripMotion);
+                } else {
+                    commands.entity(hips).remove::<StripMotion>();
+                }
+            }
+        }
+        player.play(clip.node).pause().set_seek_time(time);
+    }
+}
+
+pub(super) fn strip_motion(mut hips: Query<&mut Transform, With<StripMotion>>) {
+    for mut t in &mut hips {
+        t.translation.x = 0.;
+        t.translation.z = 0.;
+    }
+}
+
+#[derive(Component)]
+pub(super) struct InstanceMaterial {
+    base: Color,
+    emissive: LinearRgba,
+    swapped: bool,
+    flash: f32,
+}
+
+pub(super) fn materials(
+    mut commands: Commands,
+    latest: Res<LatestRenderSnapshot>,
+    rigs: Query<(Entity, &Fighter)>,
+    children: Query<&Children>,
+    mut parts: Query<(
+        &mut MeshMaterial3d<StandardMaterial>,
+        Option<&mut InstanceMaterial>,
+    )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    images: Option<Res<Assets<Image>>>,
+) {
+    let Some(s) = &latest.0 else { return };
+    for (root, rig) in &rigs {
+        let Some(f) = rig.state(s) else { continue };
+        let flash = f.hit_flash_blend.clamp(0., 1.);
+        let textures = rig.textures.as_ref().filter(|set| {
+            images
+                .as_ref()
+                .is_some_and(|images| set.iter().all(|h| images.contains(h)))
+        });
+        for id in children.iter_descendants(root) {
+            let Ok((mut handle, instance)) = parts.get_mut(id) else {
+                continue;
+            };
+            // glTF primitives can share a material across both fighters.
+            let mut initial;
+            let state = if let Some(instance) = instance {
+                instance.into_inner()
+            } else {
+                let Some(source) = materials.get(&handle.0).cloned() else {
+                    continue;
+                };
+                initial = InstanceMaterial {
+                    base: source.base_color,
+                    emissive: source.emissive,
+                    swapped: false,
+                    flash: -1.,
+                };
+                handle.0 = materials.add(source);
+                &mut initial
+            };
+            if state.flash == flash && state.swapped == textures.is_some() {
+                continue;
+            }
+            let Some(mut mat) = materials.get_mut(&handle.0) else {
+                continue;
+            };
+            if let Some([base, mr, normal]) = textures {
+                mat.base_color = state.base;
+                mat.base_color_texture = Some(base.clone());
+                mat.metallic_roughness_texture = Some(mr.clone());
+                mat.normal_map_texture = Some(normal.clone());
+                state.swapped = true;
+            } else if let Some(tint) = rig.tint {
+                mat.base_color = tint;
+            }
+            mat.emissive = state.emissive + LinearRgba::rgb(5., 5., 5.) * flash;
+            let first = state.flash < 0.;
+            state.flash = flash;
+            if first {
+                commands.entity(id).insert(InstanceMaterial { ..*state });
+            }
+        }
+    }
+}

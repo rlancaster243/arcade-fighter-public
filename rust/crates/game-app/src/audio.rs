@@ -1,0 +1,160 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use app_logic::MoveMetadataTable;
+use bevy::audio::{PlaybackMode, Volume};
+use bevy::prelude::*;
+use fight_core::{GameEvent, GameEventKind, GameSnapshot, MoveInputKind};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioManifestFile {
+    clips: Vec<AudioClipEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioClipEntry {
+    id: String,
+    file: String,
+    gain_q8: i32,
+    #[serde(rename = "loop", default)]
+    looping: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedSfxClip {
+    pub handle: Handle<AudioSource>,
+    pub gain: f32,
+    pub looping: bool,
+}
+
+/// Loaded WAV clip table from `Content/Audio/manifest.json`.
+#[derive(Resource, Default)]
+pub struct SfxBank {
+    pub clips: HashMap<String, LoadedSfxClip>,
+    pub active_ambient_stage: Option<String>,
+}
+
+#[derive(Component)]
+pub struct AmbientStageAudio;
+
+impl SfxBank {
+    pub fn load_from_content(content_dir: &Path, asset_server: &AssetServer) -> Self {
+        let manifest_path = content_dir.join("Audio").join("manifest.json");
+        let Ok(bytes) = fs::read(&manifest_path) else {
+            return Self::default();
+        };
+        let Ok(parsed) = serde_json::from_slice::<AudioManifestFile>(&bytes) else {
+            return Self::default();
+        };
+
+        let mut clips = HashMap::new();
+        for entry in parsed.clips {
+            let uri = format!("content://Audio/{}", entry.file);
+            let handle: Handle<AudioSource> = asset_server.load(uri);
+            let gain = (entry.gain_q8.clamp(0, 512) as f32) / 256.0;
+            clips.insert(
+                entry.id,
+                LoadedSfxClip {
+                    handle,
+                    gain,
+                    looping: entry.looping,
+                },
+            );
+        }
+
+        Self {
+            clips,
+            active_ambient_stage: None,
+        }
+    }
+
+    pub fn play_clip(&self, commands: &mut Commands, clip_id: &str, master_volume: f32) {
+        let Some(clip) = self.clips.get(clip_id) else {
+            return;
+        };
+        let linear = (clip.gain * master_volume).clamp(0.0, 2.0);
+        if linear <= 0.001 {
+            return;
+        }
+        commands.spawn((
+            AudioPlayer::new(clip.handle.clone()),
+            PlaybackSettings {
+                mode: PlaybackMode::Despawn,
+                volume: Volume::Linear(linear),
+                ..default()
+            },
+        ));
+    }
+}
+
+/// Maps deduplicated `fight_core::GameEvent`s to `Content/Audio/manifest.json` clip IDs
+/// matching Swift `SFXEventPlayer`.
+pub fn clip_id_for_event(
+    event: &GameEvent,
+    snapshot: &GameSnapshot,
+    move_meta: Option<&MoveMetadataTable>,
+) -> Option<&'static str> {
+    match event.kind {
+        GameEventKind::Hit => {
+            if let Some(table) = move_meta {
+                match table.move_input_kind_for_event(event, snapshot) {
+                    Some(MoveInputKind::SuperMove) => return Some("super"),
+                    Some(MoveInputKind::Special) => return Some("special"),
+                    _ => {}
+                }
+            }
+            if event.damage >= 90 {
+                Some("hit_heavy")
+            } else {
+                Some("hit_light")
+            }
+        }
+        GameEventKind::Block | GameEventKind::Chip => Some("block"),
+        GameEventKind::ThrowHit => Some("throw"),
+        GameEventKind::Knockdown => Some("hit_heavy"),
+        GameEventKind::RoundStart => Some("round_start"),
+        GameEventKind::RoundEnd | GameEventKind::MatchWin => Some("ko"),
+        GameEventKind::TimeOver => Some("time_over"),
+        GameEventKind::Whiff => Some("whiff"),
+        GameEventKind::None => None,
+    }
+}
+
+/// Spawns or swaps looping stage ambient audio (e.g. `ambient_bells` on `stage2`).
+pub fn sync_stage_ambient(
+    commands: &mut Commands,
+    bank: &mut SfxBank,
+    ambient_query: &Query<Entity, With<AmbientStageAudio>>,
+    stage_id: Option<&str>,
+    master_volume: f32,
+) {
+    let desired = stage_id.map(str::to_string);
+    if bank.active_ambient_stage == desired {
+        return;
+    }
+    for entity in ambient_query.iter() {
+        commands.entity(entity).despawn();
+    }
+    bank.active_ambient_stage = desired.clone();
+
+    if desired.as_deref() == Some("stage2") {
+        if let Some(clip) = bank.clips.get("ambient_bells") {
+            let linear = (clip.gain * master_volume * 0.65).clamp(0.0, 1.5);
+            if linear > 0.001 {
+                commands.spawn((
+                    AmbientStageAudio,
+                    AudioPlayer::new(clip.handle.clone()),
+                    PlaybackSettings {
+                        mode: if clip.looping { PlaybackMode::Loop } else { PlaybackMode::Once },
+                        volume: Volume::Linear(linear),
+                        ..default()
+                    },
+                ));
+            }
+        }
+    }
+}

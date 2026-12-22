@@ -2841,6 +2841,8 @@ dependencies = [
  "fight-core",
  "render-api",
  "render-bevy",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

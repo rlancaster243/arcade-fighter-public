@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use assets_meshy::MeshyManifest;
 use bevy::prelude::*;
 use render_api::RenderSnapshot;
@@ -16,46 +18,66 @@ impl Default for MeshyManifestResource {
     }
 }
 
-/// Phase 3 Bevy 2.5D rendering plugin boundary (GPT 6.3 Astra owns implementation inside this crate).
-/// Consumes ONLY `render_api::RenderSnapshot` and `assets_meshy::MeshyManifest`.
+/// Optional on-disk root directory for Meshy `.glb` and texture assets (mounted as `meshy://` in Bevy).
+#[derive(Resource, Default, Clone)]
+pub struct MeshyAssetRootResource(pub Option<PathBuf>);
+
+mod arena;
+mod effects;
+mod fighter;
+mod mannequin;
+mod meshy;
+
+use bevy::{app::AnimationSystems, transform::TransformSystems};
+
 pub struct ArcadeRenderPlugin;
 
 impl Plugin for ArcadeRenderPlugin {
+    fn finish(&self, app: &mut App) {
+        meshy::register(app);
+    }
     fn build(&self, app: &mut App) {
         app.init_resource::<LatestRenderSnapshot>()
             .init_resource::<MeshyManifestResource>()
-            .add_systems(Startup, setup_placeholder_scene)
-            .add_systems(Update, sync_render_snapshot);
+            .init_resource::<MeshyAssetRootResource>()
+            .add_systems(Startup, arena::camera)
+            // Read the complete snapshot after the host's Update systems.
+            .add_systems(
+                PostUpdate,
+                (
+                    arena::track,
+                    (arena::stage, fighter::sync, effects::sync)
+                        .run_if(resource_exists::<Assets<Mesh>>)
+                        .run_if(resource_exists::<Assets<StandardMaterial>>),
+                    (meshy::ready, fighter::bind)
+                        .run_if(resource_exists::<Assets<meshy::Converted>>),
+                    fighter::sample.run_if(resource_exists::<Assets<AnimationClip>>),
+                    fighter::materials.run_if(resource_exists::<Assets<StandardMaterial>>),
+                    mannequin::pose,
+                )
+                    .chain()
+                    .before(AnimationSystems)
+                    .before(TransformSystems::Propagate),
+            )
+            .add_systems(
+                PostUpdate,
+                fighter::strip_motion
+                    .after(AnimationSystems)
+                    .before(TransformSystems::Propagate),
+            );
     }
 }
 
-fn setup_placeholder_scene(mut commands: Commands) {
-    commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(0.0, 2.5, 9.5).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
-    ));
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 10_000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(4.0, 8.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+const PIXELS_PER_METER: f32 = 48.;
+const VIEW_WIDTH: f32 = 384. / PIXELS_PER_METER;
+
+fn world(x: i32, y: i32) -> Vec3 {
+    Vec3::new(x as f32 - 192., y as f32 - 32., 0.) / PIXELS_PER_METER
 }
 
-fn sync_render_snapshot(
-    snapshot: Res<LatestRenderSnapshot>,
-    manifest: Res<MeshyManifestResource>,
-) {
-    let Some(snap) = snapshot.0.as_ref() else {
-        return;
-    };
-    for fighter in &snap.fighters {
-        let _clip = manifest.0.resolve_clip(
-            &fighter.fighter_id,
-            &fighter.pose_key,
-            &fighter.pose_fallbacks,
-        );
-    }
+fn rgba([r, g, b, a]: [f32; 4]) -> Color {
+    Color::srgba(r, g, b, a)
 }
+
+#[cfg(test)]
+mod tests;

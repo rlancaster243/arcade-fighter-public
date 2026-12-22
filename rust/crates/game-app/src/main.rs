@@ -1,66 +1,322 @@
-use app_logic::{MatchSimulationFactory, RenderSnapshotBuilder};
+mod audio;
+mod cli;
+mod input;
+mod ui;
+
+use app_logic::{
+    ArcadeRunState, FXEventInbox, FighterDefinitionMap, FighterPick, MatchMode, MatchSetup,
+    MatchSimulationFactory, MenuReducer, MenuScreen, MenuShellState, MoveMetadataTable,
+    RenderSnapshotBuilder,
+};
+use assets_meshy::MeshyManifest;
+use bevy::app::AppExit;
+use bevy::asset::io::AssetSourceBuilder;
 use bevy::prelude::*;
-use fight_core::{ContentPaths, GameSnapshot, InputFrame, Simulation};
-use render_bevy::{ArcadeRenderPlugin, LatestRenderSnapshot};
+use fight_core::{
+    AIController, CPUAIController, Difficulty, GameSnapshot, PlayerSlot, SeededRNG, Simulation,
+};
+use render_bevy::{
+    ArcadeRenderPlugin, LatestRenderSnapshot, MeshyAssetRootResource, MeshyManifestResource,
+};
+
+use crate::audio::{AmbientStageAudio, SfxBank, clip_id_for_event, sync_stage_ambient};
+use crate::cli::AppConfig;
+use crate::input::{MatchInputState, collect_menu_commands, sample_combat_inputs};
+use crate::ui::{
+    HudContainer, MenuBodyText, MenuPanel, MenuTitleText, P1HealthFill, P1LabelText, P1MeterFill,
+    P1TrailFill, P2HealthFill, P2LabelText, P2MeterFill, P2TrailFill, RoundBannerText, TimerText,
+    setup_ui_overlay, update_ui_overlay,
+};
+
+const STAGE_IDS: [&str; 2] = ["stage1", "stage2"];
 
 #[derive(Resource)]
-struct MatchRuntime {
+struct MenuStateResource(MenuShellState);
+
+struct ActiveMatch {
+    setup: MatchSetup,
     sim: Simulation,
     snapshot: GameSnapshot,
     stage_id: String,
     builder: RenderSnapshotBuilder,
+    sfx_inbox: FXEventInbox,
+    move_meta: MoveMetadataTable,
+    ai_p2: Option<CPUAIController>,
+    ai_rng: SeededRNG,
 }
 
-fn setup_match(mut commands: Commands) {
-    let root = ContentPaths::repo_root();
-    let p1 = MatchSimulationFactory::load_fighter("kestrel", &root);
-    let p2 = MatchSimulationFactory::load_fighter("bruno", &root);
-    let stage_id = "stage1".to_string();
-    let (sim, _) = MatchSimulationFactory::make("kestrel", &p1, "bruno", &p2, &stage_id, &root)
-        .expect("failed to initialize match simulation");
+#[derive(Resource, Default)]
+struct ActiveMatchResource {
+    active: Option<ActiveMatch>,
+    match_counter: u64,
+}
+
+fn start_match_for_setup(
+    setup: &MatchSetup,
+    config: &AppConfig,
+    match_seed: u64,
+) -> Result<ActiveMatch, String> {
+    let p1 = MatchSimulationFactory::load_fighter(&setup.p1.id, &config.repo_root);
+    let p2 = MatchSimulationFactory::load_fighter(&setup.p2.id, &config.repo_root);
+    let stage_id = STAGE_IDS[setup.stage_index % STAGE_IDS.len()].to_string();
+    let (sim, _) = MatchSimulationFactory::make(
+        &setup.p1.id,
+        &p1,
+        &setup.p2.id,
+        &p2,
+        &stage_id,
+        &config.repo_root,
+    )?;
     let snapshot = MatchSimulationFactory::match_snapshot(
-        0xC0FFEE,
+        match_seed,
         &p1,
         &p2,
-        vec!["kestrel".to_string(), "bruno".to_string()],
+        vec![setup.p1.id.clone(), setup.p2.id.clone()],
     );
-    commands.insert_resource(MatchRuntime {
+    let defs = FighterDefinitionMap::roster_ordered(&setup.p1.id, &p1, &setup.p2.id, &p2);
+    let move_meta = MoveMetadataTable::from_fighter_defs(&defs);
+    let ai_p2 = match setup.mode {
+        MatchMode::Arcade => Some(CPUAIController::from_difficulty(setup.difficulty, match_seed)),
+        MatchMode::Versus => None,
+    };
+
+    Ok(ActiveMatch {
+        setup: setup.clone(),
         sim,
         snapshot,
         stage_id,
         builder: RenderSnapshotBuilder::new(),
-    });
+        sfx_inbox: FXEventInbox::new(),
+        move_meta,
+        ai_p2,
+        ai_rng: SeededRNG::new(match_seed ^ 0x5A5A_1234),
+    })
 }
 
-fn step_fixed_sim(
-    mut runtime: ResMut<MatchRuntime>,
+fn init_app_state(
+    mut commands: Commands,
+    config: Res<AppConfig>,
+    asset_server: Res<AssetServer>,
+    mut menu: ResMut<MenuStateResource>,
+    mut active_match: ResMut<ActiveMatchResource>,
     mut latest: ResMut<LatestRenderSnapshot>,
 ) {
-    let inputs = [InputFrame::default(), InputFrame::default()];
-    let MatchRuntime {
-        sim,
-        snapshot,
-        stage_id,
-        builder,
-    } = &mut *runtime;
-    if !snapshot.rules.match_over {
-        sim.step(&inputs, snapshot);
+    let bank = SfxBank::load_from_content(&config.content_dir, &asset_server);
+    commands.insert_resource(bank);
+
+    // Build an initial attract/background match so the 3D arena is immediately visible.
+    let initial_setup = MatchSetup {
+        mode: MatchMode::Arcade,
+        p1: FighterPick::from_index(0), // kestrel
+        p2: FighterPick::from_index(1), // bruno
+        stage_index: 0,
+        arcade_run: Some(ArcadeRunState::new()),
+        difficulty: Difficulty::Normal,
+    };
+
+    if config.quick_match {
+        menu.0.screen = MenuScreen::InMatch(initial_setup.clone());
     }
-    latest.0 = Some(builder.build(snapshot, stage_id, 1.0 / 60.0));
+
+    active_match.match_counter += 1;
+    let seed = 0xC0FFEE_u64.wrapping_add(active_match.match_counter);
+    if let Ok(mut m) = start_match_for_setup(&initial_setup, &config, seed) {
+        latest.0 = Some(m.builder.build(&m.snapshot, &m.stage_id, 1.0 / 60.0));
+        if config.quick_match {
+            active_match.active = Some(m);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_menu_and_transitions(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    gamepads: Query<&Gamepad>,
+    config: Res<AppConfig>,
+    mut menu: ResMut<MenuStateResource>,
+    mut active_match: ResMut<ActiveMatchResource>,
+    mut latest: ResMut<LatestRenderSnapshot>,
+    mut sfx_bank: ResMut<SfxBank>,
+    ambient_query: Query<Entity, With<AmbientStageAudio>>,
+    mut exit_events: MessageWriter<AppExit>,
+) {
+    let commands_in = collect_menu_commands(&keys, &gamepads);
+    let prev_screen = menu.0.screen.clone();
+    for cmd in commands_in {
+        MenuReducer::reduce(&mut menu.0, cmd);
+    }
+
+    if menu.0.requested_quit {
+        exit_events.write(AppExit::Success);
+        return;
+    }
+
+    // Start a fresh match whenever transitioning into `InMatch` from a non-paused screen.
+    if let MenuScreen::InMatch(setup) = menu.0.screen.clone() {
+        let came_from_pause = matches!(prev_screen, MenuScreen::MatchPaused(_));
+        let needs_new_match = active_match.active.is_none()
+            || (!came_from_pause
+                && active_match
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| a.setup != setup || a.snapshot.rules.match_over));
+        if needs_new_match {
+            active_match.match_counter += 1;
+            let seed = 0xA11CE_u64.wrapping_add(active_match.match_counter.wrapping_mul(31));
+            match start_match_for_setup(&setup, &config, seed) {
+                Ok(mut started) => {
+                    latest.0 = Some(
+                        started
+                            .builder
+                            .build(&started.snapshot, &started.stage_id, 1.0 / 60.0),
+                    );
+                    active_match.active = Some(started);
+                }
+                Err(err) => {
+                    MenuReducer::abort_failed_match_start(&mut menu.0, err);
+                }
+            }
+        }
+    }
+
+    let master_vol = (menu.0.preferences.sfx_volume_percent as f32 / 100.0).clamp(0.0, 1.0);
+    let active_stage = match &menu.0.screen {
+        MenuScreen::InMatch(_) | MenuScreen::MatchPaused(_) => {
+            active_match.active.as_ref().map(|a| a.stage_id.as_str())
+        }
+        _ => None,
+    };
+    sync_stage_ambient(
+        &mut commands,
+        &mut sfx_bank,
+        &ambient_query,
+        active_stage,
+        master_vol,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_fixed_sim(
+    mut commands: Commands,
+    mut menu: ResMut<MenuStateResource>,
+    mut active_match: ResMut<ActiveMatchResource>,
+    input_state: Res<MatchInputState>,
+    sfx_bank: Res<SfxBank>,
+    mut latest: ResMut<LatestRenderSnapshot>,
+) {
+    if !matches!(menu.0.screen, MenuScreen::InMatch(_)) {
+        return;
+    }
+    let Some(active) = active_match.active.as_mut() else {
+        return;
+    };
+
+    if !active.snapshot.rules.match_over {
+        let p2_frame = match active.ai_p2 {
+            Some(ai) => ai.inputs(PlayerSlot::P2, &active.snapshot, &mut active.ai_rng),
+            None => input_state.p2_frame,
+        };
+        let inputs = [input_state.p1_frame, p2_frame];
+        active.sim.step(&inputs, &mut active.snapshot);
+    }
+
+    // Play deduplicated combat SFX events from this tick.
+    active.sfx_inbox.receive(&active.snapshot);
+    let events = active.sfx_inbox.drain();
+    let master_vol = (menu.0.preferences.sfx_volume_percent as f32 / 100.0).clamp(0.0, 1.0);
+    for event in &events {
+        if let Some(clip_id) = clip_id_for_event(event, &active.snapshot, Some(&active.move_meta)) {
+            sfx_bank.play_clip(&mut commands, clip_id, master_vol);
+        }
+    }
+
+    latest.0 = Some(
+        active
+            .builder
+            .build(&active.snapshot, &active.stage_id, 1.0 / 60.0),
+    );
+
+    if active.snapshot.rules.match_over {
+        menu.0 = MenuReducer::finish_match(&menu.0, &active.snapshot);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_ui_system(
+    menu: Res<MenuStateResource>,
+    latest: Res<LatestRenderSnapshot>,
+    hud_vis: Query<&mut Visibility, (With<HudContainer>, Without<MenuPanel>)>,
+    panel_vis: Query<&mut Visibility, (With<MenuPanel>, Without<HudContainer>)>,
+    bar_nodes: ParamSet<(
+        Query<&mut Node, With<P1HealthFill>>,
+        Query<&mut Node, With<P1TrailFill>>,
+        Query<&mut Node, With<P2HealthFill>>,
+        Query<&mut Node, With<P2TrailFill>>,
+        Query<&mut Node, With<P1MeterFill>>,
+        Query<&mut Node, With<P2MeterFill>>,
+    )>,
+    texts: ParamSet<(
+        Query<&mut Text, With<TimerText>>,
+        Query<&mut Text, With<P1LabelText>>,
+        Query<&mut Text, With<P2LabelText>>,
+        Query<&mut Text, With<RoundBannerText>>,
+        Query<&mut Text, With<MenuTitleText>>,
+        Query<&mut Text, With<MenuBodyText>>,
+    )>,
+) {
+    update_ui_overlay(
+        &menu.0,
+        latest.0.as_ref(),
+        hud_vis,
+        panel_vis,
+        bar_nodes,
+        texts,
+    );
 }
 
 fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Arcade Fighter 2.5D".into(),
-                ..default()
-            }),
+    let config = AppConfig::parse_from_env_and_args();
+    let loaded_meshy = MeshyManifest::load_from_dir_or_default(config.assets_dir.as_deref());
+
+    let mut app = App::new();
+
+    if let Some(ref meshy_dir) = loaded_meshy.asset_root {
+        let dir_str = meshy_dir.to_string_lossy().into_owned();
+        app.register_asset_source("meshy", AssetSourceBuilder::platform_default(&dir_str, None));
+    }
+    let content_dir_str = config.content_dir.to_string_lossy().into_owned();
+    app.register_asset_source(
+        "content",
+        AssetSourceBuilder::platform_default(&content_dir_str, None),
+    );
+
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: "Arcade Fighter 2.5D".into(),
+            resolution: (1280, 720).into(),
             ..default()
-        }))
-        .add_plugins(ArcadeRenderPlugin)
-        .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_systems(Startup, setup_match)
-        .add_systems(FixedUpdate, step_fixed_sim)
-        .run();
+        }),
+        ..default()
+    }))
+    .add_plugins(ArcadeRenderPlugin)
+    .insert_resource(config)
+    .insert_resource(MeshyManifestResource(loaded_meshy.manifest))
+    .insert_resource(MeshyAssetRootResource(loaded_meshy.asset_root))
+    .insert_resource(MenuStateResource(MenuShellState::default()))
+    .insert_resource(ActiveMatchResource::default())
+    .insert_resource(MatchInputState::default())
+    .insert_resource(Time::<Fixed>::from_hz(60.0))
+    .add_systems(Startup, (setup_ui_overlay, init_app_state))
+    .add_systems(
+        Update,
+        (
+            sample_combat_inputs,
+            handle_menu_and_transitions,
+            sync_ui_system,
+        )
+            .chain(),
+    )
+    .add_systems(FixedUpdate, step_fixed_sim)
+    .run();
 }
