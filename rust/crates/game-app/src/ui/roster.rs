@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn shipped_metadata_matches_fighter_content() {
         let root = ContentPaths::repo_root();
-        for id in ["kestrel", "bruno", "ilse", "rook"] {
+        for id in FighterRoster::ENTRIES {
             let def = MatchSimulationFactory::load_fighter(id, &root);
             let p = fighter_profile(id);
             assert_eq!(p.health, def.health, "{id} health");

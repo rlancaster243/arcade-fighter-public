@@ -29,6 +29,8 @@ pub struct SideFrame {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HudFrame {
     pub tick: i32,
+    /// Upcoming ticks on which the round clock stands still.
+    pub hitstop: i32,
     pub stage_id: String,
     pub hud: HudRenderState,
     pub round: RoundRenderState,
@@ -58,6 +60,7 @@ impl HudFrame {
         };
         Self {
             tick: snap.tick,
+            hitstop: snap.hitstop_remaining,
             stage_id: snap.stage_id.clone(),
             hud: snap.hud,
             round: snap.round,
@@ -212,6 +215,12 @@ impl ComboTracker {
         self.since_hit = 0.0;
     }
 
+    /// Ends the combo without hiding it: it keeps its normal hold and fade, and the next hit starts
+    /// a new count.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
     pub fn advance(&mut self, dt: f32) {
         if self.count == 0 {
             return;
@@ -252,7 +261,10 @@ impl ComboTracker {
 pub enum BannerCue {
     Round(i32),
     FinalRound,
-    Fight,
+    /// `opening` is true for the match intro, false between rounds.
+    Fight {
+        opening: bool,
+    },
     Ko,
     DoubleKo,
     TimeOver,
@@ -265,27 +277,27 @@ impl BannerCue {
         match self {
             Self::Round(n) => format!("ROUND {n}"),
             Self::FinalRound => "FINAL ROUND".into(),
-            Self::Fight => "FIGHT!".into(),
-            Self::Ko => "K.O.!".into(),
-            Self::DoubleKo => "DOUBLE K.O.!".into(),
+            Self::Fight { .. } => "FIGHT!".into(),
+            Self::Ko => "K.O.".into(),
+            Self::DoubleKo => "DOUBLE K.O.".into(),
             Self::TimeOver => "TIME OVER".into(),
             Self::Wins(slot) => format!("P{} WINS!", slot + 1),
             Self::Draw => "DRAW GAME".into(),
         }
     }
 
-    /// Seconds on screen. Match verdicts stay up until the match view is left.
+    /// Seconds on screen. The fighters are live behind every banner, so cues stay brief: 1.0s for
+    /// the match intro, 1.4s for a whole round transition. Match verdicts stay up until the match
+    /// view is left.
     pub fn duration(self) -> f32 {
         match self {
-            Self::Round(_) | Self::FinalRound => 1.0,
-            Self::Fight => 0.7,
-            Self::Ko | Self::DoubleKo | Self::TimeOver => 1.0,
+            Self::Round(1) => 0.55,
+            Self::Round(_) | Self::FinalRound => 0.45,
+            Self::Fight { opening: true } => 0.45,
+            Self::Fight { opening: false } => 0.40,
+            Self::Ko | Self::DoubleKo | Self::TimeOver => 0.55,
             Self::Wins(_) | Self::Draw => f32::INFINITY,
         }
-    }
-
-    pub fn is_finish(self) -> bool {
-        matches!(self, Self::Ko | Self::DoubleKo | Self::TimeOver)
     }
 
     /// Slam-in scale with a small settle, then a slight grow on the way out.
@@ -323,50 +335,91 @@ impl BannerCue {
 pub struct BannerDirector {
     queue: VecDeque<BannerCue>,
     age: f32,
-    last_round: Option<RoundRenderState>,
-    /// Tick at which the round clock entered its final displayed second.
+    last: Option<LastFrame>,
+    /// Round-clock ticks elapsed since the clock entered its final displayed second.
     final_second: Option<i32>,
+    /// Whether each fighter's health was seen at zero during the current round.
+    saw_zero_health: [bool; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastFrame {
+    tick: i32,
+    hitstop: i32,
+    round: RoundRenderState,
+}
+
+impl LastFrame {
+    /// Ticks the round clock ran between this frame and `tick`; it stands still during hitstop.
+    fn clock_ticks_until(&self, tick: i32) -> i32 {
+        let elapsed = (tick - self.tick).max(0);
+        elapsed - self.hitstop.clamp(0, elapsed)
+    }
 }
 
 impl BannerDirector {
+    /// Clock ticks into the final second (of 60) from which a round end counts as a timeout. The
+    /// slack covers slow frames that first saw the final second a little late.
+    const TIMEOUT_TICKS: i32 = 58;
+
     pub fn current(&self) -> Option<(BannerCue, f32)> {
         self.queue.front().map(|&cue| (cue, self.age))
     }
 
     pub fn start_match(&mut self, frame: &HudFrame) {
-        self.play([Self::round_cue(&frame.round), BannerCue::Fight]);
+        self.play([
+            Self::round_cue(&frame.round),
+            BannerCue::Fight { opening: true },
+        ]);
         self.remember(frame);
     }
 
     pub fn observe(&mut self, frame: &HudFrame) {
-        if let Some(last) = self.last_round {
+        if let Some(last) = self.last {
             let now = &frame.round;
-            if now.match_over && !last.match_over {
-                let (p1, p2) = (frame.hud.p1_health, frame.hud.p2_health);
-                let finish = if p1 <= 0 && p2 <= 0 {
-                    BannerCue::DoubleKo
-                } else if p1 > 0 && p2 > 0 {
-                    BannerCue::TimeOver
-                } else {
-                    BannerCue::Ko
+            if now.match_over && !last.round.match_over {
+                // The final round is never reset, so its last health values are still visible.
+                let down = [0, 1].map(|s| self.saw_zero_health[s] || frame.health(s) <= 0);
+                let finish = match down {
+                    [true, true] => BannerCue::DoubleKo,
+                    [false, false] => BannerCue::TimeOver,
+                    _ => BannerCue::Ko,
                 };
                 let verdict = now.winner_slot.map_or(BannerCue::Draw, BannerCue::Wins);
                 self.play([finish, verdict]);
-            } else if now.round_number > last.round_number {
-                let drawn = (now.p1_rounds_won, now.p2_rounds_won)
-                    == (last.p1_rounds_won, last.p2_rounds_won);
-                // The finishing snapshot already shows the next round's full health, so a timeout
-                // is recognized by the last displayed second having (almost) fully elapsed.
-                let timed_out = self.final_second.is_some_and(|t| frame.tick - t >= 58);
-                let finish = match (timed_out, drawn) {
-                    (true, _) => BannerCue::TimeOver,
-                    (false, true) => BannerCue::DoubleKo,
-                    (false, false) => BannerCue::Ko,
-                };
-                self.play([finish, Self::round_cue(now), BannerCue::Fight]);
+            } else if now.round_number > last.round.round_number {
+                let finish = self.round_finish(&last, frame);
+                self.play([
+                    finish,
+                    Self::round_cue(now),
+                    BannerCue::Fight { opening: false },
+                ]);
             }
         }
         self.remember(frame);
+    }
+
+    /// How the round before `frame` ended. `frame` already shows the next round's full health, so
+    /// this works from what was seen earlier plus the hits that landed on the final tick.
+    fn round_finish(&self, last: &LastFrame, frame: &HudFrame) -> BannerCue {
+        match self.saw_zero_health {
+            [true, true] => return BannerCue::DoubleKo,
+            [false, false] => {}
+            _ => return BannerCue::Ko,
+        }
+        let hit_on_final_tick = frame.sides.iter().any(|s| s.hits_taken > 0);
+        let timed_out = !hit_on_final_tick
+            && self
+                .final_second
+                .is_some_and(|t| t + last.clock_ticks_until(frame.tick) >= Self::TIMEOUT_TICKS);
+        let wins = |r: &RoundRenderState| (r.p1_rounds_won, r.p2_rounds_won);
+        if timed_out {
+            BannerCue::TimeOver
+        } else if wins(&frame.round) == wins(&last.round) {
+            BannerCue::DoubleKo
+        } else {
+            BannerCue::Ko
+        }
     }
 
     pub fn advance(&mut self, dt: f32) {
@@ -382,20 +435,32 @@ impl BannerDirector {
         self.age = 0.0;
     }
 
-    /// True while the K.O. / TIME OVER beat plays, before the verdict.
-    pub fn finish_playing(&self) -> bool {
-        self.queue.front().is_some_and(|c| c.is_finish())
-    }
-
     fn play<const N: usize>(&mut self, cues: [BannerCue; N]) {
         self.queue = cues.into();
         self.age = 0.0;
     }
 
     fn remember(&mut self, frame: &HudFrame) {
-        self.last_round = Some(frame.round);
-        self.final_second = (frame.hud.timer_seconds == 1)
-            .then(|| self.final_second.unwrap_or(frame.tick));
+        let same_round = self
+            .last
+            .filter(|l| l.round.round_number == frame.round.round_number);
+        if same_round.is_none() {
+            self.saw_zero_health = [false; 2];
+            self.final_second = None;
+        }
+        for (side, saw) in self.saw_zero_health.iter_mut().enumerate() {
+            *saw |= frame.health(side) <= 0;
+        }
+        self.final_second =
+            (frame.hud.timer_seconds == 1).then(|| match (self.final_second, same_round) {
+                (Some(t), Some(last)) => t + last.clock_ticks_until(frame.tick),
+                _ => 0,
+            });
+        self.last = Some(LastFrame {
+            tick: frame.tick,
+            hitstop: frame.hitstop,
+            round: frame.round,
+        });
     }
 
     fn round_cue(round: &RoundRenderState) -> BannerCue {
@@ -473,13 +538,24 @@ impl ArcadeUiState {
 
     fn observe_step(&mut self, prev: &HudFrame, frame: &HudFrame) {
         self.banner.observe(frame);
-        if frame.round.round_number != prev.round.round_number {
-            self.combos = Default::default();
-            return;
-        }
+        let new_round = frame.round.round_number != prev.round.round_number;
         for attacker in 0..2 {
             let defender = 1 - attacker;
             let d = &frame.sides[defender];
+            if new_round {
+                // Sparks here are the finishing blow; health has already been refilled, so it took
+                // whatever was left. The finished combo then holds and fades like any other.
+                if d.hits_taken > 0 {
+                    self.combos[attacker].observe(HitSample {
+                        hits: d.hits_taken,
+                        health_lost: prev.health(defender),
+                        super_move: prev.sides[attacker].super_active,
+                        ..Default::default()
+                    });
+                }
+                self.combos[attacker].close();
+                continue;
+            }
             self.combos[attacker].observe(HitSample {
                 hits: d.hits_taken,
                 health_lost: prev.health(defender) - frame.health(defender),
@@ -490,13 +566,9 @@ impl ArcadeUiState {
         }
     }
 
-    /// The result modal waits for the K.O. beat, unless the player is already navigating it.
+    /// Every menu that takes input is visible, including the result modal during the K.O. beat.
     pub fn menu_revealed(&self) -> bool {
-        match self.menu.screen {
-            MenuScreen::InMatch(_) => false,
-            MenuScreen::Result(_) => !self.banner.finish_playing() || self.menu.cursor != 0,
-            _ => true,
-        }
+        !matches!(self.menu.screen, MenuScreen::InMatch(_))
     }
 }
 
@@ -513,7 +585,15 @@ pub fn p2_is_cpu(menu: &MenuShellState) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use app_logic::RenderSnapshotBuilder;
+    use fight_core::{
+        GameEvent, GameEventKind, MatchDirecting, MatchDirector, PlayerSlot, SimulationBootstrap,
+    };
+
     use super::*;
+
+    const OPENING_FIGHT: BannerCue = BannerCue::Fight { opening: true };
+    const NEXT_FIGHT: BannerCue = BannerCue::Fight { opening: false };
 
     fn hit(health_lost: i32) -> HitSample {
         HitSample {
@@ -631,7 +711,7 @@ mod tests {
     fn banner_plays_round_one_then_fight_then_clears() {
         let mut b = BannerDirector::default();
         b.start_match(&frame(0, 1, (0, 0)));
-        assert_eq!(drain(&mut b), [BannerCue::Round(1), BannerCue::Fight]);
+        assert_eq!(drain(&mut b), [BannerCue::Round(1), OPENING_FIGHT]);
         assert!(b.current().is_none());
     }
 
@@ -642,12 +722,12 @@ mod tests {
         b.observe(&frame(900, 2, (1, 0)));
         assert_eq!(
             drain(&mut b),
-            [BannerCue::Ko, BannerCue::Round(2), BannerCue::Fight]
+            [BannerCue::Ko, BannerCue::Round(2), NEXT_FIGHT]
         );
         b.observe(&frame(1800, 3, (1, 1)));
         assert_eq!(
             drain(&mut b),
-            [BannerCue::Ko, BannerCue::FinalRound, BannerCue::Fight]
+            [BannerCue::Ko, BannerCue::FinalRound, NEXT_FIGHT]
         );
     }
 
@@ -667,6 +747,103 @@ mod tests {
         assert_eq!(b.current().unwrap().0, BannerCue::TimeOver);
     }
 
+    /// K.O. at zero health on `timer == 1`, then hitstop carries the tick count past 58 before the
+    /// round changes.
+    #[test]
+    fn late_ko_during_hitstop_is_not_time_over() {
+        for (p1, p2, wins, expected) in [
+            (1000, 0, (1, 0), BannerCue::Ko),
+            (0, 1000, (0, 1), BannerCue::Ko),
+            (0, 0, (0, 0), BannerCue::DoubleKo),
+        ] {
+            let mut b = BannerDirector::default();
+            b.start_match(&frame(0, 1, (0, 0)));
+            let mut late = frame(5880, 1, (0, 0));
+            late.hud.timer_seconds = 1;
+            b.observe(&late);
+            late.tick = 5930;
+            late.hud.p1_health = p1;
+            late.hud.p2_health = p2;
+            b.observe(&late);
+            for tick in 5931..=5945 {
+                late.tick = tick;
+                b.observe(&late);
+            }
+            b.observe(&frame(5946, 2, wins));
+            assert_eq!(b.current().unwrap().0, expected);
+
+            // The latch belongs to that round only: the next one can still time out.
+            let mut late = frame(11_900, 2, wins);
+            late.hud.timer_seconds = 1;
+            b.observe(&late);
+            b.observe(&frame(11_960, 3, (1, 1)));
+            assert_eq!(b.current().unwrap().0, BannerCue::TimeOver);
+        }
+    }
+
+    /// Runs the real round rules through the final second, with 20 ticks of hitstop from an
+    /// earlier hit, and returns the banner shown when the round changes.
+    fn finish_in_final_second(lethal_clock_tick: Option<i32>, spark: bool) -> BannerCue {
+        let mut sim = SimulationBootstrap::greybox_match(7);
+        let mut director = MatchDirector::default();
+        let mut builder = RenderSnapshotBuilder::new();
+        let mut b = BannerDirector::default();
+        sim.rules.round_tick = MatchRules::ROUND_TICK_LIMIT - 70;
+        sim.fighters[1].health = 300;
+        let mut stopped = false;
+        for _ in 0..200 {
+            sim.events.clear();
+            let left = MatchRules::ROUND_TICK_LIMIT - sim.rules.round_tick;
+            if left == 40 && !stopped {
+                sim.rules.hitstop_remaining = 20;
+                stopped = true;
+            }
+            if lethal_clock_tick == Some(left) {
+                sim.fighters[1].health = 0;
+                if spark {
+                    sim.events.push(GameEvent {
+                        kind: GameEventKind::Hit,
+                        tick: sim.tick,
+                        attacker: PlayerSlot::P1,
+                        defender: PlayerSlot::P2,
+                        move_id: String::new(),
+                        damage: 300,
+                    });
+                }
+            }
+            director.apply_rules(&mut sim);
+            let snap = builder.build(&sim, "stage1", 1.0 / 60.0);
+            b.observe(&HudFrame::from_snapshot(&snap));
+            if sim.rules.round_number == 2 {
+                assert!(
+                    sim.fighters[1].health > 0,
+                    "health is refilled on the same tick"
+                );
+                return b.current().unwrap().0;
+            }
+        }
+        panic!("round never ended");
+    }
+
+    #[test]
+    fn real_round_rules_label_late_finishes_correctly() {
+        // A throw (no spark) with 10 clock ticks left, 70 snapshot ticks into the final second.
+        assert_eq!(finish_in_final_second(Some(10), false), BannerCue::Ko);
+        // A hit on the very last clock ticks.
+        assert_eq!(finish_in_final_second(Some(2), true), BannerCue::Ko);
+        assert_eq!(finish_in_final_second(Some(1), true), BannerCue::Ko);
+        assert_eq!(finish_in_final_second(None, false), BannerCue::TimeOver);
+    }
+
+    #[test]
+    fn banner_timing_is_brisk() {
+        let total = |cues: &[BannerCue]| cues.iter().map(|c| c.duration()).sum::<f32>();
+        assert!(total(&[BannerCue::Round(1), OPENING_FIGHT]) <= 1.001);
+        assert!(total(&[BannerCue::Ko, BannerCue::Round(2), NEXT_FIGHT]) <= 1.401);
+        assert_eq!(BannerCue::Ko.text(), "K.O.");
+        assert_eq!(BannerCue::DoubleKo.text(), "DOUBLE K.O.");
+    }
+
     #[test]
     fn banner_ends_match_with_finish_then_verdict() {
         let mut over = frame(2000, 2, (2, 0));
@@ -677,7 +854,6 @@ mod tests {
         let mut b = BannerDirector::default();
         b.start_match(&frame(0, 2, (1, 0)));
         b.observe(&over);
-        assert!(b.finish_playing());
         assert_eq!(drain(&mut b), [BannerCue::Ko, BannerCue::Wins(0)]);
         assert_eq!(b.current().unwrap().0.text(), "P1 WINS!");
 
@@ -699,7 +875,7 @@ mod tests {
 
     #[test]
     fn banner_pose_is_finite_and_bounded() {
-        for cue in [BannerCue::Fight, BannerCue::Ko, BannerCue::Wins(1)] {
+        for cue in [OPENING_FIGHT, NEXT_FIGHT, BannerCue::Ko, BannerCue::Wins(1)] {
             for i in 0..120 {
                 let age = i as f32 / 60.0;
                 assert!((0.9..=2.0).contains(&cue.scale(age)));
@@ -731,16 +907,17 @@ mod tests {
     }
 
     #[test]
-    fn new_round_resets_combo() {
-        let mut menu = MenuShellState::default();
-        let setup = super::super::tests::arcade_setup();
-        menu.screen = MenuScreen::InMatch(setup);
+    fn finishing_combo_survives_the_round_transition_then_decays() {
+        let menu = MenuShellState {
+            screen: MenuScreen::InMatch(super::super::tests::arcade_setup()),
+            ..Default::default()
+        };
         let mut ui = ArcadeUiState::default();
         let mut f = frame(0, 1, (0, 0));
         ui.advance(&menu, Some(&f), 0.0);
         for tick in 1..=2 {
             f.tick = tick;
-            f.hud.p2_health -= 70;
+            f.hud.p2_health -= 400;
             f.sides[1].hits_taken = 1;
             f.sides[1].reeling = true;
             ui.advance(&menu, Some(&f), 0.0);
@@ -750,10 +927,54 @@ mod tests {
         assert_eq!(ui.combos[0].label().as_deref(), Some("2 HIT!"));
         assert_eq!(ui.combos[1].label(), None);
 
+        // The finishing blow arrives together with the next round's refilled health.
         let mut next = frame(3, 2, (1, 0));
         next.sides[1].hits_taken = 1;
         ui.advance(&menu, Some(&next), 0.0);
-        assert_eq!(ui.combos[0], ComboTracker::default());
         assert_eq!(ui.banner.current().unwrap().0, BannerCue::Ko);
+        assert_eq!(ui.combos[0].label().as_deref(), Some("3 HIT!"));
+        assert_eq!(ui.combos[0].damage(), 1000);
+        assert_eq!(ui.combos[1].label(), None);
+
+        // It holds, fades, and clears on the usual timer.
+        next.sides[1].hits_taken = 0;
+        let mut step = |ui: &mut ArcadeUiState, dt: f32| {
+            next.tick += 1;
+            ui.advance(&menu, Some(&next), dt);
+        };
+        step(&mut ui, ComboTracker::HOLD);
+        assert!(ui.combos[0].label().is_some() && ui.combos[0].alpha() > 0.99);
+        step(&mut ui, ComboTracker::FADE * 0.5);
+        assert!((0.3..0.7).contains(&ui.combos[0].alpha()));
+        step(&mut ui, ComboTracker::FADE);
+        assert_eq!(ui.combos[0], ComboTracker::default());
+    }
+
+    #[test]
+    fn next_round_hit_or_rematch_replaces_the_finished_combo() {
+        let menu = MenuShellState {
+            screen: MenuScreen::InMatch(super::super::tests::arcade_setup()),
+            ..Default::default()
+        };
+        let mut ui = ArcadeUiState::default();
+        ui.advance(&menu, Some(&frame(0, 1, (0, 0))), 0.0);
+        ui.combos[0].observe(hit(50));
+        ui.combos[0].observe(hit(50));
+        let mut next = frame(1, 2, (1, 0));
+        ui.advance(&menu, Some(&next), 0.0);
+        let finished = ui.combos[0];
+        assert_eq!(finished.label().as_deref(), Some("2 HIT!"));
+
+        next.tick = 2;
+        next.hud.p2_health -= 30;
+        next.sides[1].hits_taken = 1;
+        next.sides[1].reeling = true;
+        ui.advance(&menu, Some(&next), 0.0);
+        assert_eq!(ui.combos[0].label(), None, "a new count starts at one");
+        assert_eq!(ui.combos[0].damage(), 30);
+
+        ui.combos[0] = finished;
+        ui.advance(&menu, Some(&frame(0, 1, (0, 0))), 0.0);
+        assert_eq!(ui.combos[0], ComboTracker::default(), "rematch");
     }
 }

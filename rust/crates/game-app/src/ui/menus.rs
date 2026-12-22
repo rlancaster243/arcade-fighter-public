@@ -29,6 +29,18 @@ const RESULT_ITEMS: [(&str, &str); 3] = [
     ("MAIN MENU", "Return to the main menu."),
 ];
 
+/// Fight controls as sampled by `input.rs`: action, P1, P2 (numpad / no-numpad alias).
+const CONTROLS: [(&str, &str, &str); 5] = [
+    ("MOVE", "W A S D", "ARROWS"),
+    ("L.PUNCH", "U", "NUM4 / O"),
+    ("H.PUNCH", "I", "NUM5 / P*"),
+    ("L.KICK", "J", "NUM1 / L"),
+    ("H.KICK", "K", "NUM2 / ;"),
+];
+/// `P` and `Tab` send the pause command, `Esc` sends back, which also pauses a running match.
+const PAUSE_KEYS: &str = "ESC / START / TAB / P";
+const P_KEY_NOTE: &str = "* P also pauses the match. Use NUM5 for P2 heavy punch.";
+
 /// Child of `MenuPanel` that owns the current screen's nodes.
 #[derive(Component)]
 pub struct MenuCanvas;
@@ -44,6 +56,18 @@ pub struct FocusPop;
 /// Marks one roster card, by roster index.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RosterCard(#[cfg_attr(not(test), allow(dead_code))] pub usize);
+
+/// Framed dialog box of the pause, result, and similar screens.
+#[derive(Component)]
+pub struct MenuModal;
+
+/// Key hints along the bottom edge.
+#[derive(Component)]
+pub struct HintBar;
+
+/// A fighter detail panel on character select.
+#[derive(Component)]
+pub struct FighterPanel;
 
 pub fn spawn_menu_panel(root: &mut ChildSpawnerCommands) {
     root.spawn((MenuPanel, cover(), BackgroundColor(Color::NONE)))
@@ -243,7 +267,7 @@ fn title_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState) {
         |logo| {
             accent_strip(logo, true, RED);
             accent_strip(logo, false, CYAN);
-            heavy(logo, MenuTitleText, headline(menu), 74.0, GOLD, RED);
+            heavy(logo, MenuTitleText, headline(menu), 68.0, GOLD, RED);
         },
     );
     p.spawn((
@@ -322,7 +346,7 @@ fn main_menu(p: &mut ChildSpawnerCommands, menu: &MenuShellState) {
             if let Some(alert) = &menu.alert_message {
                 notice(list, alert);
             }
-            menu_items(list, &MAIN_ITEMS, menu.cursor);
+            menu_items(list, &MAIN_ITEMS, menu.cursor, 56.0);
         });
     });
     spacer(p, 1.0);
@@ -422,7 +446,8 @@ fn character_select(
     p.spawn(Node {
         width: pct(100.0),
         flex_grow: 1.0,
-        min_height: px(0.0),
+        // Never squeezed below the panels' height, so they cannot spill over the roster cards.
+        flex_shrink: 0.0,
         justify_content: JustifyContent::SpaceBetween,
         align_items: AlignItems::Center,
         ..default()
@@ -468,7 +493,8 @@ fn character_select(
                 tags.push(("CPU", SIDE[1]));
             }
             let focus = (i == cursor).then_some(SIDE[active_side]);
-            roster_card(grid, i, id, focus, &tags, dense);
+            let locked = (p1_lock == Some(id)).then_some(SIDE[0]);
+            roster_card(grid, i, id, focus, locked, &tags, dense);
         }
     });
     footer(
@@ -483,23 +509,35 @@ fn roster_card(
     index: usize,
     id: &str,
     focus: Option<Color>,
+    locked: Option<Color>,
     tags: &[(&str, Color)],
     dense: bool,
 ) {
     let f = fighter_profile(id);
-    let (width, crest) = if dense { (112.0, 34.0) } else { (134.0, 56.0) };
+    let (width, crest) = if dense { (108.0, 32.0) } else { (128.0, 46.0) };
+    let edge = match (locked, focus) {
+        // Both players on one card: split the frame between their colors.
+        (Some(lock), Some(cursor)) => BorderColor {
+            left: lock,
+            top: lock,
+            right: cursor,
+            bottom: cursor,
+        },
+        (lock, cursor) => BorderColor::all(cursor.or(lock).unwrap_or(EDGE)),
+    };
+    let lit = focus.is_some() || locked.is_some();
     let mut card = grid.spawn((
         RosterCard(index),
         Node {
             width: px(width),
             align_items: AlignItems::Center,
-            padding: UiRect::axes(px(5.0), px(7.0)),
+            padding: UiRect::axes(px(5.0), px(5.0)),
             border: UiRect::all(px(3.0)),
             border_radius: BorderRadius::all(px(8.0)),
-            ..column(4.0)
+            ..column(3.0)
         },
-        BackgroundColor(if focus.is_some() { PANEL_RAISED } else { PANEL }),
-        BorderColor::all(focus.unwrap_or(EDGE)),
+        BackgroundColor(if lit { PANEL_RAISED } else { PANEL }),
+        edge,
         UiTransform::IDENTITY,
     ));
     if let Some(color) = focus {
@@ -519,7 +557,7 @@ fn roster_card(
         c.spawn(label(
             f.short.clone(),
             16.0,
-            if focus.is_some() { WHITE } else { MUTED },
+            if lit { WHITE } else { MUTED },
         ));
         if !dense {
             c.spawn(label(f.archetype.clone(), 11.0, f.accent));
@@ -541,6 +579,7 @@ fn fighter_panel(parent: &mut ChildSpawnerCommands, s: &SelectSide) {
     let color = SIDE[s.side];
     parent
         .spawn((
+            FighterPanel,
             Node {
                 width: px(330.0),
                 max_width: pct(42.0),
@@ -615,7 +654,7 @@ fn pause_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState, setup: &Mat
     modal(p, 560.0, GOLD, |m| {
         modal_title(m, menu, GOLD);
         matchup(m, setup, None);
-        menu_items(m, &PAUSE_ITEMS, menu.cursor);
+        menu_items(m, &PAUSE_ITEMS, menu.cursor, 56.0);
     });
     spacer(p, 1.0);
     footer(p, menu, &[("UP / DOWN", "MOVE"), ("ENTER / A", "SELECT"), ("ESC / B", "RESUME")]);
@@ -627,12 +666,16 @@ fn result_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState, r: &MatchR
         Some(PlayerSlot::P2) => SIDE[1],
         None => GOLD,
     };
-    // The HUD and the verdict banner own the top of the screen.
+    // The HUD and the verdict banner (y = 108..212) own the top of the screen. At 1280x720, going
+    // up from the bottom: 24 padding + 37 key hints + 30 description + 10 gap puts the modal's
+    // bottom edge at y = 619. It is 8 border + 36 padding + 41 title + 48 matchup + 26 stage +
+    // 3 * 44 items + 5 * 11 gaps = 346 tall, so its top edge is at y = 273: 61px clear.
+    // `verdict_banner_clears_timer_and_result_modal` checks this against the real layout.
     spacer(p, 1.0);
     modal(p, 600.0, color, |m| {
         modal_title(m, menu, color);
         matchup(m, &r.setup, Some((r.p1_rounds_won, r.p2_rounds_won)));
-        menu_items(m, &RESULT_ITEMS, menu.cursor);
+        menu_items(m, &RESULT_ITEMS, menu.cursor, 44.0);
     });
     p.spawn(Node {
         height: px(10.0),
@@ -671,21 +714,9 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState, pane: Se
             setting_row(b, "SFX VOLUME", &format!("{volume}%"), |r| slider(r, volume));
         });
         settings_pane(tabs, "CONTROLS", pane == SettingsPane::Controls, |b| {
-            for (action, p1, p2) in [
-                ("", "P1", "P2"),
-                ("MOVE", "W A S D", "ARROWS"),
-                ("L.PUNCH", "U", "NUM4 / O"),
-                ("H.PUNCH", "I", "NUM5 / P"),
-                ("L.KICK", "J", "NUM1 / L"),
-                ("H.KICK", "K", "NUM2 / ;"),
-            ] {
+            let mut line = |cells: &[(&str, f32, Color)]| {
                 b.spawn(row(6.0)).with_children(|r| {
-                    let heading = action.is_empty();
-                    for (text, width, color) in [
-                        (action, 78.0, MUTED),
-                        (p1, 84.0, if heading { SIDE[0] } else { WHITE }),
-                        (p2, 100.0, if heading { SIDE[1] } else { WHITE }),
-                    ] {
+                    for &(text, width, color) in cells {
                         r.spawn((
                             Node {
                                 width: px(width),
@@ -695,7 +726,13 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState, pane: Se
                         ));
                     }
                 });
+            };
+            line(&[("", 78.0, MUTED), ("P1", 84.0, SIDE[0]), ("P2", 100.0, SIDE[1])]);
+            for (action, p1, p2) in CONTROLS {
+                line(&[(action, 78.0, MUTED), (p1, 84.0, WHITE), (p2, 100.0, WHITE)]);
             }
+            line(&[("PAUSE", 78.0, MUTED), (PAUSE_KEYS, 210.0, WHITE)]);
+            b.spawn(paragraph(P_KEY_NOTE, 12.0, GOLD));
         });
     });
     spacer(p, 1.0);
@@ -834,11 +871,12 @@ fn footer(p: &mut ChildSpawnerCommands, menu: &MenuShellState, hints: &[(&str, &
 
 fn hint_bar(p: &mut ChildSpawnerCommands, hints: &[(&str, &str)]) {
     p.spawn((
+        HintBar,
+        // One line: every hint set fits the reference width, and wrapping would trigger on
+        // sub-pixel rounding at fractional UI scales.
         Node {
-            flex_wrap: FlexWrap::Wrap,
             justify_content: JustifyContent::Center,
             padding: UiRect::axes(px(18.0), px(7.0)),
-            row_gap: px(6.0),
             border_radius: BorderRadius::all(px(6.0)),
             flex_shrink: 0.0,
             ..row(22.0)
@@ -865,7 +903,12 @@ fn hint_bar(p: &mut ChildSpawnerCommands, hints: &[(&str, &str)]) {
     });
 }
 
-fn menu_items(p: &mut ChildSpawnerCommands, items: &[(&str, &str)], cursor: usize) {
+fn menu_items(
+    p: &mut ChildSpawnerCommands,
+    items: &[(&str, &str)],
+    cursor: usize,
+    height: f32,
+) {
     for (i, (text, _)) in items.iter().enumerate() {
         let focused = i == cursor;
         let mut wrapper = p.spawn((
@@ -887,7 +930,7 @@ fn menu_items(p: &mut ChildSpawnerCommands, items: &[(&str, &str)], cursor: usiz
         wrapper.with_children(|w| {
             let outer = Node {
                 width: pct(100.0),
-                height: px(56.0),
+                height: px(height),
                 ..default()
             };
             let inner = Node {
@@ -941,6 +984,7 @@ fn modal(
     content: impl FnOnce(&mut ChildSpawnerCommands),
 ) {
     p.spawn((
+        MenuModal,
         Node {
             width: px(width),
             max_width: pct(96.0),

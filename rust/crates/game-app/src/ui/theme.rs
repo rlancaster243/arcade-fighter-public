@@ -251,11 +251,14 @@ pub fn animate_pulses(
     }
 }
 
-/// UI scale for a window size: fits the 1280x720 reference, clamped for legibility, and stepped
+/// Low enough that phone-width browser viewports still get the full reference width.
+const MIN_UI_SCALE: f32 = 0.30;
+
+/// UI scale for a window size: fits the 1280x720 reference down to ~384x216, and is stepped
 /// so that dragging a window edge does not rasterize a new font atlas every frame.
 pub fn ui_scale_for(width: f32, height: f32) -> f32 {
     let fit = (width / 1280.0).min(height / 720.0);
-    ((fit * 20.0).floor() / 20.0).clamp(0.5, 3.0)
+    ((fit * 20.0).floor() / 20.0).clamp(MIN_UI_SCALE, 3.0)
 }
 
 pub fn fit_ui_scale(
@@ -293,7 +296,9 @@ mod tests {
     fn ui_scale_fits_reference_and_small_viewports() {
         assert_eq!(ui_scale_for(1280.0, 720.0), 1.0);
         assert_eq!(ui_scale_for(1920.0, 1080.0), 1.5);
-        assert_eq!(ui_scale_for(390.0, 844.0), 0.5);
+        assert_eq!(ui_scale_for(640.0, 360.0), 0.5);
+        assert_eq!(ui_scale_for(390.0, 844.0), 0.3);
+        assert_eq!(ui_scale_for(200.0, 100.0), MIN_UI_SCALE);
         assert!(ui_scale_for(1000.0, 720.0) < 0.8);
     }
 }

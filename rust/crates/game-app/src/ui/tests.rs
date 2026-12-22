@@ -7,6 +7,7 @@ use app_logic::{
     AppPreferences, CharacterSelectContext, FighterPick, FighterRoster, MatchMode,
     MatchResultSummary, MatchSetup, SettingsPane,
 };
+use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
 use bevy::time::TimeUpdateStrategy;
 use fight_core::{Difficulty, PlayerSlot};
 use render_api::{
@@ -14,9 +15,9 @@ use render_api::{
     SparkRenderEvent,
 };
 
-use super::hud::{BannerRoot, ComboCallout, ComboText, HudPart};
-use super::menus::RosterCard;
-use super::theme::{GOLD, SOCKET};
+use super::hud::{BannerRoot, BannerSubtitle, ComboCallout, ComboText, HudPart, NameClip};
+use super::menus::{FighterPanel, HintBar, MenuModal, RosterCard};
+use super::theme::{GOLD, SIDE, SOCKET};
 use super::*;
 
 pub fn arcade_setup() -> MatchSetup {
@@ -60,7 +61,14 @@ fn drive_overlay(
         Query<&mut Text, With<MenuBodyText>>,
     )>,
 ) {
-    update_ui_overlay(&menu.0, snap.0.as_ref(), hud_vis, panel_vis, bar_nodes, texts);
+    update_ui_overlay(
+        &menu.0,
+        snap.0.as_ref(),
+        hud_vis,
+        panel_vis,
+        bar_nodes,
+        texts,
+    );
 }
 
 fn fighter(slot: u8, id: &str) -> FighterRenderState {
@@ -126,7 +134,9 @@ impl Harness {
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
-            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
             .insert_resource(TestMenu(MenuShellState {
                 screen,
                 ..Default::default()
@@ -147,8 +157,29 @@ impl Harness {
         self
     }
 
+    /// P1 wins the match by K.O.
+    fn finish_match(&mut self) {
+        let s = self.snap();
+        s.tick += 1;
+        s.hud.p2_health = 0;
+        s.round.p1_rounds_won = 2;
+        s.round.match_over = true;
+        s.round.winner_slot = Some(0);
+        self.menu().screen = MenuScreen::Result(MatchResultSummary {
+            setup: arcade_setup(),
+            winner: Some(PlayerSlot::P1),
+            p1_rounds_won: 2,
+            p2_rounds_won: 0,
+        });
+    }
+
     fn menu(&mut self) -> &mut MenuShellState {
-        &mut self.app.world_mut().resource_mut::<TestMenu>().into_inner().0
+        &mut self
+            .app
+            .world_mut()
+            .resource_mut::<TestMenu>()
+            .into_inner()
+            .0
     }
 
     fn snap(&mut self) -> &mut RenderSnapshot {
@@ -194,6 +225,251 @@ impl Harness {
             other => panic!("unexpected width {other:?}"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real layout (fonts, flexbox, UiScale) without a renderer
+// ---------------------------------------------------------------------------------------------
+
+impl Harness {
+    fn with_layout(mut self, width: u32, height: u32) -> Self {
+        self.app.add_plugins((
+            WindowPlugin {
+                primary_window: Some(Window {
+                    resolution: (width, height).into(),
+                    ..default()
+                }),
+                ..default()
+            },
+            bevy::asset::AssetPlugin::default(),
+            bevy::input::InputPlugin,
+            bevy::image::ImagePlugin::default(),
+            bevy::image::TextureAtlasPlugin,
+            bevy::input_focus::InputFocusPlugin,
+            bevy::picking::DefaultPickingPlugins,
+            bevy::text::TextPlugin,
+            bevy::ui::UiPlugin,
+        ));
+        let world = self.app.world_mut();
+        world.spawn((
+            Camera2d,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::new(width, height),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+        ));
+        self
+    }
+
+    /// Laid-out rectangles in window pixels.
+    fn rects<C: Component>(&mut self) -> Vec<Rect> {
+        let world = self.app.world_mut();
+        world
+            .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<C>>()
+            .iter(world)
+            .map(|(node, transform)| Rect::from_center_size(transform.translation, node.size()))
+            .collect()
+    }
+
+    fn rect<C: Component>(&mut self) -> Rect {
+        let rects = self.rects::<C>();
+        assert_eq!(rects.len(), 1);
+        assert!(
+            rects[0].width() > 0.0 && rects[0].height() > 0.0,
+            "{rects:?}"
+        );
+        rects[0]
+    }
+}
+
+const VIEWPORTS: [(u32, u32); 7] = [
+    (1280, 720),
+    (1920, 1080),
+    (1000, 720),
+    (1280, 400),
+    (640, 360),
+    (480, 270),
+    (390, 844),
+];
+
+#[test]
+fn verdict_banner_clears_timer_and_result_modal() {
+    for (w, h) in VIEWPORTS {
+        let mut ui =
+            Harness::new(MenuScreen::InMatch(arcade_setup()), Some(snapshot())).with_layout(w, h);
+        ui.frames(2);
+        ui.finish_match();
+        ui.frames(80);
+        let scale = theme::ui_scale_for(w as f32, h as f32);
+        assert_eq!(ui.texts::<BannerSubtitle>(), ["KESTREL VANE"]);
+        let banner = ui.rect::<BannerRoot>();
+        let subtitle = ui.rect::<BannerSubtitle>();
+        let modal = ui.rect::<MenuModal>();
+        assert!(
+            subtitle.max.y <= banner.max.y,
+            "{w}x{h}: {subtitle:?} {banner:?}"
+        );
+        let gap = (modal.min.y - banner.max.y) / scale;
+        assert!(gap >= 30.0, "{w}x{h}: gap {gap}");
+        assert!(modal.max.y <= h as f32, "{w}x{h}: {modal:?}");
+
+        let world = ui.app.world_mut();
+        let timer_bottom = world
+            .query::<(&HudPart, &ComputedNode, &UiGlobalTransform)>()
+            .iter(world)
+            .filter(|(p, ..)| matches!(p, HudPart::StageLabel))
+            .map(|(_, n, t)| t.translation.y + n.size().y / 2.0)
+            .next()
+            .unwrap();
+        assert!(
+            timer_bottom <= banner.min.y + 1.0,
+            "{w}x{h}: {timer_bottom} {banner:?}"
+        );
+    }
+}
+
+#[test]
+fn long_names_and_title_stay_inside_their_boxes() {
+    for (w, h) in VIEWPORTS.into_iter().chain([(320, 568)]) {
+        let mut snap = snapshot();
+        snap.fighters = vec![fighter(0, "bruno"), fighter(1, "bruno")];
+        let mut ui =
+            Harness::new(MenuScreen::InMatch(arcade_setup()), Some(snap)).with_layout(w, h);
+        ui.frames(3);
+        let world = ui.app.world_mut();
+        let timer = world
+            .query::<(&HudPart, &ComputedNode, &UiGlobalTransform)>()
+            .iter(world)
+            .find(|(p, ..)| matches!(p, HudPart::TimerFrame))
+            .map(|(_, n, t)| Rect::from_center_size(t.translation, n.size()))
+            .unwrap();
+        let clips: Vec<(usize, Rect)> = world
+            .query::<(&NameClip, &ComputedNode, &UiGlobalTransform)>()
+            .iter(world)
+            .map(|(c, n, t)| (c.0, Rect::from_center_size(t.translation, n.size())))
+            .collect();
+        assert_eq!(clips.len(), 2);
+        for (side, clip) in clips {
+            if side == 0 {
+                assert!(clip.max.x < timer.min.x, "{w}x{h}: {clip:?} {timer:?}");
+            } else {
+                assert!(clip.min.x > timer.max.x, "{w}x{h}: {clip:?} {timer:?}");
+            }
+        }
+        if w >= 384 {
+            let full = ui.rect::<P1LabelText>().width();
+            assert!(
+                ui.rects::<NameClip>()
+                    .iter()
+                    .all(|c| c.width() >= full - 1.0)
+            );
+        }
+
+        ui.menu().screen = MenuScreen::Title;
+        ui.frames(3);
+        for title in ui.rects::<MenuTitleText>() {
+            assert!(
+                title.width() > 0.0 && title.width() < 0.88 * w as f32,
+                "{w}x{h}: {title:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn roster_cards_never_touch_fighter_panels() {
+    for (w, h) in VIEWPORTS.into_iter().chain([(320, 180), (700, 150)]) {
+        let screen = MenuScreen::CharacterSelect(CharacterSelectContext::Arcade {
+            player_fighter: FighterPick::from_index(0),
+        });
+        let mut ui = Harness::new(screen, None).with_layout(w, h);
+        ui.menu().character_cursor = 1;
+        ui.frames(30);
+        let panels = ui.rects::<FighterPanel>();
+        let cards = ui.rects::<RosterCard>();
+        assert_eq!((panels.len(), cards.len()), (2, FighterRoster::count()));
+        for panel in &panels {
+            for card in &cards {
+                assert!(panel.max.y <= card.min.y, "{w}x{h}: {panel:?} {card:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn key_hints_stay_on_one_line_inside_their_bar() {
+    for (w, h) in VIEWPORTS.into_iter().chain([(1279, 719)]) {
+        let mut ui = Harness::new(MenuScreen::MainMenu, None).with_layout(w, h);
+        ui.frames(30);
+        let bar = ui.rect::<HintBar>();
+        assert!(
+            bar.min.x >= 0.0 && bar.max.x <= w as f32,
+            "{w}x{h}: {bar:?}"
+        );
+        let world = ui.app.world_mut();
+        let hints = world
+            .query_filtered::<&Children, With<HintBar>>()
+            .single(world)
+            .unwrap()
+            .to_vec();
+        assert_eq!(hints.len(), 3);
+        for hint in hints {
+            let node = world.get::<ComputedNode>(hint).unwrap().size();
+            let center = world.get::<UiGlobalTransform>(hint).unwrap().translation;
+            let hint = Rect::from_center_size(center, node);
+            assert!(
+                hint.min.y >= bar.min.y && hint.max.y <= bar.max.y,
+                "{w}x{h}: {hint:?} {bar:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn locked_in_card_has_a_p1_border() {
+    let border = |h: &mut Harness, index: usize| {
+        let world = h.app.world_mut();
+        world
+            .query::<(&RosterCard, &BorderColor)>()
+            .iter(world)
+            .find(|(c, _)| c.0 == index)
+            .map(|(_, b)| *b)
+            .unwrap()
+    };
+    let mut h = Harness::new(
+        MenuScreen::CharacterSelect(CharacterSelectContext::Versus {
+            selecting: PlayerSlot::P2,
+            p1: Some(FighterPick::from_index(0)),
+            p2: None,
+        }),
+        None,
+    );
+    h.menu().character_cursor = 2;
+    h.frames(1);
+    assert_eq!(border(&mut h, 0), BorderColor::all(SIDE[0]));
+    assert_eq!(border(&mut h, 2), BorderColor::all(SIDE[1]));
+
+    h.menu().character_cursor = 0;
+    h.frames(1);
+    let both = border(&mut h, 0);
+    assert_eq!((both.left, both.right), (SIDE[0], SIDE[1]));
+}
+
+#[test]
+fn settings_list_pause_and_flag_the_p_key() {
+    let mut h = Harness::new(MenuScreen::Settings(SettingsPane::Controls), None);
+    h.frames(1);
+    let texts = h.all_text();
+    let has = |s: &str| texts.iter().any(|t| t == s);
+    assert!(has("PAUSE") && has("ESC / START / TAB / P"), "{texts:?}");
+    assert!(has("NUM5 / P*") && !has("NUM5 / P"));
+    assert!(texts.iter().any(|t| t.contains("P also pauses")));
 }
 
 #[derive(Resource, Default)]
@@ -306,31 +582,27 @@ fn combo_callout_appears_and_expires() {
 }
 
 #[test]
-fn result_waits_for_the_ko_beat() {
+fn result_modal_shows_immediately_and_stays() {
     let mut h = Harness::new(MenuScreen::InMatch(arcade_setup()), Some(snapshot()));
     h.frames(2);
-    {
-        let s = h.snap();
-        s.tick = 1;
-        s.hud.p2_health = 0;
-        s.round.p1_rounds_won = 2;
-        s.round.match_over = true;
-        s.round.winner_slot = Some(0);
-    }
-    h.menu().screen = MenuScreen::Result(MatchResultSummary {
-        setup: arcade_setup(),
-        winner: Some(PlayerSlot::P1),
-        p1_rounds_won: 2,
-        p2_rounds_won: 0,
-    });
-    h.frames(10);
-    assert!(h.texts::<RoundBannerText>().iter().all(|t| t == "K.O.!"));
-    assert_eq!(h.visibility::<MenuPanel>(), Visibility::Hidden);
-
-    h.frames(80);
-    assert!(h.texts::<RoundBannerText>().iter().all(|t| t == "P1 WINS!"));
+    h.finish_match();
+    // The reducer takes input from the first Result frame, so the modal is up with the K.O. beat.
+    h.frames(1);
+    assert!(h.texts::<RoundBannerText>().iter().all(|t| t == "K.O."));
     assert_eq!(h.visibility::<MenuPanel>(), Visibility::Visible);
     assert!(h.all_text().iter().any(|t| t == "2 - 0"));
+
+    // Moving the cursor away and back to the first item never hides it.
+    for cursor in [1, 0, 2, 0] {
+        h.menu().cursor = cursor;
+        h.frames(1);
+        assert_eq!(h.visibility::<MenuPanel>(), Visibility::Visible);
+        assert!(h.all_text().iter().any(|t| t == "REMATCH"));
+    }
+
+    h.frames(60);
+    assert!(h.texts::<RoundBannerText>().iter().all(|t| t == "P1 WINS!"));
+    assert_eq!(h.visibility::<MenuPanel>(), Visibility::Visible);
 
     // Rematch: clean slate with a fresh intro.
     *h.snap() = snapshot();
@@ -379,7 +651,10 @@ fn character_select_follows_roster_and_cursor() {
 
     let expected = fighter_profile(FighterRoster::id(2)).name;
     let texts = h.all_text();
-    assert!(texts.iter().any(|t| *t == expected), "hovered fighter panel");
+    assert!(
+        texts.iter().any(|t| *t == expected),
+        "hovered fighter panel"
+    );
     assert!(texts.iter().any(|t| t == "LOCKED IN"), "P1 panel");
 
     h.menu().character_cursor = 3;

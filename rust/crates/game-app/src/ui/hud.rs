@@ -39,6 +39,10 @@ pub enum HudPart {
     StageLabel,
 }
 
+/// Clipping box around a fighter name, by side.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameClip(#[cfg_attr(not(test), allow(dead_code))] pub usize);
+
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComboCallout(pub usize);
 
@@ -68,7 +72,7 @@ pub fn spawn_hud(root: &mut ChildSpawnerCommands) {
                 left: px(0.0),
                 right: px(0.0),
                 top: px(0.0),
-                padding: UiRect::axes(px(26.0), px(14.0)),
+                padding: UiRect::axes(px(26.0), px(10.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::FlexStart,
                 column_gap: px(20.0),
@@ -165,6 +169,7 @@ fn spawn_name_row(col: &mut ChildSpawnerCommands, side: usize) {
                 Node {
                     padding: UiRect::axes(px(8.0), px(1.0)),
                     border_radius: BorderRadius::all(px(3.0)),
+                    flex_shrink: 0.0,
                     ..default()
                 },
                 BackgroundColor(SIDE[side]),
@@ -181,12 +186,24 @@ fn spawn_name_row(col: &mut ChildSpawnerCommands, side: usize) {
                     tag.spawn((HudPart::P2Tag, text));
                 }
             });
-        let name = label("", 20.0, WHITE);
-        if side == 0 {
-            names.spawn((P1LabelText, name));
-        } else {
-            names.spawn((P2LabelText, name));
-        }
+        // A long name is clipped here before it can push the pips into the timer.
+        names
+            .spawn((
+                NameClip(side),
+                Node {
+                    min_width: px(0.0),
+                    overflow: Overflow::clip_x(),
+                    ..default()
+                },
+            ))
+            .with_children(|clip| {
+                let name = label("", 18.0, WHITE);
+                if side == 0 {
+                    clip.spawn((P1LabelText, name));
+                } else {
+                    clip.spawn((P2LabelText, name));
+                }
+            });
         names.spawn(Node {
             flex_grow: 1.0,
             ..default()
@@ -331,14 +348,14 @@ fn spawn_timer(parent: &mut ChildSpawnerCommands) {
             width: px(116.0),
             flex_shrink: 0.0,
             align_items: AlignItems::Center,
-            ..column(5.0)
+            ..column(2.0)
         })
         .with_children(|col| {
             col.spawn((
                 HudPart::TimerFrame,
                 Node {
                     width: px(98.0),
-                    height: px(68.0),
+                    height: px(64.0),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                     border: UiRect::all(px(4.0)),
@@ -368,7 +385,8 @@ fn spawn_combo(hud: &mut ChildSpawnerCommands, side: usize) {
             position_type: PositionType::Absolute,
             left,
             right,
-            top: pct(27.0),
+            // Below the banner (bottom edge at y = 212 of 720).
+            top: pct(31.0),
             align_items: align,
             ..column(2.0)
         },
@@ -381,6 +399,12 @@ fn spawn_combo(hud: &mut ChildSpawnerCommands, side: usize) {
     });
 }
 
+/// Banner band. At 1280x720 it spans y = 108..212: right below the timer column (which ends at
+/// y = 108) and more than 30px above the result modal (see `menus::result_screen`). The title
+/// (62 * 1.2 = 74.4) and winner name (18 * 1.2 = 21.6) fill the 96px between its two borders.
+const BANNER_TOP_PCT: f32 = 15.0;
+const BANNER_HEIGHT: f32 = 104.0;
+
 fn spawn_banner(hud: &mut ChildSpawnerCommands) {
     hud.spawn((
         BannerRoot,
@@ -388,8 +412,8 @@ fn spawn_banner(hud: &mut ChildSpawnerCommands) {
             position_type: PositionType::Absolute,
             left: px(0.0),
             right: px(0.0),
-            top: pct(21.0),
-            height: px(122.0),
+            top: pct(BANNER_TOP_PCT),
+            height: px(BANNER_HEIGHT),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             ..default()
@@ -438,8 +462,8 @@ fn spawn_banner(hud: &mut ChildSpawnerCommands) {
                         inner,
                     ))
                     .with_children(|text| {
-                        heavy(text, RoundBannerText, "", 80.0, GOLD, RED);
-                        text.spawn((BannerSubtitle, label("", 20.0, WHITE)));
+                        heavy(text, RoundBannerText, "", 62.0, GOLD, RED);
+                        text.spawn((BannerSubtitle, label("", 18.0, WHITE)));
                     });
                 });
             });
