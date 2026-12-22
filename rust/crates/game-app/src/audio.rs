@@ -177,7 +177,7 @@ pub fn clip_id_for_event(
                 Some("hit_light")
             }
         }
-        GameEventKind::Block | GameEventKind::Chip => Some("block"),
+        GameEventKind::Block | GameEventKind::Chip | GameEventKind::ArmorAbsorb => Some("block"),
         GameEventKind::ThrowHit => Some("throw"),
         GameEventKind::Knockdown => Some("hit_heavy"),
         GameEventKind::RoundStart => Some("round_start"),

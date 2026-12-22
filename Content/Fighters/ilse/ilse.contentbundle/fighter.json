@@ -1554,7 +1554,7 @@
       "blockstun": 18,
       "pushbackHit": 14,
       "pushbackBlock": 10,
-      "meterGain": 70,
+      "meterGain": 0,
       "hitstop": 6,
       "guard": "mid",
       "unblockable": false,

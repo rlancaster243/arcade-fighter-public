@@ -100,7 +100,6 @@ impl RosterStartHealth {
 pub struct HitstopRules;
 
 impl HitstopRules {
-    pub const SUPER_FINISH_MINIMUM: i32 = 14;
     pub const BLOCK_MINIMUM: i32 = 4;
     /// A single freeze never runs longer than this, so stacked bonuses cannot stall the match.
     pub const MAXIMUM: i32 = 20;
@@ -132,6 +131,7 @@ impl HitstopRules {
                     | GameEventKind::Block
                     | GameEventKind::Chip
                     | GameEventKind::ThrowHit
+                    | GameEventKind::ArmorAbsorb
             )
         })
     }

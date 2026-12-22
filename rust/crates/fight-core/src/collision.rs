@@ -291,14 +291,18 @@ impl CollisionResolver {
         matches!(fighter.kind, FighterStateKind::AttackActive)
     }
 
+    /// The combo count outlives hitstun until the defender's next step, so it also protects the tick on
+    /// which hitstun runs out: nobody is grabbed before they have had a chance to act.
     const fn can_be_thrown(fighter: &FighterState) -> bool {
-        !matches!(
-            fighter.kind,
-            FighterStateKind::Hitstun
-                | FighterStateKind::BlockstunStand
-                | FighterStateKind::BlockstunCrouch
-                | FighterStateKind::JumpStartup
-        ) && !FighterStateMachine::is_aloft(fighter)
+        fighter.combo_count == 0
+            && !matches!(
+                fighter.kind,
+                FighterStateKind::Hitstun
+                    | FighterStateKind::BlockstunStand
+                    | FighterStateKind::BlockstunCrouch
+                    | FighterStateKind::JumpStartup
+            )
+            && !FighterStateMachine::is_aloft(fighter)
     }
 
     fn active_frame_index(fighter: &FighterState, move_def: &MoveDef) -> i32 {
@@ -372,8 +376,16 @@ impl CollisionResolver {
     }
 
     /// Starts the defender's pushback slide. When the stage wall leaves less room than the slide
-    /// needs, a grounded melee attacker slides back by the difference instead.
-    fn push_back(&self, hit: &HitResolution, distance_px: i32, snapshot: &mut GameSnapshot) {
+    /// needs, a grounded melee attacker slides back by the difference instead. That goes into `recoil`
+    /// (per slot), which the caller adds once every contact of the tick has landed: in a trade both
+    /// fighters are attacker and defender, and neither slide may overwrite the other.
+    fn push_back(
+        &self,
+        hit: &HitResolution,
+        distance_px: i32,
+        snapshot: &mut GameSnapshot,
+        recoil: &mut [i32; 2],
+    ) {
         let (a_idx, d_idx) = (hit.attacker.index(), hit.defender.index());
         let gap =
             snapshot.fighters[d_idx].position.x.raw - snapshot.fighters[a_idx].position.x.raw;
@@ -386,14 +398,19 @@ impl CollisionResolver {
         let (left, right) = self.wall_room(hit.defender, snapshot);
         let slide = distance.min(if sign > 0 { right } else { left }.max(0));
         snapshot.fighters[d_idx].pushback_remaining = sign * slide;
-        let attacker = &mut snapshot.fighters[a_idx];
+        let attacker = &snapshot.fighters[a_idx];
         if hit.projectile_direction.is_none() && !FighterStateMachine::is_aloft(attacker) {
-            attacker.pushback_remaining = -sign * (distance - slide);
+            recoil[a_idx] -= sign * (distance - slide);
         }
     }
 
     /// Applies one contact and returns how long both fighters freeze for it.
-    fn apply_hit(&self, hit: &HitResolution, snapshot: &mut GameSnapshot) -> i32 {
+    fn apply_hit(
+        &self,
+        hit: &HitResolution,
+        snapshot: &mut GameSnapshot,
+        recoil: &mut [i32; 2],
+    ) -> i32 {
         let (a_idx, d_idx) = (hit.attacker.index(), hit.defender.index());
         let move_def = &hit.move_def;
         let tick = snapshot.tick;
@@ -421,7 +438,7 @@ impl CollisionResolver {
             snapshot.fighters[a_idx] = thrower;
             snapshot.fighters[d_idx].health -= move_def.damage;
             snapshot.fighters[d_idx].combo_count = 1;
-            self.push_back(hit, move_def.pushback_hit, snapshot);
+            self.push_back(hit, move_def.pushback_hit, snapshot, recoil);
             snapshot.events.push(event(GameEventKind::ThrowHit, move_def.damage));
             return HitstopRules::ticks(move_def.hitstop, move_def.strength, false, false);
         }
@@ -430,7 +447,7 @@ impl CollisionResolver {
             if hit.blocked { move_def.pushback_block } else { move_def.pushback_hit };
         let pushback =
             if hit.final_hit { pushback } else { pushback / Self::EARLY_HIT_PUSHBACK_DIVISOR };
-        self.push_back(hit, pushback, snapshot);
+        self.push_back(hit, pushback, snapshot, recoil);
         if hit.projectile_direction.is_some() {
             // Melee meter comes from the match director, which knows moves by id.
             let gain = if hit.blocked { move_def.meter_gain / 2 } else { move_def.meter_gain };
@@ -513,6 +530,22 @@ impl CollisionResolver {
         chip.clamp(0, (health - 1).max(0))
     }
 
+    fn armor_event(
+        attacker: PlayerSlot,
+        defender: PlayerSlot,
+        move_def: &MoveDef,
+        tick: i32,
+    ) -> GameEvent {
+        GameEvent {
+            kind: GameEventKind::ArmorAbsorb,
+            tick,
+            attacker,
+            defender,
+            move_id: move_def.id.clone(),
+            damage: 0,
+        }
+    }
+
     const fn is_counter_hit(defender: &FighterState) -> bool {
         matches!(
             defender.kind,
@@ -586,6 +619,12 @@ impl CollisionResolver {
                         let blocked = Self::blocks(&move_def, defender);
                         if !blocked && defender.armor_remaining > 0 {
                             defender.armor_remaining -= 1;
+                            snapshot.events.push(Self::armor_event(
+                                owner,
+                                defender_slot,
+                                &move_def,
+                                snapshot.tick,
+                            ));
                             break;
                         }
                         let counter_hit = Self::is_counter_hit(defender);
@@ -632,6 +671,7 @@ impl CollisionResolving for CollisionResolver {
 
         let mut pending: Vec<HitResolution> = Vec::with_capacity(4);
         let mut freeze: i32 = 0;
+        let mut recoil = [0; 2];
 
         for attacker_slot in PlayerSlot::ALL {
             let a_idx = attacker_slot.index();
@@ -766,7 +806,7 @@ impl CollisionResolving for CollisionResolver {
                         final_hit: true,
                         projectile_direction: None,
                     };
-                    freeze = freeze.max(self.apply_hit(&counter_hit, snapshot));
+                    freeze = freeze.max(self.apply_hit(&counter_hit, snapshot, &mut recoil));
                     let counter_user = &mut snapshot.fighters[d_idx];
                     counter_user.active_move_id = follow_up.id.clone();
                     counter_user.executing_move_id = follow_up.id;
@@ -783,6 +823,12 @@ impl CollisionResolving for CollisionResolver {
                         snapshot.fighters[d_idx].armor_remaining.wrapping_sub(1);
                     snapshot.fighters[a_idx].attack_contact = true;
                     snapshot.fighters[a_idx].strike_spent = true;
+                    snapshot.events.push(Self::armor_event(
+                        attacker_slot,
+                        defender_slot,
+                        &resolved_move,
+                        snapshot.tick,
+                    ));
                     freeze = freeze.max(HitstopRules::ticks(
                         resolved_move.hitstop,
                         resolved_move.strength,
@@ -832,8 +878,14 @@ impl CollisionResolving for CollisionResolver {
                     ThrowLogic::break_throw(&mut snapshot.fighters[hit.defender.index()], -away);
                     continue;
                 }
+            } else if snapshot.fighters[hit.defender.index()].kind == FighterStateKind::BeingThrown {
+                // Grabbed earlier in this loop: a projectile landing with the throw must not free them.
+                continue;
             }
-            freeze = freeze.max(self.apply_hit(hit, snapshot));
+            freeze = freeze.max(self.apply_hit(hit, snapshot, &mut recoil));
+        }
+        for (fighter, recoil) in snapshot.fighters.iter_mut().zip(recoil) {
+            fighter.pushback_remaining += recoil;
         }
         snapshot.rules.hitstop_remaining = snapshot.rules.hitstop_remaining.max(freeze);
     }

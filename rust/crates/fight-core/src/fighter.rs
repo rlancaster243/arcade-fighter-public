@@ -20,7 +20,8 @@ impl FighterConstants {
     pub const INPUT_BUFFER_TICKS: i32 = 6;
     /// After contact, an attack can be cancelled during its active frames and this far into recovery.
     pub const CANCEL_RECOVERY_TICKS: i32 = 6;
-    /// A normal may still become a throw this early in startup, so LP+LK need not land on one tick.
+    /// A grounded normal may still become a throw this early in startup, so LP+LK need not land on
+    /// one tick.
     pub const THROW_CHORD_LENIENCY_TICKS: i32 = 2;
 
     pub const BUILTIN_JUMP_COMMAND: &'static str = "__jump__";
@@ -249,6 +250,7 @@ impl FighterStateMachine {
             && next.input_kind == MoveInputKind::ThrowMove
             && fighter.kind == FighterStateKind::AttackStartup
             && fighter.state_tick < FighterConstants::THROW_CHORD_LENIENCY_TICKS
+            && !Self::is_aloft(fighter)
         {
             return true;
         }

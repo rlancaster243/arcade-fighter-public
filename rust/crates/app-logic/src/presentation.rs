@@ -231,16 +231,36 @@ impl HitFlashTracker {
 pub struct CombatPresentation;
 
 impl CombatPresentation {
+    /// Stands in for strike strength when the move is unknown, as projectiles always are.
     pub const HEAVY_DAMAGE_THRESHOLD: i32 = 85;
 
-    pub fn is_heavy(event: &GameEvent) -> bool {
-        if event.kind != GameEventKind::Hit || event.damage < Self::HEAVY_DAMAGE_THRESHOLD {
+    /// Whether a hit gets heavy feedback. This goes by the move's strength, because combo scaling can
+    /// leave a heavy finisher with less damage than a jab.
+    pub fn is_heavy(
+        event: &GameEvent,
+        snapshot: &GameSnapshot,
+        definitions: &BTreeMap<String, FighterDef>,
+    ) -> bool {
+        if event.kind != GameEventKind::Hit {
             return false;
         }
-        !(event.move_id.ends_with("norm_lp") || event.move_id.ends_with("norm_lk"))
+        let move_def = snapshot
+            .fighter_ids
+            .get(event.attacker.index())
+            .and_then(|id| definitions.get(id))
+            .and_then(|def| def.moves.iter().find(|m| m.id == event.move_id));
+        if let Some(move_def) = move_def {
+            return move_def.strength >= StrikeStrength::Heavy;
+        }
+        event.damage >= Self::HEAVY_DAMAGE_THRESHOLD
+            && !(event.move_id.ends_with("norm_lp") || event.move_id.ends_with("norm_lk"))
     }
 
-    pub fn sparks_from_events(events: &[GameEvent], snapshot: &GameSnapshot) -> Vec<SparkRenderEvent> {
+    pub fn sparks_from_events(
+        events: &[GameEvent],
+        snapshot: &GameSnapshot,
+        definitions: &BTreeMap<String, FighterDef>,
+    ) -> Vec<SparkRenderEvent> {
         let mut out = Vec::new();
         for e in events {
             let defender_idx = e.defender.index();
@@ -251,7 +271,7 @@ impl CombatPresentation {
             let spark_y = y + 56;
             match e.kind {
                 GameEventKind::Hit => {
-                    let heavy = Self::is_heavy(e);
+                    let heavy = Self::is_heavy(e, snapshot, definitions);
                     out.push(SparkRenderEvent {
                         tick: e.tick,
                         kind: SparkKind::Hit,
@@ -563,8 +583,9 @@ impl RenderSnapshotBuilder {
         }
     }
 
-    /// Supplies the frame data that animation syncs to, keyed by roster id. Without it strikes
-    /// report no frame counts and renderers play their clips at a fixed speed.
+    /// Supplies the frame data that animation and hit feedback go by, keyed by roster id. Without it
+    /// strikes report no frame counts, renderers play their clips at a fixed speed, and only damage
+    /// tells a heavy hit from a light one.
     #[must_use]
     pub fn with_definitions(mut self, definitions: BTreeMap<String, FighterDef>) -> Self {
         self.motion.definitions = definitions;
@@ -575,7 +596,8 @@ impl RenderSnapshotBuilder {
         let fx_tick = self.fx_clock.advance(snapshot.tick, dt);
         self.inbox.receive(snapshot);
         let events = self.inbox.drain();
-        let sparks = CombatPresentation::sparks_from_events(&events, snapshot);
+        let sparks =
+            CombatPresentation::sparks_from_events(&events, snapshot, &self.motion.definitions);
 
         let mut shake_x = 0.0f32;
         let mut shake_y = 0.0f32;

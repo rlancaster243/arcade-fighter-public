@@ -510,6 +510,8 @@ pub enum GameEventKind {
     MatchWin = 8,
     TimeOver = 9,
     Whiff = 10,
+    /// Armor took the hit: no damage and no stun. A melee hit still freezes both fighters.
+    ArmorAbsorb = 11,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

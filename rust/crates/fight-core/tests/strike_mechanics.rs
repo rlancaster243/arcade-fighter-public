@@ -6,8 +6,8 @@ use common::{load, roster_match};
 use fight_core::{
     ComboScaling, ContentPaths, Direction, FighterConstants, FighterDef, FighterState, FighterStateKind as Kind,
     FighterStateMachine, Fixed, GameEventKind, GameSnapshot, GroundMotion, HitstopRules,
-    InputFrame, MatchRules, MoveDef, MoveInputKind, SHIPPED_FIGHTER_IDS, SeededRNG,
-    Simulation, StageBoundsLoader, StrikeStrength,
+    InputFrame, MatchRules, MoveDef, MoveInputKind, PlayerSlot, ProjectileImpact, ProjectileLogic,
+    SHIPPED_FIGHTER_IDS, SeededRNG, Simulation, StageBoundsLoader, StrikeStrength,
 };
 
 const LP: u8 = 1;
@@ -436,6 +436,35 @@ fn corner_transfers_leftover_pushback_to_the_attacker() {
     assert!(attacker < 0 && defender > 0 && defender <= 10 * PX, "{attacker} {defender}");
 }
 
+/// Two heavies land on the same tick, P1 at `p1_px` and P2 44 px to the right. Returns how far each
+/// fighter slides from where they stood at contact, in Q8.
+fn trade(p1_px: i32) -> [i32; 2] {
+    let mut bout = Bout::mirror("kestrel", 44);
+    bout.place(p1_px, p1_px + 44);
+    bout.step(press(HP), press(HP));
+    bout.until_contact(NEUTRAL);
+    assert_eq!(bout.count(GameEventKind::Hit), 2, "not a trade");
+    let start = [bout.p1().position.x.raw, bout.p2().position.x.raw];
+    bout.until(NEUTRAL, NEUTRAL, "slides to finish", |s| {
+        s.rules.hitstop_remaining == 0 && s.fighters.iter().all(|f| f.pushback_remaining == 0)
+    });
+    [bout.p1().position.x.raw - start[0], bout.p2().position.x.raw - start[1]]
+}
+
+#[test]
+fn trading_strikes_push_both_fighters_back_equally() {
+    let push = normal(&load("kestrel"), "_hp").pushback_hit * PX;
+    assert_eq!(trade(-22), [-push, push], "mid-screen");
+    // With one fighter on the wall (bar the px they stepped in), the other takes on what the wall
+    // leaves over, whichever slot they play.
+    let (left, right) =
+        StageBoundsLoader::play_bounds("stage1", &ContentPaths::repo_root()).unwrap();
+    let [p1, p2] = trade(left + 20);
+    assert_eq!(p2 - p1, 2 * push, "both slides happen in full");
+    assert!((-4 * PX..=0).contains(&p1), "P1 cornered: {p1}");
+    assert_eq!(trade(right - 20 - 44), [-p2, -p1], "P2 cornered must mirror P1 cornered");
+}
+
 // ---- Cancels -------------------------------------------------------------------------------
 
 /// P1 enters each `(stick, buttons)` sequence in turn, starting every one after the first while the
@@ -543,6 +572,25 @@ fn chains_never_go_down_or_sideways() {
             assert!(bout.p1().state_tick > 0);
         }
     }
+}
+
+#[test]
+fn supers_never_refund_meter() {
+    for id in SHIPPED_FIGHTER_IDS {
+        let def = load(id);
+        let finisher = def.moves.iter().find(|m| m.input_kind == MoveInputKind::SuperMove).unwrap();
+        assert_eq!(finisher.meter_gain, 0, "{id} {}", finisher.id);
+    }
+    // Ilse's super is all projectiles, which carry their own meter gain.
+    let mut bout = Bout::mirror("ilse", 100);
+    bout.snap.fighters[0].meter = MatchRules::METER_CAP;
+    for &(stick, buttons) in SUPER_LP {
+        bout.step(pad(stick, buttons), NEUTRAL);
+    }
+    assert_eq!(bout.p1().active_move_id, "super_rosary");
+    bout.wait(150);
+    assert!(bout.count(GameEventKind::Hit) > 0);
+    assert_eq!(bout.p1().meter, MatchRules::METER_CAP - MatchRules::SUPER_METER_COST);
 }
 
 #[test]
@@ -773,6 +821,32 @@ fn jump_attacks_hit_a_standing_opponent_and_end_on_landing() {
     }
 }
 
+/// The throw chord's leniency is for standing normals: in the air it must not start a grounded throw,
+/// which would hang the fighter in place until it recovered.
+#[test]
+fn an_air_normal_never_becomes_a_throw() {
+    for id in SHIPPED_FIGHTER_IDS {
+        let jump = |second: u8| {
+            let mut bout = Bout::mirror(id, 160);
+            bout.step(pad(8, 0), NEUTRAL);
+            bout.until(NEUTRAL, NEUTRAL, "takeoff", |s| s.fighters[0].kind == Kind::Airborne);
+            bout.wait(2);
+            bout.step(press(LP), NEUTRAL);
+            let jab = bout.p1().active_move_id.clone();
+            assert!(jab.ends_with("norm_lp"), "{id}: {jab}");
+            let mut heights = Vec::new();
+            bout.step(press(second), NEUTRAL);
+            while bout.p1().kind != Kind::Landing {
+                assert_eq!(bout.p1().active_move_id, jab, "{id} at tick {}", heights.len());
+                heights.push(bout.p1().position.y.raw);
+                bout.wait(1);
+            }
+            heights
+        };
+        assert_eq!(jump(LP | LK), jump(LP), "{id}: the chord changed the jump arc");
+    }
+}
+
 #[test]
 fn fighters_turn_around_after_landing_recovery_and_dashes() {
     // Jumping over the opponent: both face each other again once P1 lands.
@@ -988,6 +1062,68 @@ fn simultaneous_throws_break_and_strikes_beat_throws() {
     assert_eq!((bout.p1().kind, bout.p2().kind), (Kind::Hitstun, Kind::AttackActive));
 }
 
+/// Grabs are unblockable and do not scale, so one that caught the last tick of hitstun would be an
+/// inescapable combo. The defender always gets one tick to jump away first.
+#[test]
+fn grabs_never_combo_out_of_hitstun() {
+    const BELLOWS: &[(u8, u8)] = &[(2, 0), (3, 0), (6, LK)];
+    let bruno = load("bruno");
+    for (inputs, grab) in [(SUPER_LP, "super_anvil"), (BELLOWS, "sp_bellows")] {
+        let (mut earliest, mut grabs) = (i32::MAX, 0);
+        // Every delay between the jab connecting and the grab coming out.
+        for delay in 0..30 {
+            for escape in [false, true] {
+                let mut bout = Bout::mirror("bruno", 42);
+                bout.snap.fighters[0].meter = MatchRules::METER_CAP;
+                bout.step(press(LP), NEUTRAL);
+                bout.until_contact(NEUTRAL);
+                assert_eq!(bout.p2().kind, Kind::Hitstun);
+                let mut queue = inputs.iter();
+                let mut free_ticks = 0;
+                for tick in 0..90 {
+                    let next = if tick < delay { None } else { queue.next() };
+                    let input = next.map_or(NEUTRAL, |&(stick, buttons)| pad(stick, buttons));
+                    // The defender mashes up from the moment they are hit.
+                    bout.step(input, if escape { pad(8, 0) } else { NEUTRAL });
+                    if bout.snap.events.iter().any(|e| e.kind == GameEventKind::ThrowHit) {
+                        assert_eq!(bout.p1().active_move_id, grab);
+                        assert!(!escape, "{grab} after {delay} caught a jumping defender");
+                        earliest = earliest.min(free_ticks);
+                        grabs += 1;
+                        break;
+                    }
+                    free_ticks += i32::from(is_free(bout.p2()));
+                }
+                assert!(escape || bout.p2().health < bruno.health);
+            }
+        }
+        assert!(grabs > 0, "{grab} never connected at all");
+        // The tick hitstun ends counts as one: the defender first acts on the tick after it.
+        assert_eq!(earliest, 1, "{grab} must wait for the first actionable tick");
+    }
+}
+
+#[test]
+fn a_throw_keeps_hold_when_a_projectile_lands_on_the_same_tick() {
+    let ilse = load("ilse");
+    let throw = ilse.moves.iter().find(|m| m.input_kind == MoveInputKind::ThrowMove).unwrap();
+    let bead = ilse.moves.iter().find(|m| m.id == "sp_prayer_lp").unwrap().projectile.unwrap();
+    let mut bout = Bout::mirror("ilse", 44);
+    FighterStateMachine::begin_attack(&mut bout.snap.fighters[0], throw);
+    bout.snap.fighters[0].state_tick = throw.startup - 1;
+    let impact = ProjectileImpact { hitstun: 20, hitstop: 8, ..Default::default() };
+    let position = bout.p2().position;
+    let projectile =
+        ProjectileLogic::make_projectile(1, PlayerSlot::P1, true, bead, position, impact);
+    bout.snap.projectiles.push(projectile);
+    bout.wait(1);
+    assert_eq!(bout.count(GameEventKind::ThrowHit), 1);
+    assert_eq!(bout.count(GameEventKind::Hit), 0, "{:?}", bout.events);
+    assert_eq!((bout.p1().kind, bout.p2().kind), (Kind::Throwing, Kind::BeingThrown));
+    assert_eq!(bout.p2().health, ilse.health - throw.damage);
+    bout.until(NEUTRAL, NEUTRAL, "knockdown", |s| s.fighters[1].kind == Kind::Knockdown);
+}
+
 #[test]
 fn a_downed_fighter_cannot_be_hit_and_gets_up_able_to_block() {
     let mut bout = Bout::mirror("kestrel", 44);
@@ -1057,6 +1193,18 @@ fn guard_protocol_turns_a_strike_around_and_armor_absorbs_one() {
     for (stick, buttons) in [(2, 0), (3, 0), (6, HP)] {
         bout.step(pad(stick, buttons), if buttons != 0 { press(LP) } else { NEUTRAL });
     }
+    bout.until_contact(NEUTRAL);
+    // The absorbed jab freezes both fighters exactly as long as a blocked one.
+    let jab = normal(&kestrel, "_lp");
+    let expected = HitstopRules::ticks(jab.hitstop, jab.strength, true, false);
+    assert_eq!(bout.snap.rules.hitstop_remaining, expected);
+    let frozen = [bout.p1().state_tick, bout.p2().state_tick];
+    bout.wait(expected as usize);
+    assert_eq!([bout.p1().state_tick, bout.p2().state_tick], frozen, "thawed early");
+    assert_eq!(bout.snap.rules.hitstop_remaining, 0);
+    bout.wait(1);
+    assert_eq!([bout.p1().state_tick, bout.p2().state_tick], frozen.map(|t| t + 1));
+    assert_eq!(bout.count(GameEventKind::ArmorAbsorb), 1);
     bout.until(NEUTRAL, NEUTRAL, "armored punch", |s| s.fighters[1].health < kestrel.health);
     assert_eq!(bout.p1().health, rook.health, "the jab must be absorbed");
     assert_eq!(bout.p1().armor_remaining, 0);

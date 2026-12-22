@@ -39,7 +39,7 @@ Integer rectangle from bottom-centre anchor, facing right: `x`, `y`, `w`, `h`.
 | `startup` / `active` / `recovery` | integer | Frame counts ≥ 0 |
 | `frames` | object | Per-phase box arrays length must match phase frame counts |
 | `damage`, `chip`, `hitstun`, `blockstun` | integer | Combat data |
-| `pushbackHit`, `pushbackBlock` | integer | Total slide in px, eased out over the stun. In the corner the attacker takes what the wall leaves over. Early hits of a multi-hit move use a quarter |
+| `pushbackHit`, `pushbackBlock` | integer | Total slide in px, eased out over about 13–18 ticks whatever the stun (slides under 12 px finish sooner). In the corner the attacker takes what the wall leaves over. Early hits of a multi-hit move use a quarter |
 | `meterGain` | integer | Per hit; half on block |
 | `hitstop` | integer | Freeze on a clean hit. Blocks use three quarters, counter-hits add 2–5 ticks |
 | `strength` | string | `light`, `medium`, `heavy`, `special`, `super`. Omitted means by input: LP light, LK medium, HP/HK heavy. Sets chain order and hitstop bonuses |
