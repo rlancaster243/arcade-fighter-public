@@ -39,10 +39,10 @@ jobs:
           workspaces: "rust -> target"
 
       - name: Install Linux libraries for native Bevy build
-        # Bevy's audio (alsa-sys) and gamepad (libudev-sys) crates probe these via pkg-config.
+        # Bevy audio (alsa-sys), gamepad (libudev-sys) and windowing (wayland-sys) crates probe these via pkg-config.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config
 
       - name: cargo test --workspace
         run: cargo test --workspace --locked
