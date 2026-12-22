@@ -427,10 +427,50 @@ pub(super) fn strip_motion(
     }
 }
 
+/// Peak emissive strength of a hit flash. The flash is modulated by the
+/// fighter's own base-color texture (see [`apply_hit_flash`]), so this is the
+/// extra brightness on fully lit texels; dark texels receive proportionally
+/// less. The old flat `5.0` white emissive clipped the whole fighter to a
+/// solid white silhouette.
+pub(super) const HIT_FLASH_EMISSIVE: f32 = 0.8;
+
+/// Peak flat white emissive used only when a fighter part has no base-color
+/// texture to modulate the flash (e.g. greybox mannequins).
+pub(super) const HIT_FLASH_EMISSIVE_UNTEXTURED: f32 = 0.25;
+
+/// Applies a hit-flash blend (`0.0..=1.0`) to a fighter material.
+///
+/// With a base-color texture the flash reuses it as the emissive map, so the
+/// added light follows the fighter's own colors and shading detail instead of
+/// flooding every texel with the same white. Without one it falls back to a
+/// small flat tint. `base`/`base_emissive_texture` are the authored values.
+pub(super) fn apply_hit_flash(
+    mat: &mut StandardMaterial,
+    base: LinearRgba,
+    base_emissive_texture: Option<&Handle<Image>>,
+    flash: f32,
+) {
+    let flash = flash.clamp(0., 1.);
+    if flash <= 0. {
+        mat.emissive = base;
+        mat.emissive_texture = base_emissive_texture.cloned();
+        return;
+    }
+    if let Some(texture) = mat.base_color_texture.clone() {
+        mat.emissive_texture = Some(texture);
+        mat.emissive = base + LinearRgba::rgb(HIT_FLASH_EMISSIVE, HIT_FLASH_EMISSIVE, HIT_FLASH_EMISSIVE) * flash;
+    } else {
+        mat.emissive_texture = base_emissive_texture.cloned();
+        let k = HIT_FLASH_EMISSIVE_UNTEXTURED * flash;
+        mat.emissive = base + LinearRgba::rgb(k, k, k);
+    }
+}
+
 #[derive(Component)]
 pub(super) struct InstanceMaterial {
     base: Color,
     emissive: LinearRgba,
+    emissive_texture: Option<Handle<Image>>,
     swapped: bool,
     flash: f32,
 }
@@ -471,6 +511,7 @@ pub(super) fn materials(
                 initial = InstanceMaterial {
                     base: source.base_color,
                     emissive: source.emissive,
+                    emissive_texture: source.emissive_texture.clone(),
                     swapped: false,
                     flash: -1.,
                 };
@@ -492,11 +533,16 @@ pub(super) fn materials(
             } else if let Some(tint) = rig.tint {
                 mat.base_color = tint;
             }
-            mat.emissive = state.emissive + LinearRgba::rgb(5., 5., 5.) * flash;
+            apply_hit_flash(
+                &mut mat,
+                state.emissive,
+                state.emissive_texture.as_ref(),
+                flash,
+            );
             let first = state.flash < 0.;
             state.flash = flash;
             if first {
-                commands.entity(id).insert(InstanceMaterial { ..*state });
+                commands.entity(id).insert(InstanceMaterial { emissive_texture: state.emissive_texture.clone(), ..*state });
             }
         }
     }

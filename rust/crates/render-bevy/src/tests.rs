@@ -284,8 +284,11 @@ fn mounted_meshy_assets() {
             .resource::<Assets<StandardMaterial>>()
             .get(handle)
             .unwrap();
-        assert!(mat.emissive.red >= 5.);
+        // Hit flash brightens the fighter without blowing out its textures.
+        assert!(mat.emissive.red > 0. && mat.emissive.red <= fighter::HIT_FLASH_EMISSIVE);
         if let Some(base) = &mat.base_color_texture {
+            // The flash is modulated by the fighter's own texture.
+            assert_eq!(mat.emissive_texture.as_ref(), Some(base));
             assert!(
                 base.path()
                     .unwrap()
@@ -446,4 +449,58 @@ fn framed_camera_keeps_cornered_and_wide_stage4_fighters_in_viewport() {
     let rook_x = world(388, 32).x;
     assert!(ilse_x - arena::HORIZONTAL_EDGE_MARGIN >= cam_wide.x - half_w_w - 1e-4);
     assert!(rook_x + arena::HORIZONTAL_EDGE_MARGIN <= cam_wide.x + half_w_w + 1e-4);
+}
+
+#[test]
+fn hit_flash_keeps_fighter_textures_readable() {
+    let texture: Handle<Image> = Handle::default();
+    let base = LinearRgba::BLACK;
+    let textured = || StandardMaterial {
+        base_color_texture: Some(texture.clone()),
+        ..default()
+    };
+
+    // Textured fighter: the flash is emitted through the base-color texture,
+    // so it follows the fighter's own colors instead of a flat white.
+    let mut mat = textured();
+    fighter::apply_hit_flash(&mut mat, base, None, 1.);
+    assert_eq!(mat.emissive_texture.as_ref(), Some(&texture));
+    assert!(mat.emissive.red > 0., "hit flash should be visible");
+    assert!(
+        mat.emissive.red <= 1.0,
+        "textured flash emissive {} is a white blowout (old value was 5.0)",
+        mat.emissive.red
+    );
+    assert_eq!((mat.emissive.red, mat.emissive.green), (mat.emissive.green, mat.emissive.blue));
+    assert!(mat.base_color_texture.is_some(), "base-color texture must stay intact");
+    assert!(!mat.unlit, "PBR shading must stay on during the flash");
+
+    // Flash ramps up monotonically with the blend and clamps out-of-range input.
+    let mut prev = -1.;
+    for step in 1..=10 {
+        let mut m = textured();
+        fighter::apply_hit_flash(&mut m, base, None, step as f32 / 10.);
+        assert!(m.emissive.red >= prev);
+        prev = m.emissive.red;
+    }
+    let mut clamped = textured();
+    fighter::apply_hit_flash(&mut clamped, base, None, 7.);
+    assert_eq!(clamped.emissive, mat.emissive);
+
+    // Flash over: authored emissive and emissive map are restored.
+    fighter::apply_hit_flash(&mut mat, base, None, 0.);
+    assert_eq!(mat.emissive, base);
+    assert!(mat.emissive_texture.is_none());
+
+    // Untextured part: only a small flat tint, never a blowout.
+    let mut plain = StandardMaterial::default();
+    fighter::apply_hit_flash(&mut plain, base, None, 1.);
+    assert!(plain.emissive_texture.is_none());
+    assert!(plain.emissive.red > 0. && plain.emissive.red <= 0.45);
+
+    // Authored emissive is preserved underneath the flash.
+    let authored = LinearRgba::rgb(0.1, 0.2, 0.3);
+    let mut m = textured();
+    fighter::apply_hit_flash(&mut m, authored, None, 0.);
+    assert_eq!(m.emissive, authored);
 }
