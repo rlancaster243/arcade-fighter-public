@@ -12,3 +12,4 @@ DerivedData/
 *.perspectivev3
 xcuserdata/
 __pycache__/
+rust/target/

@@ -1,0 +1,759 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::contracts::{
+    CounterWindow, Direction, FighterDef, FighterStateKind, FrameVelocity, GuardLevel, Hitbox,
+    InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, ProjectileSpawn,
+};
+use crate::simulation::{Simulation, SimulationBootstrap};
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FighterLoadError {
+    #[error("wrong schema version: {0}")]
+    WrongSchemaVersion(i32),
+    #[error("duplicate move id: {0}")]
+    DuplicateMoveID(String),
+    #[error("negative frame count: {0}")]
+    NegativeFrameCount(String),
+    #[error("frame box count mismatch: {0}")]
+    FrameBoxCountMismatch(String),
+    #[error("missing sprite name: {0}")]
+    MissingSpriteName(String),
+    #[error("unblockable non-throw: {0}")]
+    UnblockableNonThrow(String),
+    #[error("empty game plan")]
+    EmptyGamePlan,
+    #[error("invalid guard: {0}")]
+    InvalidGuard(String),
+    #[error("unknown state: {0}")]
+    UnknownState(String),
+    #[error("file not found: {0}")]
+    FileNotFound(String),
+    #[error("decode failed: {0}")]
+    DecodeFailed(String),
+    #[error("missing sheet file")]
+    MissingSheetFile,
+    #[error("negative armor hits: {0}")]
+    NegativeArmorHits(String),
+    #[error("invalid projectile lifetime: {0}")]
+    InvalidProjectileLifetime(String),
+    #[error("invalid projectile spawn count: {0}")]
+    InvalidProjectileSpawnCount(String),
+    #[error("invalid projectile max on screen: {0}")]
+    InvalidProjectileMaxOnScreen(String),
+    #[error("invalid projectile damage: {0}")]
+    InvalidProjectileDamage(String),
+    #[error("invalid projectile hitbox: {0}")]
+    InvalidProjectileHitbox(String),
+    #[error("velocity frame count mismatch: {0}")]
+    VelocityFrameCount(String),
+    #[error("invalid invulnerable frame: {0}")]
+    InvalidInvulnerableFrame(String),
+    #[error("whiffs vs airborne non-throw: {0}")]
+    WhiffsVsAirborneNonThrow(String),
+    #[error("invalid counter window: {0}")]
+    InvalidCounterWindow(String),
+    #[error("missing counter follow-up: {0}")]
+    MissingCounterFollowUp(String),
+    #[error("invalid multi-hit: {0}")]
+    InvalidMultiHit(String),
+    #[error("negative walk speed")]
+    NegativeWalkSpeed,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FighterJSON {
+    pub schema_version: i32,
+    pub id: String,
+    pub display_name: String,
+    pub archetype: String,
+    pub game_plan: String,
+    pub health: i32,
+    pub walk_forward: i32,
+    pub walk_back: i32,
+    pub jump: JumpJSON,
+    pub pushbox: BoxJSON,
+    pub hurtboxes: Vec<HurtboxJSON>,
+    pub sprite_sheet: String,
+    pub sheet_meta: String,
+    pub moves: Vec<MoveJSON>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BoxJSON {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpJSON {
+    pub velocity_y: i32,
+    pub gravity: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HurtboxJSON {
+    pub state: String,
+    pub boxes: Vec<BoxJSON>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MoveInputJSON {
+    pub button: Option<String>,
+    pub stance: Option<String>,
+    pub motion: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MoveFramesJSON {
+    pub hit: Option<Vec<BoxJSON>>,
+    pub hurt: Option<Vec<BoxJSON>>,
+    pub push: Option<Vec<BoxJSON>>,
+    #[serde(rename = "throw")]
+    pub throw_boxes: Option<Vec<BoxJSON>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VelocityJSON {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectileJSON {
+    pub speed: i32,
+    pub lifetime: i32,
+    pub hitbox: BoxJSON,
+    pub damage: i32,
+    pub max_on_screen: i32,
+    pub spawn_count: i32,
+    pub hits_airborne: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterJSON {
+    pub start_tick: i32,
+    pub end_tick: i32,
+    #[serde(rename = "followUpMoveID")]
+    pub follow_up_move_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HitJSON {
+    pub active_frame: i32,
+    pub damage: i32,
+    pub hitstun: i32,
+    pub blockstun: i32,
+    pub hitstop: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveJSON {
+    pub id: String,
+    pub name: String,
+    pub sprite: Option<String>,
+    pub input: MoveInputJSON,
+    pub startup: i32,
+    pub active: i32,
+    pub recovery: i32,
+    pub frames: MoveFramesJSON,
+    pub damage: i32,
+    pub chip: i32,
+    pub hitstun: i32,
+    pub blockstun: i32,
+    pub pushback_hit: i32,
+    pub pushback_block: i32,
+    pub meter_gain: i32,
+    pub hitstop: i32,
+    #[serde(rename = "guard")]
+    pub guard_kind: String,
+    pub unblockable: Option<bool>,
+    pub armor_hits: Option<i32>,
+    pub projectile: Option<ProjectileJSON>,
+    pub velocities: Option<Vec<VelocityJSON>>,
+    pub invulnerable_frames: Option<Vec<i32>>,
+    pub whiffs_vs_airborne: Option<bool>,
+    pub counter: Option<CounterJSON>,
+    pub hits: Option<Vec<HitJSON>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetFrameJSON {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScaledSheetJSON {
+    #[allow(dead_code)]
+    texel_scale: Option<i32>,
+    frames: Vec<SheetFrameJSON>,
+}
+
+pub struct SheetJSONShape;
+
+impl SheetJSONShape {
+    pub fn is_bare_array(data: &[u8]) -> bool {
+        for &b in data {
+            match b {
+                0x20 | 0x09 | 0x0A | 0x0D => continue,
+                _ => return b == b'[',
+            }
+        }
+        false
+    }
+}
+
+fn map_box(b: &BoxJSON) -> Hitbox {
+    Hitbox::new(b.x, b.y, b.w, b.h)
+}
+
+fn parse_guard(raw: &str) -> Result<GuardLevel, FighterLoadError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "high" => Ok(GuardLevel::High),
+        "mid" => Ok(GuardLevel::Mid),
+        "low" => Ok(GuardLevel::Low),
+        "throw" => Ok(GuardLevel::ThrowAttack),
+        _ => Err(FighterLoadError::InvalidGuard(raw.to_string())),
+    }
+}
+
+fn parse_state_kind(raw: &str) -> Result<FighterStateKind, FighterLoadError> {
+    FighterStateKind::from_swift_name(raw)
+        .ok_or_else(|| FighterLoadError::UnknownState(raw.trim().to_string()))
+}
+
+fn classify_move_input(input: &MoveInputJSON) -> MoveInputKind {
+    if input.motion.as_deref() == Some("236236") {
+        return MoveInputKind::SuperMove;
+    }
+    if input.motion.is_some() {
+        return MoveInputKind::Special;
+    }
+    if input.button.is_none() && input.stance.is_none() {
+        return MoveInputKind::Normal;
+    }
+    if input.stance.as_deref() == Some("throw") {
+        return MoveInputKind::ThrowMove;
+    }
+    MoveInputKind::Normal
+}
+
+pub struct FighterValidator;
+
+impl FighterValidator {
+    pub fn validate(
+        fighter: &FighterJSON,
+        _sheet: &[SheetFrameJSON],
+        fighter_dir: &Path,
+    ) -> Result<FighterDef, FighterLoadError> {
+        if fighter.schema_version != 1 {
+            return Err(FighterLoadError::WrongSchemaVersion(fighter.schema_version));
+        }
+        if fighter.game_plan.trim().is_empty() {
+            return Err(FighterLoadError::EmptyGamePlan);
+        }
+        if fighter.walk_forward < 0 || fighter.walk_back < 0 {
+            return Err(FighterLoadError::NegativeWalkSpeed);
+        }
+
+        let mut seen_move_ids = HashSet::new();
+        let mut moves = Vec::with_capacity(fighter.moves.len());
+
+        for move_json in &fighter.moves {
+            if !seen_move_ids.insert(move_json.id.clone()) {
+                return Err(FighterLoadError::DuplicateMoveID(move_json.id.clone()));
+            }
+            if move_json.startup < 0 || move_json.active < 0 || move_json.recovery < 0 {
+                return Err(FighterLoadError::NegativeFrameCount(move_json.id.clone()));
+            }
+            let guard_level = parse_guard(&move_json.guard_kind)?;
+            let unblockable = move_json.unblockable.unwrap_or(false);
+            if unblockable && guard_level != GuardLevel::ThrowAttack {
+                return Err(FighterLoadError::UnblockableNonThrow(move_json.id.clone()));
+            }
+            let armor_hits = move_json.armor_hits.unwrap_or(0);
+            if armor_hits < 0 {
+                return Err(FighterLoadError::NegativeArmorHits(move_json.id.clone()));
+            }
+            let whiffs_vs_airborne = move_json.whiffs_vs_airborne.unwrap_or(false);
+            if whiffs_vs_airborne && guard_level != GuardLevel::ThrowAttack {
+                return Err(FighterLoadError::WhiffsVsAirborneNonThrow(
+                    move_json.id.clone(),
+                ));
+            }
+
+            let projectile = Self::validate_projectile(move_json)?;
+            let velocities = Self::validate_velocities(move_json)?;
+            let invulnerable_frames = Self::validate_invulnerable_frames(move_json)?;
+            let hits = Self::validate_hits(move_json)?;
+            let counter = Self::validate_counter_window(move_json)?;
+
+            let hit_slice = move_json.frames.hit.as_deref().unwrap_or(&[]);
+            let hurt_slice = move_json.frames.hurt.as_deref().unwrap_or(&[]);
+            let push_slice = move_json.frames.push.as_deref().unwrap_or(&[]);
+            let throw_slice = move_json.frames.throw_boxes.as_deref().unwrap_or(&[]);
+
+            Self::validate_box_count(hit_slice, move_json.active, &move_json.id, "hit")?;
+            Self::validate_box_count(hurt_slice, move_json.active, &move_json.id, "hurt")?;
+            Self::validate_box_count(push_slice, move_json.active, &move_json.id, "push")?;
+            if guard_level == GuardLevel::ThrowAttack {
+                Self::validate_box_count(throw_slice, move_json.active, &move_json.id, "throw")?;
+            }
+
+            let frames = MoveFrameBoxes {
+                hit: hit_slice.iter().map(map_box).collect(),
+                hurt: hurt_slice.iter().map(map_box).collect(),
+                push: push_slice.iter().map(map_box).collect(),
+                throw_boxes: throw_slice.iter().map(map_box).collect(),
+            };
+
+            moves.push(MoveDef {
+                id: move_json.id.clone(),
+                name: move_json.name.clone(),
+                input_kind: classify_move_input(&move_json.input),
+                startup: move_json.startup,
+                active: move_json.active,
+                recovery: move_json.recovery,
+                frames,
+                damage: move_json.damage,
+                chip: move_json.chip,
+                hitstun: move_json.hitstun,
+                blockstun: move_json.blockstun,
+                pushback_hit: move_json.pushback_hit,
+                pushback_block: move_json.pushback_block,
+                meter_gain: move_json.meter_gain,
+                hitstop: move_json.hitstop,
+                guard_level,
+                unblockable,
+                armor_hits,
+                projectile,
+                velocities,
+                invulnerable_frames,
+                whiffs_vs_airborne,
+                counter,
+                hits,
+            });
+        }
+
+        let move_ids: HashSet<&str> = moves.iter().map(|m| m.id.as_str()).collect();
+        for m in &moves {
+            if let Some(counter) = &m.counter {
+                if !move_ids.contains(counter.follow_up_move_id.as_str()) {
+                    return Err(FighterLoadError::MissingCounterFollowUp(m.id.clone()));
+                }
+            }
+        }
+
+        let sprite_path = fighter_dir.join(&fighter.sprite_sheet);
+        if !sprite_path.exists() {
+            return Err(FighterLoadError::FileNotFound(fighter.sprite_sheet.clone()));
+        }
+
+        let mut hurtboxes = Vec::with_capacity(fighter.hurtboxes.len());
+        for hb in &fighter.hurtboxes {
+            hurtboxes.push(crate::contracts::HurtboxSet {
+                state: parse_state_kind(&hb.state)?,
+                boxes: hb.boxes.iter().map(map_box).collect(),
+            });
+        }
+
+        Ok(FighterDef {
+            schema_version: fighter.schema_version,
+            id: fighter.id.clone(),
+            display_name: fighter.display_name.clone(),
+            archetype: fighter.archetype.clone(),
+            game_plan: fighter.game_plan.clone(),
+            health: fighter.health,
+            walk_forward: fighter.walk_forward,
+            walk_back: fighter.walk_back,
+            jump_velocity_y: fighter.jump.velocity_y,
+            gravity: fighter.jump.gravity,
+            pushbox: map_box(&fighter.pushbox),
+            hurtboxes,
+            sprite_sheet_path: fighter.sprite_sheet.clone(),
+            moves,
+        })
+    }
+
+    fn validate_box_count(
+        boxes: &[BoxJSON],
+        expected: i32,
+        move_id: &str,
+        phase: &str,
+    ) -> Result<(), FighterLoadError> {
+        if expected == 0 && boxes.is_empty() {
+            return Ok(());
+        }
+        if boxes.len() as i32 != expected {
+            return Err(FighterLoadError::FrameBoxCountMismatch(format!(
+                "{move_id}.{phase}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_projectile(move_json: &MoveJSON) -> Result<Option<ProjectileSpawn>, FighterLoadError> {
+        let Some(p) = &move_json.projectile else {
+            return Ok(None);
+        };
+        if p.lifetime <= 0 {
+            return Err(FighterLoadError::InvalidProjectileLifetime(move_json.id.clone()));
+        }
+        if p.spawn_count <= 0 || p.spawn_count > move_json.active {
+            return Err(FighterLoadError::InvalidProjectileSpawnCount(
+                move_json.id.clone(),
+            ));
+        }
+        if p.max_on_screen <= 0 {
+            return Err(FighterLoadError::InvalidProjectileMaxOnScreen(
+                move_json.id.clone(),
+            ));
+        }
+        if p.damage < 0 {
+            return Err(FighterLoadError::InvalidProjectileDamage(move_json.id.clone()));
+        }
+        if p.hitbox.w <= 0 || p.hitbox.h <= 0 {
+            return Err(FighterLoadError::InvalidProjectileHitbox(move_json.id.clone()));
+        }
+        Ok(Some(ProjectileSpawn {
+            speed: p.speed,
+            lifetime: p.lifetime,
+            hitbox: map_box(&p.hitbox),
+            damage: p.damage,
+            max_on_screen: p.max_on_screen,
+            spawn_count: p.spawn_count,
+            hits_airborne: p.hits_airborne,
+        }))
+    }
+
+    fn validate_velocities(move_json: &MoveJSON) -> Result<Vec<FrameVelocity>, FighterLoadError> {
+        let Some(samples) = &move_json.velocities else {
+            return Ok(Vec::new());
+        };
+        if samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total = move_json.startup + move_json.active + move_json.recovery;
+        if samples.len() as i32 != total {
+            return Err(FighterLoadError::VelocityFrameCount(move_json.id.clone()));
+        }
+        Ok(samples
+            .iter()
+            .map(|v| FrameVelocity { x: v.x, y: v.y })
+            .collect())
+    }
+
+    fn validate_invulnerable_frames(move_json: &MoveJSON) -> Result<Vec<i32>, FighterLoadError> {
+        let Some(frames) = &move_json.invulnerable_frames else {
+            return Ok(Vec::new());
+        };
+        let total = move_json.startup + move_json.active + move_json.recovery;
+        let mut seen = HashSet::new();
+        for &f in frames {
+            if f < 0 || f >= total || !seen.insert(f) {
+                return Err(FighterLoadError::InvalidInvulnerableFrame(
+                    move_json.id.clone(),
+                ));
+            }
+        }
+        Ok(frames.clone())
+    }
+
+    fn validate_counter_window(
+        move_json: &MoveJSON,
+    ) -> Result<Option<CounterWindow>, FighterLoadError> {
+        let Some(c) = &move_json.counter else {
+            return Ok(None);
+        };
+        let total = move_json.startup + move_json.active + move_json.recovery;
+        if c.start_tick < 0 || c.end_tick <= c.start_tick || c.end_tick > total {
+            return Err(FighterLoadError::InvalidCounterWindow(move_json.id.clone()));
+        }
+        if c.follow_up_move_id.is_empty() {
+            return Err(FighterLoadError::MissingCounterFollowUp(
+                move_json.id.clone(),
+            ));
+        }
+        Ok(Some(CounterWindow {
+            start_tick: c.start_tick,
+            end_tick: c.end_tick,
+            follow_up_move_id: c.follow_up_move_id.clone(),
+        }))
+    }
+
+    fn validate_hits(move_json: &MoveJSON) -> Result<Vec<MoveHit>, FighterLoadError> {
+        let Some(hits) = &move_json.hits else {
+            return Ok(Vec::new());
+        };
+        let mut seen = HashSet::new();
+        for h in hits {
+            if h.active_frame < 0
+                || h.active_frame >= move_json.active
+                || !seen.insert(h.active_frame)
+            {
+                return Err(FighterLoadError::InvalidMultiHit(move_json.id.clone()));
+            }
+            if h.damage < 0 || h.hitstun < 0 || h.blockstun < 0 || h.hitstop < 0 {
+                return Err(FighterLoadError::InvalidMultiHit(move_json.id.clone()));
+            }
+        }
+        Ok(hits
+            .iter()
+            .map(|h| MoveHit {
+                active_frame: h.active_frame,
+                damage: h.damage,
+                hitstun: h.hitstun,
+                blockstun: h.blockstun,
+                hitstop: h.hitstop,
+            })
+            .collect())
+    }
+}
+
+pub struct FighterLoader;
+
+impl FighterLoader {
+    pub fn load_fighter(directory: &Path) -> Result<FighterDef, FighterLoadError> {
+        let fighter_url = directory.join("fighter.json");
+        let data = fs::read(&fighter_url)
+            .map_err(|e| FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display())))?;
+        let fighter: FighterJSON = serde_json::from_slice(&data)
+            .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))?;
+
+        let sheet_url = directory.join(&fighter.sheet_meta);
+        if !sheet_url.exists() {
+            return Err(FighterLoadError::MissingSheetFile);
+        }
+        let sheet_data = fs::read(&sheet_url)
+            .map_err(|_| FighterLoadError::MissingSheetFile)?;
+        let sheet: Vec<SheetFrameJSON> = if SheetJSONShape::is_bare_array(&sheet_data) {
+            serde_json::from_slice(&sheet_data)
+                .map_err(|e| FighterLoadError::DecodeFailed(format!("sheet: {e}")))?
+        } else {
+            let scaled: ScaledSheetJSON = serde_json::from_slice(&sheet_data)
+                .map_err(|e| FighterLoadError::DecodeFailed(format!("sheet: {e}")))?;
+            scaled.frames
+        };
+
+        let names: HashSet<&str> = sheet.iter().map(|s| s.name.as_str()).collect();
+        for m in &fighter.moves {
+            if let Some(sprite) = &m.sprite {
+                if !sprite.is_empty() && !names.contains(sprite.as_str()) {
+                    return Err(FighterLoadError::MissingSpriteName(sprite.clone()));
+                }
+            }
+        }
+
+        FighterValidator::validate(&fighter, &sheet, directory)
+    }
+
+    pub fn load_fighter_json(directory: &Path) -> Result<FighterJSON, FighterLoadError> {
+        let fighter_url = directory.join("fighter.json");
+        let data = fs::read(&fighter_url)
+            .map_err(|e| FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display())))?;
+        serde_json::from_slice(&data).map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))
+    }
+}
+
+pub struct ContentPaths;
+
+impl ContentPaths {
+    pub fn repo_root_from(start: &Path) -> PathBuf {
+        let mut dir = if start.is_file() {
+            start.parent().unwrap_or(start).to_path_buf()
+        } else {
+            start.to_path_buf()
+        };
+        for _ in 0..12 {
+            let greybox = dir.join("Content/Fighters/greybox/greybox.contentbundle/fighter.json");
+            if greybox.exists() {
+                return dir;
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        start.to_path_buf()
+    }
+
+    pub fn repo_root() -> PathBuf {
+        if let Ok(cwd) = std::env::current_dir() {
+            let root = Self::repo_root_from(&cwd);
+            if root
+                .join("Content/Fighters/greybox/greybox.contentbundle/fighter.json")
+                .exists()
+            {
+                return root;
+            }
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        Self::repo_root_from(&manifest)
+    }
+
+    pub fn fighter_directory(id: &str, repo_root: &Path) -> PathBuf {
+        repo_root.join(format!("Content/Fighters/{id}/{id}.contentbundle"))
+    }
+
+    pub fn stage_directory(id: &str, repo_root: &Path) -> PathBuf {
+        repo_root.join(format!("Content/Stages/{id}/{id}.contentbundle"))
+    }
+
+    pub fn replays_directory(repo_root: &Path) -> PathBuf {
+        repo_root.join("Fixtures/Replays")
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum StageBoundsError {
+    #[error("could not read stage.json for {0}: {1}")]
+    StageFileUnreadable(String, String),
+    #[error("invalid stage.json for {0}")]
+    InvalidStageJSON(String),
+    #[error("stage {0} has no leftBound/rightBound or cameraBounds play space")]
+    MissingPlayBounds(String),
+}
+
+pub struct StageBoundsLoader;
+
+impl StageBoundsLoader {
+    pub const SHIPPED_STAGE_IDS: [&'static str; 2] = ["stage1", "stage2"];
+    const ARENA_CENTER_PX: i32 = 192;
+
+    pub fn stage_id(setup_index: usize) -> &'static str {
+        let clamped = setup_index.min(Self::SHIPPED_STAGE_IDS.len() - 1);
+        Self::SHIPPED_STAGE_IDS[clamped]
+    }
+
+    pub fn load_stage_json(
+        stage_id: &str,
+        repo_root: &Path,
+    ) -> Result<serde_json::Value, StageBoundsError> {
+        let path = ContentPaths::stage_directory(stage_id, repo_root).join("stage.json");
+        let data = fs::read(&path).map_err(|e| {
+            StageBoundsError::StageFileUnreadable(stage_id.to_string(), e.to_string())
+        })?;
+        let val: serde_json::Value = serde_json::from_slice(&data)
+            .map_err(|_| StageBoundsError::InvalidStageJSON(stage_id.to_string()))?;
+        if !val.is_object() {
+            return Err(StageBoundsError::InvalidStageJSON(stage_id.to_string()));
+        }
+        Ok(val)
+    }
+
+    pub fn play_bounds(
+        stage_id: &str,
+        repo_root: &Path,
+    ) -> Result<(i32, i32), StageBoundsError> {
+        let json = Self::load_stage_json(stage_id, repo_root)?;
+        Self::play_bounds_from_json(&json, stage_id)
+    }
+
+    pub fn play_bounds_from_json(
+        json: &serde_json::Value,
+        stage_id: &str,
+    ) -> Result<(i32, i32), StageBoundsError> {
+        if let (Some(left), Some(right)) = (
+            json.get("leftBound").and_then(|v| v.as_i64()),
+            json.get("rightBound").and_then(|v| v.as_i64()),
+        ) {
+            return Ok((
+                left as i32 - Self::ARENA_CENTER_PX,
+                right as i32 - Self::ARENA_CENTER_PX,
+            ));
+        }
+        if let Some(camera) = json.get("cameraBounds").and_then(|v| v.as_object()) {
+            if let (Some(left), Some(right)) = (
+                camera.get("left").and_then(|v| v.as_i64()),
+                camera.get("right").and_then(|v| v.as_i64()),
+            ) {
+                return Ok((
+                    left as i32 - Self::ARENA_CENTER_PX,
+                    right as i32 - Self::ARENA_CENTER_PX,
+                ));
+            }
+        }
+        Err(StageBoundsError::MissingPlayBounds(stage_id.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplayInputCodable {
+    pub direction: i8,
+    pub buttons: u8,
+}
+
+impl ReplayInputCodable {
+    pub fn to_frame(&self) -> InputFrame {
+        InputFrame::new(
+            Direction::from_raw(self.direction).unwrap_or(Direction::Neutral),
+            self.buttons,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplayTickInput {
+    pub p1: ReplayInputCodable,
+    pub p2: ReplayInputCodable,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplayFixture {
+    pub seed: u64,
+    pub fighters: Vec<String>,
+    pub inputs: Vec<ReplayTickInput>,
+}
+
+impl ReplayFixture {
+    pub fn input_frames(&self, index: usize) -> [InputFrame; 2] {
+        if let Some(t) = self.inputs.get(index) {
+            [t.p1.to_frame(), t.p2.to_frame()]
+        } else {
+            [InputFrame::default(), InputFrame::default()]
+        }
+    }
+}
+
+pub struct ReplayRunner;
+
+impl ReplayRunner {
+    pub fn load(path: &Path) -> Result<ReplayFixture, String> {
+        let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&data).map_err(|e| e.to_string())
+    }
+
+    pub fn run(fixture: &ReplayFixture, max_ticks: usize) -> Vec<u64> {
+        let mut sim = Simulation::default();
+        let mut snap = SimulationBootstrap::greybox_match(fixture.seed);
+        snap.fighter_ids = fixture.fighters.clone();
+        let limit = fixture.inputs.len().min(max_ticks);
+        let mut hashes = Vec::with_capacity(limit + 1);
+        for i in 0..limit {
+            hashes.push(snap.state_hash());
+            let frames = fixture.input_frames(i);
+            sim.step(&frames, &mut snap);
+        }
+        hashes.push(snap.state_hash());
+        hashes
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "app-logic"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fight-core = { path = "../fight-core" }
+render-api = { path = "../render-api" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

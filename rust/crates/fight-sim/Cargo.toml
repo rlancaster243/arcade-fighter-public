@@ -1,0 +1,9 @@
+[package]
+name = "fight-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fight-core = { path = "../fight-core" }
+serde.workspace = true
+serde_json.workspace = true

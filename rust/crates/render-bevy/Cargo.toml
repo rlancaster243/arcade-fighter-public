@@ -1,0 +1,9 @@
+[package]
+name = "render-bevy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bevy.workspace = true
+render-api = { path = "../render-api" }
+assets-meshy = { path = "../assets-meshy" }

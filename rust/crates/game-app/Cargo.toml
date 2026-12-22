@@ -1,0 +1,12 @@
+[package]
+name = "game-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bevy.workspace = true
+fight-core = { path = "../fight-core" }
+app-logic = { path = "../app-logic" }
+render-api = { path = "../render-api" }
+assets-meshy = { path = "../assets-meshy" }
+render-bevy = { path = "../render-bevy" }

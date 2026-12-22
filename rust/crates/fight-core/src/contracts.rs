@@ -1,0 +1,607 @@
+use serde::{Deserialize, Serialize};
+
+/// Fixed-point Q8: 256 raw units = 1 logical unit (typically 1 px).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct Fixed {
+    pub raw: i32,
+}
+
+impl Fixed {
+    pub const SCALE: i32 = 256;
+    pub const ZERO: Self = Self { raw: 0 };
+    pub const ONE: Self = Self { raw: 256 };
+
+    pub const fn new(raw: i32) -> Self {
+        Self { raw }
+    }
+
+    pub const fn from_pixels(pixels: i32) -> Self {
+        Self {
+            raw: pixels.wrapping_mul(Self::SCALE),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct Vec2 {
+    pub x: Fixed,
+    pub y: Fixed,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self {
+        x: Fixed::ZERO,
+        y: Fixed::ZERO,
+    };
+
+    pub const fn new(x: Fixed, y: Fixed) -> Self {
+        Self { x, y }
+    }
+}
+
+/// SplitMix64 PRNG; state is part of `GameSnapshot` for determinism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeededRNG {
+    pub state: u64,
+}
+
+impl SeededRNG {
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_bounded(&mut self, upper: u64) -> u64 {
+        if upper == 0 {
+            return 0;
+        }
+        self.next() % upper
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Button {
+    LightPunch = 0,
+    HeavyPunch = 1,
+    LightKick = 2,
+    HeavyKick = 3,
+}
+
+impl Button {
+    pub const ALL: [Button; 4] = [
+        Button::LightPunch,
+        Button::HeavyPunch,
+        Button::LightKick,
+        Button::HeavyKick,
+    ];
+
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::LightPunch),
+            1 => Some(Self::HeavyPunch),
+            2 => Some(Self::LightKick),
+            3 => Some(Self::HeavyKick),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(i8)]
+pub enum Direction {
+    #[default]
+    Neutral = 0,
+    DownLeft = 1,
+    Down = 2,
+    DownRight = 3,
+    Left = 4,
+    Right = 6,
+    UpLeft = 7,
+    Up = 8,
+    UpRight = 9,
+}
+
+impl Direction {
+    pub const fn from_raw(raw: i8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Neutral),
+            1 => Some(Self::DownLeft),
+            2 => Some(Self::Down),
+            3 => Some(Self::DownRight),
+            4 => Some(Self::Left),
+            6 => Some(Self::Right),
+            7 => Some(Self::UpLeft),
+            8 => Some(Self::Up),
+            9 => Some(Self::UpRight),
+            _ => None,
+        }
+    }
+}
+
+/// Per-player input for one simulation tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct InputFrame {
+    pub direction: Direction,
+    pub buttons: u8,
+}
+
+impl InputFrame {
+    pub const fn new(direction: Direction, buttons: u8) -> Self {
+        Self { direction, buttons }
+    }
+
+    pub const fn pressed(&self, button: Button) -> bool {
+        (self.buttons & (1u8 << (button as u8))) != 0
+    }
+
+    pub fn set(&mut self, button: Button, pressed: bool) {
+        let mask = 1u8 << (button as u8);
+        if pressed {
+            self.buttons |= mask;
+        } else {
+            self.buttons &= !mask;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PlayerSlot {
+    P1 = 0,
+    P2 = 1,
+}
+
+impl PlayerSlot {
+    pub const ALL: [PlayerSlot; 2] = [PlayerSlot::P1, PlayerSlot::P2];
+
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::P1),
+            1 => Some(Self::P2),
+            _ => None,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn opponent(self) -> Self {
+        match self {
+            Self::P1 => Self::P2,
+            Self::P2 => Self::P1,
+        }
+    }
+}
+
+/// Integer axis-aligned box relative to fighter anchor; faces right when stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct Hitbox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Hitbox {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum GuardLevel {
+    High = 0,
+    #[default]
+    Mid = 1,
+    Low = 2,
+    ThrowAttack = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MoveInputKind {
+    #[default]
+    Normal = 0,
+    Special = 1,
+    SuperMove = 2,
+    ThrowMove = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct MoveFrameBoxes {
+    pub hit: Vec<Hitbox>,
+    pub hurt: Vec<Hitbox>,
+    pub push: Vec<Hitbox>,
+    pub throw_boxes: Vec<Hitbox>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoveHit {
+    pub active_frame: i32,
+    pub damage: i32,
+    pub hitstun: i32,
+    pub blockstun: i32,
+    pub hitstop: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FrameVelocity {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProjectileSpawn {
+    pub speed: i32,
+    pub lifetime: i32,
+    pub hitbox: Hitbox,
+    pub damage: i32,
+    pub max_on_screen: i32,
+    pub spawn_count: i32,
+    pub hits_airborne: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CounterWindow {
+    pub start_tick: i32,
+    pub end_tick: i32,
+    pub follow_up_move_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct MoveDef {
+    pub id: String,
+    pub name: String,
+    pub input_kind: MoveInputKind,
+    pub startup: i32,
+    pub active: i32,
+    pub recovery: i32,
+    pub frames: MoveFrameBoxes,
+    pub damage: i32,
+    pub chip: i32,
+    pub hitstun: i32,
+    pub blockstun: i32,
+    pub pushback_hit: i32,
+    pub pushback_block: i32,
+    pub meter_gain: i32,
+    pub hitstop: i32,
+    pub guard_level: GuardLevel,
+    pub unblockable: bool,
+    pub armor_hits: i32,
+    pub projectile: Option<ProjectileSpawn>,
+    pub velocities: Vec<FrameVelocity>,
+    pub invulnerable_frames: Vec<i32>,
+    pub whiffs_vs_airborne: bool,
+    pub counter: Option<CounterWindow>,
+    pub hits: Vec<MoveHit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FighterStateKind {
+    #[default]
+    Idle = 0,
+    WalkForward = 1,
+    WalkBack = 2,
+    Crouch = 3,
+    JumpStartup = 4,
+    Airborne = 5,
+    Landing = 6,
+    AttackStartup = 7,
+    AttackActive = 8,
+    AttackRecovery = 9,
+    Hitstun = 10,
+    BlockstunStand = 11,
+    BlockstunCrouch = 12,
+    Knockdown = 13,
+    Getup = 14,
+    ThrowStartup = 15,
+    Throwing = 16,
+    BeingThrown = 17,
+    Ko = 18,
+    Win = 19,
+}
+
+impl FighterStateKind {
+    pub fn from_swift_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "idle" => Some(Self::Idle),
+            "walkForward" => Some(Self::WalkForward),
+            "walkBack" => Some(Self::WalkBack),
+            "crouch" => Some(Self::Crouch),
+            "jumpStartup" => Some(Self::JumpStartup),
+            "airborne" => Some(Self::Airborne),
+            "landing" => Some(Self::Landing),
+            "attackStartup" => Some(Self::AttackStartup),
+            "attackActive" => Some(Self::AttackActive),
+            "attackRecovery" => Some(Self::AttackRecovery),
+            "hitstun" => Some(Self::Hitstun),
+            "blockstunStand" => Some(Self::BlockstunStand),
+            "blockstunCrouch" => Some(Self::BlockstunCrouch),
+            "knockdown" => Some(Self::Knockdown),
+            "getup" => Some(Self::Getup),
+            "throwStartup" => Some(Self::ThrowStartup),
+            "throwing" => Some(Self::Throwing),
+            "beingThrown" => Some(Self::BeingThrown),
+            "ko" => Some(Self::Ko),
+            "win" => Some(Self::Win),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HurtboxSet {
+    pub state: FighterStateKind,
+    pub boxes: Vec<Hitbox>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FighterDef {
+    pub schema_version: i32,
+    pub id: String,
+    pub display_name: String,
+    pub archetype: String,
+    pub game_plan: String,
+    pub health: i32,
+    pub walk_forward: i32,
+    pub walk_back: i32,
+    pub jump_velocity_y: i32,
+    pub gravity: i32,
+    pub pushbox: Hitbox,
+    pub hurtboxes: Vec<HurtboxSet>,
+    pub sprite_sheet_path: String,
+    pub moves: Vec<MoveDef>,
+}
+
+impl FighterDef {
+    pub fn fallback(id: &str) -> Self {
+        Self {
+            schema_version: 1,
+            id: id.to_string(),
+            display_name: id.to_string(),
+            archetype: "balanced".to_string(),
+            game_plan: "fallback".to_string(),
+            health: 1000,
+            walk_forward: 3 * Fixed::SCALE,
+            walk_back: 2 * Fixed::SCALE,
+            jump_velocity_y: -14 * Fixed::SCALE,
+            gravity: 1,
+            pushbox: Hitbox::new(-20, -90, 40, 90),
+            hurtboxes: Vec::new(),
+            sprite_sheet_path: String::new(),
+            moves: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FighterState {
+    pub kind: FighterStateKind,
+    pub timer: i32,
+    pub position: Vec2,
+    pub velocity: Vec2,
+    pub facing_right: bool,
+    pub health: i32,
+    pub meter: i32,
+    pub active_move_id: String,
+    pub executing_move_id: String,
+    pub state_tick: i32,
+    pub attack_contact: bool,
+    pub strike_spent: bool,
+    pub armor_remaining: i32,
+}
+
+impl Default for FighterState {
+    fn default() -> Self {
+        Self {
+            kind: FighterStateKind::Idle,
+            timer: 0,
+            position: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            facing_right: true,
+            health: 1000,
+            meter: 0,
+            active_move_id: String::new(),
+            executing_move_id: String::new(),
+            state_tick: 0,
+            attack_contact: false,
+            strike_spent: false,
+            armor_remaining: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Projectile {
+    pub id: u32,
+    pub owner: PlayerSlot,
+    pub position: Vec2,
+    pub velocity: Vec2,
+    pub hitbox: Hitbox,
+    pub damage: i32,
+    pub lifetime_ticks: i32,
+    pub active: bool,
+    pub hits_airborne: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum GameEventKind {
+    #[default]
+    None = 0,
+    Hit = 1,
+    Block = 2,
+    Chip = 3,
+    ThrowHit = 4,
+    Knockdown = 5,
+    RoundStart = 6,
+    RoundEnd = 7,
+    MatchWin = 8,
+    TimeOver = 9,
+    Whiff = 10,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GameEvent {
+    pub kind: GameEventKind,
+    pub tick: i32,
+    pub attacker: PlayerSlot,
+    pub defender: PlayerSlot,
+    pub move_id: String,
+    pub damage: i32,
+}
+
+impl Default for GameEvent {
+    fn default() -> Self {
+        Self {
+            kind: GameEventKind::None,
+            tick: 0,
+            attacker: PlayerSlot::P1,
+            defender: PlayerSlot::P2,
+            move_id: String::new(),
+            damage: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MatchRules {
+    pub round_number: i32,
+    pub p1_rounds_won: i32,
+    pub p2_rounds_won: i32,
+    pub round_tick: i32,
+    pub hitstop_remaining: i32,
+    pub round_over: bool,
+    pub match_over: bool,
+    pub winner: Option<PlayerSlot>,
+}
+
+impl MatchRules {
+    /// Ticks per round at 60 Hz (99 s).
+    pub const ROUND_TICK_LIMIT: i32 = 5940;
+    pub const ROUNDS_TO_WIN: i32 = 2;
+    pub const MAX_ROUNDS: i32 = 5;
+    pub const SUPER_METER_COST: i32 = 1000;
+    pub const METER_CAP: i32 = 1000;
+
+    pub fn display_seconds(&self) -> i32 {
+        let remaining = Self::ROUND_TICK_LIMIT - self.round_tick;
+        let sec = (remaining + 59) / 60;
+        sec.max(0)
+    }
+}
+
+impl Default for MatchRules {
+    fn default() -> Self {
+        Self {
+            round_number: 1,
+            p1_rounds_won: 0,
+            p2_rounds_won: 0,
+            round_tick: 0,
+            hitstop_remaining: 0,
+            round_over: false,
+            match_over: false,
+            winner: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GameSnapshot {
+    pub tick: i32,
+    pub rng: SeededRNG,
+    pub fighters: Vec<FighterState>,
+    pub projectiles: Vec<Projectile>,
+    pub rules: MatchRules,
+    pub events: Vec<GameEvent>,
+    pub fighter_ids: Vec<String>,
+    pub fighter_start_health: Vec<i32>,
+}
+
+impl Default for GameSnapshot {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            rng: SeededRNG::new(1),
+            fighters: Vec::new(),
+            projectiles: Vec::new(),
+            rules: MatchRules::default(),
+            events: Vec::new(),
+            fighter_ids: Vec::new(),
+            fighter_start_health: Vec::new(),
+        }
+    }
+}
+
+impl GameSnapshot {
+    pub fn state_hash(&self) -> u64 {
+        crate::state_hash::StateHash::hash(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Difficulty {
+    Easy = 0,
+    Normal = 1,
+    Hard = 2,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Easy => "easy",
+            Self::Normal => "normal",
+            Self::Hard => "hard",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "easy" | "0" => Some(Self::Easy),
+            "normal" | "1" => Some(Self::Normal),
+            "hard" | "2" => Some(Self::Hard),
+            _ => None,
+        }
+    }
+}
+
+pub trait AIController: Send + Sync {
+    fn inputs(&self, slot: PlayerSlot, snapshot: &GameSnapshot, rng: &mut SeededRNG) -> InputFrame;
+}
+
+pub trait MotionParsing: Send + Sync {
+    fn apply(&mut self, inputs: &[InputFrame], snapshot: &mut GameSnapshot);
+}
+
+pub trait FighterStepping: Send + Sync {
+    fn step_fighters(&mut self, snapshot: &mut GameSnapshot);
+}
+
+pub trait CollisionResolving: Send + Sync {
+    fn resolve_movement(&mut self, snapshot: &mut GameSnapshot);
+    fn resolve_hits(&mut self, snapshot: &mut GameSnapshot);
+}
+
+pub trait MatchDirecting: Send + Sync {
+    fn apply_rules(&mut self, snapshot: &mut GameSnapshot);
+}

@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+
+/// Immutable, engine-agnostic render snapshot handed from `app-logic` to `render-bevy`.
+/// `render-api` has zero `bevy` dependency so simulation and presentation stay cleanly decoupled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderSnapshot {
+    pub tick: i32,
+    pub fx_tick: i32,
+    pub stage_id: String,
+    pub hitstop_remaining: i32,
+    pub camera: CameraSnapshot,
+    pub fighters: Vec<FighterRenderState>,
+    pub projectiles: Vec<ProjectileRenderState>,
+    pub sparks: Vec<SparkRenderEvent>,
+    pub hud: HudRenderState,
+    pub round: RoundRenderState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CameraSnapshot {
+    /// Camera horizontal scroll in scene pixels.
+    pub scroll_x: i32,
+    /// Camera vertical scroll in scene pixels (>= 0).
+    pub scroll_y: i32,
+    /// Screen-shake offset in scene pixels (X, Y).
+    pub shake_x: f32,
+    pub shake_y: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FighterSkinId {
+    #[default]
+    Primary,
+    Alternate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FighterRenderState {
+    pub slot: u8,
+    pub fighter_id: String,
+    pub skin: FighterSkinId,
+    /// World X in scene pixels (384x216 logical space).
+    pub scene_x: i32,
+    /// World Y in scene pixels (floor at 32, y-up).
+    pub scene_y: i32,
+    /// Raw Q8 sim X for 2.5D world-space conversion.
+    pub sim_x_raw: i32,
+    /// Raw Q8 sim Y for 2.5D world-space conversion.
+    pub sim_y_raw: i32,
+    pub facing_right: bool,
+    /// Primary pose key from `SpriteSelection` (e.g. `idle_0`, `walk_2`, `kestrel_norm_lp_1`).
+    pub pose_key: String,
+    /// Ordered fallback pose keys from `SpriteSelection`.
+    pub pose_fallbacks: Vec<String>,
+    pub pose_tick: i32,
+    /// 0.0 (no flash) ..= 1.0 (peak white hit flash).
+    pub hit_flash_blend: f32,
+    pub health: i32,
+    pub health_cap: i32,
+    pub meter: i32,
+    pub meter_cap: i32,
+    pub active_move_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectileRenderState {
+    pub id: u32,
+    pub owner_slot: u8,
+    pub scene_x: i32,
+    pub scene_y: i32,
+    pub sim_x_raw: i32,
+    pub sim_y_raw: i32,
+    pub moving_right: bool,
+    pub damage: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SparkKind {
+    Hit,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SparkRenderEvent {
+    pub tick: i32,
+    pub kind: SparkKind,
+    pub scene_x: i32,
+    pub scene_y: i32,
+    pub heavy: bool,
+    pub defender_slot: u8,
+    pub scale: f32,
+    pub streak_count: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HudRenderState {
+    pub p1_health: i32,
+    pub p2_health: i32,
+    pub p1_health_cap: i32,
+    pub p2_health_cap: i32,
+    pub p1_damage_trail: i32,
+    pub p2_damage_trail: i32,
+    pub p1_meter: i32,
+    pub p2_meter: i32,
+    pub meter_cap: i32,
+    pub timer_seconds: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoundRenderState {
+    pub round_number: i32,
+    pub p1_rounds_won: i32,
+    pub p2_rounds_won: i32,
+    pub round_over: bool,
+    pub match_over: bool,
+    pub winner_slot: Option<u8>,
+}

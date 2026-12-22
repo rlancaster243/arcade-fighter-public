@@ -1,0 +1,549 @@
+use std::collections::BTreeMap;
+
+use fight_core::{
+    FighterConstants, FighterState, FighterStateKind, Fixed, GameEvent, GameEventKind,
+    GameSnapshot, MatchRules, Projectile, RosterStartHealth,
+};
+use render_api::{
+    CameraSnapshot, FighterRenderState, FighterSkinId, HudRenderState, ProjectileRenderState,
+    RenderSnapshot, RoundRenderState, SparkKind, SparkRenderEvent,
+};
+
+pub struct SceneConstants;
+
+impl SceneConstants {
+    pub const WIDTH: i32 = 384;
+    pub const HEIGHT: i32 = 216;
+    pub const TICKS_PER_SECOND: i32 = 60;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IntRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub struct WorldToScene;
+
+impl WorldToScene {
+    pub const FLOOR_Y: i32 = 32;
+
+    pub const fn point(sim_x: i32, sim_y: i32) -> (i32, i32) {
+        (
+            sim_x / Fixed::SCALE + SceneConstants::WIDTH / 2,
+            Self::FLOOR_Y - sim_y / Fixed::SCALE,
+        )
+    }
+
+    pub const fn projectile_centre(p: &Projectile) -> (i32, i32) {
+        let cx = p.position.x.raw + (p.hitbox.x + p.hitbox.w / 2) * Fixed::SCALE;
+        let cy = p.position.y.raw + (p.hitbox.y + p.hitbox.h / 2) * Fixed::SCALE;
+        Self::point(cx, cy)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewScale {
+    pub scale: i32,
+    pub viewport_width: i32,
+    pub viewport_height: i32,
+    pub content_offset_x: i32,
+    pub content_offset_y: i32,
+    pub content_width: i32,
+    pub content_height: i32,
+}
+
+pub struct ViewScaleMath;
+
+impl ViewScaleMath {
+    pub fn largest_integer_scale(viewport_width: i32, viewport_height: i32) -> ViewScale {
+        let w = viewport_width.max(1);
+        let h = viewport_height.max(1);
+        let scale = (w / SceneConstants::WIDTH)
+            .min(h / SceneConstants::HEIGHT)
+            .max(1);
+        let content_width = SceneConstants::WIDTH * scale;
+        let content_height = SceneConstants::HEIGHT * scale;
+        let content_offset_x = ((w - content_width) / 2).max(0);
+        let content_offset_y = ((h - content_height) / 2).max(0);
+        ViewScale {
+            scale,
+            viewport_width: w,
+            viewport_height: h,
+            content_offset_x,
+            content_offset_y,
+            content_width,
+            content_height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FightCamera {
+    pub scroll_x: i32,
+    pub scroll_y: i32,
+}
+
+impl FightCamera {
+    pub const FIGHTER_HEADROOM: i32 = 100;
+    pub const ARENA_WIDTH: i32 = SceneConstants::WIDTH * 2;
+    pub const VISIBLE_WIDTH: i32 = SceneConstants::WIDTH;
+}
+
+pub struct FightCameraMath;
+
+impl FightCameraMath {
+    pub fn compute(snapshot: &GameSnapshot) -> FightCamera {
+        if snapshot.fighters.len() < 2 {
+            return FightCamera::default();
+        }
+        let p1x = snapshot.fighters[0].position.x.raw / Fixed::SCALE;
+        let p2x = snapshot.fighters[1].position.x.raw / Fixed::SCALE;
+        let mid = (p1x + p2x) / 2;
+        let half_visible = FightCamera::VISIBLE_WIDTH / 2;
+        let max_scroll = (FightCamera::ARENA_WIDTH - FightCamera::VISIBLE_WIDTH).max(0);
+        let scroll_x = (mid - half_visible).clamp(0, max_scroll);
+        let top_y = snapshot
+            .fighters
+            .iter()
+            .map(|f| {
+                WorldToScene::point(f.position.x.raw, f.position.y.raw).1
+                    + FightCamera::FIGHTER_HEADROOM
+            })
+            .max()
+            .unwrap_or(0);
+        let scroll_y = (top_y - SceneConstants::HEIGHT).max(0);
+        FightCamera { scroll_x, scroll_y }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FXClock {
+    now: i32,
+    last_snapshot_tick: Option<i32>,
+    carry: f64,
+    wall_credit: i32,
+}
+
+impl FXClock {
+    const MAX_REFUND: i32 = 2;
+
+    pub const fn now(&self) -> i32 {
+        self.now
+    }
+
+    pub fn advance(&mut self, snapshot_tick: i32, dt: f64) -> i32 {
+        let Some(last) = self.last_snapshot_tick else {
+            self.last_snapshot_tick = Some(snapshot_tick);
+            return self.now;
+        };
+        if snapshot_tick > last {
+            let refund = if self.wall_credit <= Self::MAX_REFUND {
+                self.wall_credit
+            } else {
+                0
+            };
+            let delta = ((snapshot_tick - last).min(60) - refund).max(0);
+            self.now = self.now.wrapping_add(delta);
+            self.carry = 0.0;
+            self.wall_credit = 0;
+        } else if snapshot_tick < last {
+            self.now = self.now.wrapping_add(1);
+            self.carry = 0.0;
+            self.wall_credit = 0;
+        } else {
+            self.carry += dt.clamp(0.0, 0.1) * 60.0;
+            let whole = self.carry as i32;
+            self.now = self.now.wrapping_add(whole);
+            self.wall_credit = self.wall_credit.wrapping_add(whole);
+            self.carry -= f64::from(whole);
+        }
+        self.last_snapshot_tick = Some(snapshot_tick);
+        self.now
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FXEventInbox {
+    pending: Vec<GameEvent>,
+    last_tick: i32,
+    last_snapshot_tick: i32,
+}
+
+impl FXEventInbox {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            last_tick: -1,
+            last_snapshot_tick: -1,
+        }
+    }
+
+    pub fn receive(&mut self, snapshot: &GameSnapshot) {
+        if snapshot.tick < self.last_snapshot_tick {
+            self.last_tick = -1;
+        }
+        self.last_snapshot_tick = snapshot.tick;
+        let mut newest: Option<i32> = None;
+        for e in &snapshot.events {
+            if e.tick > self.last_tick {
+                self.pending.push(e.clone());
+                newest = Some(newest.map_or(e.tick, |cur| cur.max(e.tick)));
+            }
+        }
+        if let Some(n) = newest {
+            self.last_tick = n;
+        }
+    }
+
+    pub fn drain(&mut self) -> Vec<GameEvent> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HitFlashTracker {
+    start_tick: BTreeMap<usize, i32>,
+}
+
+impl HitFlashTracker {
+    pub const FLASH_TICKS: i32 = 3;
+
+    pub fn trigger(&mut self, slot: usize, tick: i32) {
+        self.start_tick.insert(slot, tick);
+    }
+
+    pub fn blend(&self, slot: usize, tick: i32) -> f32 {
+        let Some(&start) = self.start_tick.get(&slot) else {
+            return 0.0;
+        };
+        let age = tick - start;
+        if !(0..Self::FLASH_TICKS).contains(&age) {
+            return 0.0;
+        }
+        (1.0 - 0.15 * (age as f32)).clamp(0.0, 1.0)
+    }
+}
+
+pub struct CombatPresentation;
+
+impl CombatPresentation {
+    pub const HEAVY_DAMAGE_THRESHOLD: i32 = 85;
+
+    pub fn is_heavy(event: &GameEvent) -> bool {
+        if event.kind != GameEventKind::Hit || event.damage < Self::HEAVY_DAMAGE_THRESHOLD {
+            return false;
+        }
+        !(event.move_id.ends_with("norm_lp") || event.move_id.ends_with("norm_lk"))
+    }
+
+    pub fn sparks_from_events(events: &[GameEvent], snapshot: &GameSnapshot) -> Vec<SparkRenderEvent> {
+        let mut out = Vec::new();
+        for e in events {
+            let defender_idx = e.defender.index();
+            let Some(f) = snapshot.fighters.get(defender_idx) else {
+                continue;
+            };
+            let (x, y) = WorldToScene::point(f.position.x.raw, f.position.y.raw);
+            let spark_y = y + 56;
+            match e.kind {
+                GameEventKind::Hit => {
+                    let heavy = Self::is_heavy(e);
+                    out.push(SparkRenderEvent {
+                        tick: e.tick,
+                        kind: SparkKind::Hit,
+                        scene_x: x,
+                        scene_y: spark_y,
+                        heavy,
+                        defender_slot: e.defender as u8,
+                        scale: if heavy { 1.6 } else { 1.0 },
+                        streak_count: if heavy { 10 } else { 8 },
+                    });
+                }
+                GameEventKind::Block | GameEventKind::Chip => {
+                    out.push(SparkRenderEvent {
+                        tick: e.tick,
+                        kind: SparkKind::Block,
+                        scene_x: x,
+                        scene_y: spark_y,
+                        heavy: false,
+                        defender_slot: e.defender as u8,
+                        scale: 0.7,
+                        streak_count: 6,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HUDDamageTrail {
+    pub p1_trail: i32,
+    pub p2_trail: i32,
+}
+
+impl HUDDamageTrail {
+    pub fn update(&mut self, p1_health: i32, p2_health: i32) {
+        self.p1_trail = Self::step(self.p1_trail, p1_health);
+        self.p2_trail = Self::step(self.p2_trail, p2_health);
+    }
+
+    fn step(trail: i32, actual: i32) -> i32 {
+        if trail <= actual {
+            actual
+        } else {
+            (trail - 6).max(actual)
+        }
+    }
+}
+
+pub struct FighterSkin;
+
+impl FighterSkin {
+    pub fn resolve(fighter_ids: &[String]) -> [FighterSkinId; 2] {
+        let same = fighter_ids.len() >= 2 && fighter_ids[0] == fighter_ids[1];
+        [
+            FighterSkinId::Primary,
+            if same {
+                FighterSkinId::Alternate
+            } else {
+                FighterSkinId::Primary
+            },
+        ]
+    }
+}
+
+pub struct StageArt;
+
+impl StageArt {
+    pub const MAX_PARALLAX_Q8: i32 = 1024;
+
+    pub const fn layer_offset_x(scroll_x: i32, parallax_q8: i32) -> i32 {
+        -(scroll_x * parallax_q8) / 256
+    }
+}
+
+pub struct SpriteSelection;
+
+impl SpriteSelection {
+    const IDLE_RATE: i32 = 10;
+    const WALK_RATE: i32 = 6;
+    const HIT_RATE: i32 = 6;
+    const WIN_RATE: i32 = 12;
+    const DOWN_FALL_TICKS: i32 = 8;
+
+    pub fn candidates(fighter: &FighterState, tick: i32) -> Vec<String> {
+        let t = tick.max(0);
+        let mut c: Vec<String> = match fighter.kind {
+            FighterStateKind::Idle => vec![format!("idle_{}", (t / Self::IDLE_RATE) % 4)],
+            FighterStateKind::WalkForward => vec![format!("walk_{}", (t / Self::WALK_RATE) % 6)],
+            FighterStateKind::WalkBack => vec![format!("walk_{}", 5 - (t / Self::WALK_RATE) % 6)],
+            FighterStateKind::Crouch => vec!["crouch_0".to_string()],
+            FighterStateKind::JumpStartup => vec!["jump_0".to_string()],
+            FighterStateKind::Airborne => {
+                let vy = fighter.velocity.y.raw;
+                let apex_band = 3 * Fixed::SCALE;
+                let key = if vy < -apex_band {
+                    "jump_1"
+                } else if vy > apex_band {
+                    "jump_3"
+                } else {
+                    "jump_2"
+                };
+                vec![key.to_string()]
+            }
+            FighterStateKind::Landing => vec!["land_0".to_string(), "crouch_0".to_string()],
+            FighterStateKind::AttackStartup => Self::move_frame(fighter, 0),
+            FighterStateKind::AttackActive => Self::move_frame(fighter, 1),
+            FighterStateKind::AttackRecovery => Self::move_frame(fighter, 2),
+            FighterStateKind::Hitstun => vec![
+                format!("hit_{}", (fighter.timer.max(0) / Self::HIT_RATE) % 2),
+                "hit_0".to_string(),
+            ],
+            FighterStateKind::BlockstunStand => vec!["block_0".to_string()],
+            FighterStateKind::BlockstunCrouch => vec!["block_1".to_string(), "block_0".to_string()],
+            FighterStateKind::Knockdown => {
+                let primary = if fighter.timer
+                    > FighterConstants::DEFAULT_KNOCKDOWN_TICKS - Self::DOWN_FALL_TICKS
+                {
+                    "down_0"
+                } else {
+                    "down_1"
+                };
+                vec![primary.to_string(), "down_1".to_string()]
+            }
+            FighterStateKind::Getup => vec!["getup_0".to_string(), "crouch_0".to_string()],
+            FighterStateKind::ThrowStartup => {
+                let mut v = Self::move_frame(fighter, 0);
+                v.push("throw_0".to_string());
+                v
+            }
+            FighterStateKind::Throwing => {
+                let mut v = Self::move_frame(fighter, 1);
+                v.push("throw_0".to_string());
+                v
+            }
+            FighterStateKind::BeingThrown => vec!["thrown_0".to_string(), "hit_1".to_string()],
+            FighterStateKind::Ko => vec!["ko_0".to_string(), "down_1".to_string()],
+            FighterStateKind::Win => vec![
+                format!("win_{}", (t / Self::WIN_RATE) % 2),
+                "win_0".to_string(),
+            ],
+        };
+        c.push("idle_0".to_string());
+        c
+    }
+
+    fn move_frame(fighter: &FighterState, phase: i32) -> Vec<String> {
+        if fighter.active_move_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!("{}_{phase}", fighter.active_move_id)]
+        }
+    }
+}
+
+/// Stateful presentation bridge that emits immutable `RenderSnapshot` values for `render-bevy`.
+#[derive(Debug, Clone)]
+pub struct RenderSnapshotBuilder {
+    pub fx_clock: FXClock,
+    pub inbox: FXEventInbox,
+    pub hit_flash: HitFlashTracker,
+    pub damage_trail: HUDDamageTrail,
+}
+
+impl Default for RenderSnapshotBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderSnapshotBuilder {
+    pub fn new() -> Self {
+        Self {
+            fx_clock: FXClock::default(),
+            inbox: FXEventInbox::new(),
+            hit_flash: HitFlashTracker::default(),
+            damage_trail: HUDDamageTrail::default(),
+        }
+    }
+
+    pub fn build(&mut self, snapshot: &GameSnapshot, stage_id: &str, dt: f64) -> RenderSnapshot {
+        let fx_tick = self.fx_clock.advance(snapshot.tick, dt);
+        self.inbox.receive(snapshot);
+        let events = self.inbox.drain();
+        let sparks = CombatPresentation::sparks_from_events(&events, snapshot);
+
+        let mut shake_x = 0.0f32;
+        let mut shake_y = 0.0f32;
+        for s in &sparks {
+            if s.heavy {
+                self.hit_flash.trigger(s.defender_slot as usize, fx_tick);
+                shake_x = 4.0;
+                shake_y = -2.0;
+            }
+        }
+
+        let (p1_cap, p2_cap) = RosterStartHealth::caps(snapshot);
+        let p1_hp = snapshot.fighters.first().map_or(0, |f| f.health);
+        let p2_hp = snapshot.fighters.get(1).map_or(0, |f| f.health);
+        self.damage_trail.update(p1_hp, p2_hp);
+
+        let skins = FighterSkin::resolve(&snapshot.fighter_ids);
+        let fighters = snapshot
+            .fighters
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let (scene_x, scene_y) = WorldToScene::point(f.position.x.raw, f.position.y.raw);
+                let mut poses = SpriteSelection::candidates(f, snapshot.tick);
+                let pose_key = poses.remove(0);
+                FighterRenderState {
+                    slot: i as u8,
+                    fighter_id: snapshot
+                        .fighter_ids
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| "greybox".to_string()),
+                    skin: *skins.get(i).unwrap_or(&FighterSkinId::Primary),
+                    scene_x,
+                    scene_y,
+                    sim_x_raw: f.position.x.raw,
+                    sim_y_raw: f.position.y.raw,
+                    facing_right: f.facing_right,
+                    pose_key,
+                    pose_fallbacks: poses,
+                    pose_tick: f.state_tick,
+                    hit_flash_blend: self.hit_flash.blend(i, fx_tick),
+                    health: f.health,
+                    health_cap: if i == 0 { p1_cap } else { p2_cap },
+                    meter: f.meter,
+                    meter_cap: MatchRules::METER_CAP,
+                    active_move_id: f.active_move_id.clone(),
+                }
+            })
+            .collect();
+
+        let projectiles = snapshot
+            .projectiles
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| {
+                let (scene_x, scene_y) = WorldToScene::projectile_centre(p);
+                ProjectileRenderState {
+                    id: p.id,
+                    owner_slot: p.owner as u8,
+                    scene_x,
+                    scene_y,
+                    sim_x_raw: p.position.x.raw,
+                    sim_y_raw: p.position.y.raw,
+                    moving_right: p.velocity.x.raw >= 0,
+                    damage: p.damage,
+                }
+            })
+            .collect();
+
+        let cam = FightCameraMath::compute(snapshot);
+
+        RenderSnapshot {
+            tick: snapshot.tick,
+            fx_tick,
+            stage_id: stage_id.to_string(),
+            hitstop_remaining: snapshot.rules.hitstop_remaining,
+            camera: CameraSnapshot {
+                scroll_x: cam.scroll_x,
+                scroll_y: cam.scroll_y,
+                shake_x,
+                shake_y,
+            },
+            fighters,
+            projectiles,
+            sparks,
+            hud: HudRenderState {
+                p1_health: p1_hp,
+                p2_health: p2_hp,
+                p1_health_cap: p1_cap,
+                p2_health_cap: p2_cap,
+                p1_damage_trail: self.damage_trail.p1_trail,
+                p2_damage_trail: self.damage_trail.p2_trail,
+                p1_meter: snapshot.fighters.first().map_or(0, |f| f.meter),
+                p2_meter: snapshot.fighters.get(1).map_or(0, |f| f.meter),
+                meter_cap: MatchRules::METER_CAP,
+                timer_seconds: snapshot.rules.display_seconds(),
+            },
+            round: RoundRenderState {
+                round_number: snapshot.rules.round_number,
+                p1_rounds_won: snapshot.rules.p1_rounds_won,
+                p2_rounds_won: snapshot.rules.p2_rounds_won,
+                round_over: snapshot.rules.round_over,
+                match_over: snapshot.rules.match_over,
+                winner_slot: snapshot.rules.winner.map(|w| w as u8),
+            },
+        }
+    }
+}
