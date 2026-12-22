@@ -616,6 +616,12 @@ fn embedded_stage_bytes(stage_id: &str) -> Option<&'static [u8]> {
         "stage2" => Some(include_bytes!(
             "../../../../Content/Stages/stage2/stage2.contentbundle/stage.json"
         )),
+        "stage3" => Some(include_bytes!(
+            "../../../../Content/Stages/stage3/stage3.contentbundle/stage.json"
+        )),
+        "stage4" => Some(include_bytes!(
+            "../../../../Content/Stages/stage4/stage4.contentbundle/stage.json"
+        )),
         _ => None,
     }
 }
@@ -785,7 +791,7 @@ pub enum StageBoundsError {
 pub struct StageBoundsLoader;
 
 impl StageBoundsLoader {
-    pub const SHIPPED_STAGE_IDS: [&'static str; 2] = ["stage1", "stage2"];
+    pub const SHIPPED_STAGE_IDS: [&'static str; 4] = ["stage1", "stage2", "stage3", "stage4"];
     const ARENA_CENTER_PX: i32 = 192;
 
     pub fn stage_id(setup_index: usize) -> &'static str {

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use fight_core::{
     Difficulty, FighterDef, GameEvent, GameSnapshot, MatchMoveMetadata, MatchMoveMetadataResolver,
-    MoveInputKind, MoveMetadataKey, PlayerSlot, SHIPPED_FIGHTER_IDS,
+    MoveInputKind, MoveMetadataKey, PlayerSlot, StageBoundsLoader, SHIPPED_FIGHTER_IDS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,26 @@ pub struct FighterRoster;
 impl FighterRoster {
     pub const ENTRIES: [&'static str; 8] = SHIPPED_FIGHTER_IDS;
     pub const NON_SELECTABLE_CONTENT_IDS: [&'static str; 1] = ["greybox"];
+
+    pub const fn count() -> usize {
+        Self::ENTRIES.len()
+    }
+
+    pub fn id(index: isize) -> &'static str {
+        let len = Self::ENTRIES.len() as isize;
+        let wrapped = ((index % len) + len) % len;
+        Self::ENTRIES[wrapped as usize]
+    }
+
+    pub fn index_of(id: &str) -> usize {
+        Self::ENTRIES.iter().position(|&e| e == id).unwrap_or(0)
+    }
+}
+
+pub struct StageRoster;
+
+impl StageRoster {
+    pub const ENTRIES: [&'static str; 4] = StageBoundsLoader::SHIPPED_STAGE_IDS;
 
     pub const fn count() -> usize {
         Self::ENTRIES.len()
@@ -174,6 +194,8 @@ pub struct MenuShellState {
     pub cursor: usize,
     pub settings_pane: SettingsPane,
     pub character_cursor: usize,
+    #[serde(default)]
+    pub stage_cursor: usize,
     pub requested_quit: bool,
     pub alert_message: Option<String>,
 }
@@ -186,6 +208,7 @@ impl Default for MenuShellState {
             cursor: 0,
             settings_pane: SettingsPane::Display,
             character_cursor: 0,
+            stage_cursor: 0,
             requested_quit: false,
             alert_message: None,
         }
@@ -238,6 +261,13 @@ impl MenuReducer {
                 MenuCommand::Right => {
                     state.character_cursor = (state.character_cursor + 1) % FighterRoster::count();
                 }
+                MenuCommand::Up => {
+                    state.stage_cursor =
+                        (state.stage_cursor + StageRoster::count() - 1) % StageRoster::count();
+                }
+                MenuCommand::Down => {
+                    state.stage_cursor = (state.stage_cursor + 1) % StageRoster::count();
+                }
                 MenuCommand::Back => {
                     state.screen = MenuScreen::MainMenu;
                     state.cursor = 0;
@@ -252,7 +282,7 @@ impl MenuReducer {
                                 mode: MatchMode::Arcade,
                                 p1: pick,
                                 p2: opp,
-                                stage_index: 0,
+                                stage_index: state.stage_cursor % StageRoster::count(),
                                 arcade_run: Some(run),
                                 difficulty: ArcadeRunState::difficulty_for_opponent(0),
                             });
@@ -279,7 +309,7 @@ impl MenuReducer {
                                 mode: MatchMode::Versus,
                                 p1: p1_pick,
                                 p2: pick,
-                                stage_index: 0,
+                                stage_index: state.stage_cursor % StageRoster::count(),
                                 arcade_run: None,
                                 difficulty: Difficulty::Normal,
                             });
@@ -343,7 +373,29 @@ impl MenuReducer {
                     state.cursor = 0;
                 }
             }
-            MenuScreen::ArcadeLadder | MenuScreen::VersusSetup | MenuScreen::RematchPrompt(_) => {
+            MenuScreen::VersusSetup => match command {
+                MenuCommand::Left | MenuCommand::Up => {
+                    state.stage_cursor =
+                        (state.stage_cursor + StageRoster::count() - 1) % StageRoster::count();
+                }
+                MenuCommand::Right | MenuCommand::Down => {
+                    state.stage_cursor = (state.stage_cursor + 1) % StageRoster::count();
+                }
+                MenuCommand::Confirm => {
+                    state.character_cursor = 0;
+                    state.screen = MenuScreen::CharacterSelect(CharacterSelectContext::Versus {
+                        selecting: PlayerSlot::P1,
+                        p1: None,
+                        p2: None,
+                    });
+                }
+                MenuCommand::Back => {
+                    state.screen = MenuScreen::MainMenu;
+                    state.cursor = 0;
+                }
+                _ => {}
+            },
+            MenuScreen::ArcadeLadder | MenuScreen::RematchPrompt(_) => {
                 if matches!(command, MenuCommand::Back) {
                     state.screen = MenuScreen::MainMenu;
                     state.cursor = 0;

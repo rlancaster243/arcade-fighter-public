@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "stage4",
+  "displayName": "Sunspire Desert Ruins",
+  "texelScale": 2,
+  "layers": [],
+  "floorY": 180,
+  "leftBound": -4,
+  "rightBound": 388,
+  "description": "Golden-hour sandstone colosseum surrounded by weathered desert obelisks and sun-bleached arches."
+}

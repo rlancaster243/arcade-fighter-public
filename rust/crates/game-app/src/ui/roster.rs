@@ -186,6 +186,8 @@ pub fn stage_name(stage_id: &str) -> String {
     match stage_id {
         "stage1" => "GLACIER FORGE QUARRY".to_string(),
         "stage2" => "BELL TOWER CLOISTER".to_string(),
+        "stage3" => "NEON HARBOR DRYDOCK".to_string(),
+        "stage4" => "SUNSPIRE DESERT RUINS".to_string(),
         other => other.replace(['_', '-'], " ").to_ascii_uppercase(),
     }
 }
@@ -258,6 +260,8 @@ mod tests {
     fn stage_index_wraps_like_the_match_loader() {
         assert_eq!(stage_name_for_index(0), "GLACIER FORGE QUARRY");
         assert_eq!(stage_name_for_index(1), "BELL TOWER CLOISTER");
-        assert_eq!(stage_name_for_index(2), stage_name_for_index(0));
+        assert_eq!(stage_name_for_index(2), "NEON HARBOR DRYDOCK");
+        assert_eq!(stage_name_for_index(3), "SUNSPIRE DESERT RUINS");
+        assert_eq!(stage_name_for_index(4), stage_name_for_index(0));
     }
 }

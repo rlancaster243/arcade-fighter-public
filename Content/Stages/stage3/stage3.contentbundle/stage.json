@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "stage3",
+  "displayName": "Neon Harbor Drydock",
+  "texelScale": 2,
+  "layers": [],
+  "floorY": 180,
+  "leftBound": 8,
+  "rightBound": 376,
+  "description": "Rain-slicked dusk shipyard deck lined with glowing neon cranes and drydock gantries."
+}

@@ -111,6 +111,17 @@ fn offline_scene_switch_and_fx_lifetime() {
     );
     assert_eq!(count::<mannequin::Segment>(&mut app), 11);
     assert_eq!(count::<effects::Burst>(&mut app), 0);
+
+    for sid in ["stage3", "stage4"] {
+        let mut latest = app.world_mut().resource_mut::<LatestRenderSnapshot>();
+        latest.0.as_mut().unwrap().stage_id = sid.into();
+        app.update();
+        assert_eq!(count::<arena::Arena>(&mut app), 1, "arena count for {sid}");
+        assert_eq!(
+            count::<DirectionalLight>(&mut app),
+            if cfg!(target_arch = "wasm32") { 1 } else { 3 }
+        );
+    }
 }
 
 #[test]

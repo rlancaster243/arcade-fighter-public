@@ -41,10 +41,11 @@ pub(super) fn track(
     mut cameras: Query<(&mut Transform, &mut Camera, &mut DistanceFog), With<FightCamera>>,
 ) {
     let Some(s) = &latest.0 else { return };
-    let sky = if s.stage_id == "stage2" {
-        Color::srgb(0.52, 0.36, 0.45)
-    } else {
-        Color::srgb(0.36, 0.65, 0.88)
+    let sky = match s.stage_id.as_str() {
+        "stage2" => Color::srgb(0.52, 0.36, 0.45),
+        "stage3" => Color::srgb(0.11, 0.17, 0.29),
+        "stage4" => Color::srgb(0.84, 0.56, 0.32),
+        _ => Color::srgb(0.36, 0.65, 0.88),
     };
     for (mut t, mut camera, mut fog) in &mut cameras {
         t.translation = camera_position(s.camera);
@@ -81,15 +82,58 @@ pub(super) fn stage(
     let cloister = s.stage_id == "stage2";
     let warm = Color::srgb(1., 0.57, 0.24);
     let ice = Color::srgb(0.42, 0.72, 1.);
+    let (key_color, key_lux, fill_color, fill_lux, rim_color, rim_lux, floor_roughness, accent_emissive) =
+        match s.stage_id.as_str() {
+            "stage2" => (
+                Color::srgb(1., 0.82, 0.61),
+                14500.,
+                ice,
+                4800.,
+                warm,
+                19000.,
+                0.62,
+                LinearRgba::rgb(4., 1.2, 0.18),
+            ),
+            "stage3" => (
+                Color::srgb(0.68, 0.90, 1.0),
+                13000.,
+                Color::srgb(1.0, 0.36, 0.64),
+                4200.,
+                Color::srgb(0.28, 0.88, 1.0),
+                12500.,
+                0.64,
+                LinearRgba::rgb(0.4, 3.6, 4.2),
+            ),
+            "stage4" => (
+                Color::srgb(1.0, 0.85, 0.58),
+                13500.,
+                Color::srgb(0.90, 0.56, 0.34),
+                4400.,
+                Color::srgb(1.0, 0.90, 0.70),
+                13500.,
+                0.86,
+                LinearRgba::rgb(4.2, 2.2, 0.45),
+            ),
+            _ => (
+                warm,
+                14500.,
+                ice,
+                4800.,
+                ice,
+                19000.,
+                0.62,
+                LinearRgba::rgb(4., 1.2, 0.18),
+            ),
+        };
     let stone = materials.add(StandardMaterial {
         base_color: entry.map_or(Color::srgb(0.25, 0.27, 0.32), |e| {
             rgba(e.placeholder.color_rgba)
         }),
-        perceptual_roughness: 0.62,
+        perceptual_roughness: floor_roughness,
         ..default()
     });
     let accent = materials.add(StandardMaterial {
-        emissive: LinearRgba::rgb(4., 1.2, 0.18),
+        emissive: accent_emissive,
         ..default()
     });
     let cube = meshes.add(Cuboid::default());
@@ -106,23 +150,9 @@ pub(super) fn stage(
         ))
         .with_children(|p| {
             for (position, color, lux, shadows) in [
-                (
-                    Vec3::new(-4., 6., 4.),
-                    if cloister {
-                        Color::srgb(1., 0.82, 0.61)
-                    } else {
-                        warm
-                    },
-                    14500.,
-                    true,
-                ),
-                (Vec3::new(5., 2., 3.), ice, 4800., false),
-                (
-                    Vec3::new(2., 3., -5.),
-                    if cloister { warm } else { ice },
-                    19000.,
-                    false,
-                ),
+                (Vec3::new(-4., 6., 4.), key_color, key_lux, true),
+                (Vec3::new(5., 2., 3.), fill_color, fill_lux, false),
+                (Vec3::new(2., 3., -5.), rim_color, rim_lux, false),
             ] {
                 // Bevy limits WebGL2 to one directional light. Approximate the fill and
                 // rim with unshadowed point lights at the same angles.
@@ -173,10 +203,15 @@ pub(super) fn stage(
                 let [w, h, d] = e.backdrop_bbox_m;
                 let scale = if w > 0. { 26. / w } else { 1. } * e.scale;
                 let front_z = if e.prop_glbs.is_empty() { -2.5 } else { -6. };
+                let y_sink = if s.stage_id == "stage3" { -0.45 } else { 0.0 };
                 p.spawn((
                     model,
-                    Transform::from_xyz(center, h * scale * 0.5, front_z - d * scale * 0.5)
-                        .with_scale(Vec3::splat(scale)),
+                    Transform::from_xyz(
+                        center,
+                        h * scale * 0.5 + y_sink,
+                        front_z - d * scale * 0.5,
+                    )
+                    .with_scale(Vec3::splat(scale)),
                 ));
             } else {
                 for i in -9i32..=9 {

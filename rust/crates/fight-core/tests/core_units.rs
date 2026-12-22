@@ -172,10 +172,19 @@ fn all_shipped_content_loads_and_validates() {
         assert_eq!(def.id, id);
         assert!(!def.moves.is_empty());
     }
+    assert_eq!(
+        StageBoundsLoader::SHIPPED_STAGE_IDS,
+        ["stage1", "stage2", "stage3", "stage4"]
+    );
     for stage in StageBoundsLoader::SHIPPED_STAGE_IDS {
         let (l, r) = StageBoundsLoader::play_bounds(stage, &root).expect("stage bounds");
         assert!(l < r);
+        let embedded = StageBoundsLoader::load_embedded_stage_json(stage).expect("embedded stage");
+        let (el, er) = StageBoundsLoader::play_bounds_from_json(&embedded, stage).expect("embedded bounds");
+        assert_eq!((l, r), (el, er));
     }
+    assert_eq!(StageBoundsLoader::play_bounds("stage3", &root).unwrap(), (-184, 184));
+    assert_eq!(StageBoundsLoader::play_bounds("stage4", &root).unwrap(), (-196, 196));
 }
 
 #[test]

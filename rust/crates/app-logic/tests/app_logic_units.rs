@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use app_logic::{
-    DirectionComposer, FXClock, FXEventInbox, FighterPick, FighterRoster, KeyCode,
+    DirectionComposer, FXClock, FXEventInbox, FighterPick, FighterRoster, KeyCode, StageRoster,
     MatchSimulationFactory, MenuCommand, MenuReducer, MenuScreen, MenuShellState,
     PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, ViewScaleMath,
 };
@@ -130,6 +130,43 @@ fn confirming_each_cursor_picks_that_fighter_and_the_next_opponent() {
         assert_eq!(setup.p1.id, id);
         assert_eq!(setup.p2.id, FighterRoster::ENTRIES[(i + 1) % 8]);
     }
+}
+
+#[test]
+fn stage_roster_and_live_stage_select_carry_stage_index_into_match() {
+    assert_eq!(
+        StageRoster::ENTRIES,
+        ["stage1", "stage2", "stage3", "stage4"]
+    );
+    assert_eq!(StageRoster::count(), 4);
+    assert_eq!(StageRoster::id(-1), "stage4");
+    assert_eq!(StageRoster::id(4), "stage1");
+
+    // Arcade CharacterSelect: Down cycles stage_cursor through all 4 stages and Confirm uses it.
+    let mut state = character_select();
+    MenuReducer::reduce(&mut state, MenuCommand::Down);
+    MenuReducer::reduce(&mut state, MenuCommand::Down);
+    assert_eq!(state.stage_cursor, 2);
+    MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+    let MenuScreen::InMatch(setup) = &state.screen else {
+        panic!("expected InMatch, got {:?}", state.screen);
+    };
+    assert_eq!(setup.stage_index, 2);
+
+    // VersusSetup: Right cycles stage_cursor and Confirm carries it into Versus P1/P2 -> InMatch.
+    let mut vs = MenuShellState {
+        screen: MenuScreen::VersusSetup,
+        ..Default::default()
+    };
+    MenuReducer::reduce(&mut vs, MenuCommand::Left);
+    assert_eq!(vs.stage_cursor, 3);
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm);
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // P1
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // P2
+    let MenuScreen::InMatch(vs_setup) = &vs.screen else {
+        panic!("expected Versus InMatch, got {:?}", vs.screen);
+    };
+    assert_eq!(vs_setup.stage_index, 3);
 }
 
 #[test]

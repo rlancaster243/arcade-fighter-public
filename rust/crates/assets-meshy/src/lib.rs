@@ -357,6 +357,8 @@ fn default_stage_color(id: &str) -> [f32; 4] {
     match id {
         "stage1" => [0.18, 0.24, 0.32, 1.0],
         "stage2" => [0.26, 0.22, 0.20, 1.0],
+        "stage3" => [0.12, 0.16, 0.24, 1.0],
+        "stage4" => [0.42, 0.31, 0.19, 1.0],
         _ => [0.22, 0.22, 0.25, 1.0],
     }
 }
@@ -650,6 +652,8 @@ fn default_tripo_stage_bbox_m(id: &str) -> [f32; 3] {
     match id {
         "stage1" => [1.0, 0.318, 0.678],
         "stage2" => [1.0, 0.476, 0.734],
+        "stage3" => [1.0, 0.229, 0.911],
+        "stage4" => [1.0, 0.274, 0.904],
         _ => [1.0, 0.40, 0.70],
     }
 }
@@ -983,6 +987,32 @@ impl MeshyManifest {
                 placeholder: PlaceholderMeshDescriptor {
                     half_extents: [10.0, 0.25, 4.5],
                     color_rgba: default_stage_color("stage2"),
+                },
+            },
+            StageAssetEntry {
+                stage_id: "stage3".to_string(),
+                display_name: "Neon Harbor Drydock".to_string(),
+                glb_path: "stages/stage3/model_bevy.glb".to_string(),
+                backdrop_bbox_m: default_tripo_stage_bbox_m("stage3"),
+                prop_glbs: Vec::new(),
+                scale: 1.0,
+                floor_y: 0.0,
+                placeholder: PlaceholderMeshDescriptor {
+                    half_extents: [10.0, 0.25, 4.5],
+                    color_rgba: default_stage_color("stage3"),
+                },
+            },
+            StageAssetEntry {
+                stage_id: "stage4".to_string(),
+                display_name: "Sunspire Desert Ruins".to_string(),
+                glb_path: "stages/stage4/model_bevy.glb".to_string(),
+                backdrop_bbox_m: default_tripo_stage_bbox_m("stage4"),
+                prop_glbs: Vec::new(),
+                scale: 1.0,
+                floor_y: 0.0,
+                placeholder: PlaceholderMeshDescriptor {
+                    half_extents: [10.0, 0.25, 4.5],
+                    color_rgba: default_stage_color("stage4"),
                 },
             },
         ];
@@ -1655,5 +1685,7 @@ mod tests {
 
         assert!(manifest.stage("stage1").is_some());
         assert!(manifest.stage("stage2").is_some());
+        assert!(manifest.stage("stage3").is_some());
+        assert!(manifest.stage("stage4").is_some());
     }
 }

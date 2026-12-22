@@ -34,7 +34,7 @@ use crate::ui::{
     setup_ui_overlay, update_ui_overlay,
 };
 
-const STAGE_IDS: [&str; 2] = ["stage1", "stage2"];
+const STAGE_IDS: [&str; 4] = fight_core::StageBoundsLoader::SHIPPED_STAGE_IDS;
 
 #[derive(Resource)]
 struct MenuStateResource(MenuShellState);
@@ -131,6 +131,7 @@ fn init_app_state(
         difficulty: Difficulty::Normal,
     };
 
+    menu.0.stage_cursor = stage_index;
     if config.quick_match {
         menu.0.screen = MenuScreen::InMatch(initial_setup.clone());
     }
@@ -161,8 +162,19 @@ fn handle_menu_and_transitions(
 ) {
     let commands_in = collect_menu_commands(&keys, &gamepads);
     let prev_screen = menu.0.screen.clone();
+    let prev_stage_cursor = menu.0.stage_cursor;
     for cmd in commands_in {
         MenuReducer::reduce(&mut menu.0, cmd);
+    }
+    if menu.0.stage_cursor != prev_stage_cursor
+        && matches!(
+            menu.0.screen,
+            MenuScreen::CharacterSelect(_) | MenuScreen::VersusSetup
+        )
+    {
+        if let Some(snap) = latest.0.as_mut() {
+            snap.stage_id = STAGE_IDS[menu.0.stage_cursor % STAGE_IDS.len()].to_string();
+        }
     }
 
     if menu.0.requested_quit {

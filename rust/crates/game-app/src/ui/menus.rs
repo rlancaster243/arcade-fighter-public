@@ -148,6 +148,7 @@ pub fn sync_menu(
     mut commands: Commands,
     ui: Res<ArcadeUiState>,
     time: Res<Time>,
+    asset_server: Option<Res<AssetServer>>,
     mut view: Local<MenuView>,
     mut panel: Query<(&mut Visibility, &mut BackgroundColor), With<MenuPanel>>,
     canvas: Query<Entity, With<MenuCanvas>>,
@@ -183,7 +184,7 @@ pub fn sync_menu(
             if let Some(menu) = wanted {
                 commands
                     .entity(entity)
-                    .with_children(|c| build_screen(c, menu, slide));
+                    .with_children(|c| build_screen(c, menu, slide, asset_server.as_deref()));
             }
         }
         return;
@@ -216,7 +217,12 @@ fn scrim_alpha(screen: &MenuScreen) -> f32 {
 // Screens
 // ---------------------------------------------------------------------------------------------
 
-fn build_screen(canvas: &mut ChildSpawnerCommands, menu: &MenuShellState, slide: f32) {
+fn build_screen(
+    canvas: &mut ChildSpawnerCommands,
+    menu: &MenuShellState,
+    slide: f32,
+    asset_server: Option<&AssetServer>,
+) {
     canvas
         .spawn((
             EntranceMotion,
@@ -231,7 +237,7 @@ fn build_screen(canvas: &mut ChildSpawnerCommands, menu: &MenuShellState, slide:
         .with_children(|p| match &menu.screen {
             MenuScreen::Title => title_screen(p, menu),
             MenuScreen::MainMenu => main_menu(p, menu),
-            MenuScreen::CharacterSelect(ctx) => character_select(p, menu, ctx),
+            MenuScreen::CharacterSelect(ctx) => character_select(p, menu, ctx, asset_server),
             MenuScreen::MatchPaused(setup) => pause_screen(p, menu, setup),
             MenuScreen::Result(summary) => result_screen(p, menu, summary),
             MenuScreen::Settings(pane) => settings_screen(p, menu, *pane),
@@ -368,6 +374,7 @@ fn character_select(
     p: &mut ChildSpawnerCommands,
     menu: &MenuShellState,
     ctx: &CharacterSelectContext,
+    asset_server: Option<&AssetServer>,
 ) {
     let cursor = menu.character_cursor % FighterRoster::count();
     let hovered = FighterRoster::id(cursor as isize);
@@ -454,7 +461,7 @@ fn character_select(
         ..default()
     })
     .with_children(|mid| {
-        fighter_panel(mid, &left);
+        fighter_panel(mid, &left, asset_server);
         mid.spawn(Node {
             align_items: AlignItems::Center,
             align_self: AlignSelf::FlexEnd,
@@ -463,9 +470,9 @@ fn character_select(
         })
         .with_children(|c| {
             heavy(c, (), "VS", 54.0, GOLD, RED);
-            stage_badge(c, 0);
+            stage_badge(c, menu.stage_cursor);
         });
-        fighter_panel(mid, &right);
+        fighter_panel(mid, &right, asset_server);
     });
 
     let count = FighterRoster::count();
@@ -495,13 +502,18 @@ fn character_select(
             }
             let focus = (i == cursor).then_some(SIDE[active_side]);
             let locked = (p1_lock == Some(id)).then_some(SIDE[0]);
-            roster_card(grid, i, id, focus, locked, &tags, dense);
+            roster_card(grid, i, id, focus, locked, &tags, dense, asset_server);
         }
     });
     footer(
         p,
         menu,
-        &[("LEFT / RIGHT", "CHOOSE"), ("ENTER / A", "CONFIRM"), ("ESC / B", "BACK")],
+        &[
+            ("LEFT / RIGHT", "FIGHTER"),
+            ("UP / DOWN", "STAGE"),
+            ("ENTER / A", "CONFIRM"),
+            ("ESC / B", "BACK"),
+        ],
     );
 }
 
@@ -513,9 +525,10 @@ fn roster_card(
     locked: Option<Color>,
     tags: &[(&str, Color)],
     dense: bool,
+    asset_server: Option<&AssetServer>,
 ) {
     let f = fighter_profile(id);
-    let (width, crest) = if dense { (108.0, 32.0) } else { (128.0, 46.0) };
+    let (width, crest) = if dense { (108.0, 48.0) } else { (128.0, 74.0) };
     let edge = match (locked, focus) {
         // Both players on one card: split the frame between their colors.
         (Some(lock), Some(cursor)) => BorderColor {
@@ -554,7 +567,7 @@ fn roster_card(
         ));
     }
     card.with_children(|c| {
-        crest_box(c, &f.monogram(), f.accent, crest);
+        portrait_box(c, id, &f.monogram(), f.accent, crest, asset_server);
         c.spawn(label(
             f.short.clone(),
             16.0,
@@ -576,7 +589,11 @@ fn roster_card(
     });
 }
 
-fn fighter_panel(parent: &mut ChildSpawnerCommands, s: &SelectSide) {
+fn fighter_panel(
+    parent: &mut ChildSpawnerCommands,
+    s: &SelectSide,
+    asset_server: Option<&AssetServer>,
+) {
     let color = SIDE[s.side];
     parent
         .spawn((
@@ -615,7 +632,7 @@ fn fighter_panel(parent: &mut ChildSpawnerCommands, s: &SelectSide) {
             };
             let f = fighter_profile(id);
             panel.spawn(row(12.0)).with_children(|r| {
-                crest_box(r, &f.monogram(), f.accent, 62.0);
+                portrait_box(r, id, &f.monogram(), f.accent, 80.0, asset_server);
                 r.spawn(Node {
                     flex_shrink: 1.0,
                     min_width: px(0.0),
@@ -785,13 +802,21 @@ fn versus_setup_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState) {
         for (name, value) in [
             ("ROUNDS", format!("FIRST TO {}", MatchRules::ROUNDS_TO_WIN)),
             ("TIME", format!("{} SECONDS", MatchRules::ROUND_TICK_LIMIT / 60)),
-            ("STAGE", stage_name_for_index(0)),
+            ("STAGE", format!("< {} >", stage_name_for_index(menu.stage_cursor))),
         ] {
             setting_row(m, name, &value, |_| {});
         }
     });
     spacer(p, 1.0);
-    footer(p, menu, &[("ESC / B", "MAIN MENU")]);
+    footer(
+        p,
+        menu,
+        &[
+            ("LEFT / RIGHT", "STAGE"),
+            ("ENTER / A", "FIGHTERS"),
+            ("ESC / B", "MAIN MENU"),
+        ],
+    );
 }
 
 fn rematch_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState, setup: &MatchSetup) {
@@ -1092,6 +1117,43 @@ fn stage_badge(p: &mut ChildSpawnerCommands, stage_index: usize) {
         b.spawn(label("STAGE", 12.0, GOLD));
         b.spawn(label(stage_name_for_index(stage_index), 13.0, WHITE));
     });
+}
+
+fn portrait_box(
+    p: &mut ChildSpawnerCommands,
+    fighter_id: &str,
+    monogram: &str,
+    accent: Color,
+    size: f32,
+    asset_server: Option<&AssetServer>,
+) {
+    if let Some(server) = asset_server {
+        let handle: Handle<Image> =
+            server.load(format!("content://UI/portraits/{fighter_id}.png"));
+        p.spawn((
+            Node {
+                width: px(size),
+                height: px(size),
+                flex_shrink: 0.0,
+                border: UiRect::all(px(2.0)),
+                border_radius: BorderRadius::all(px(6.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(accent.mix(&INK, 0.72)),
+            BorderColor::all(accent),
+        ))
+        .with_child((
+            ImageNode::new(handle),
+            Node {
+                width: pct(100.0),
+                height: pct(100.0),
+                ..default()
+            },
+        ));
+    } else {
+        crest_box(p, monogram, accent, size);
+    }
 }
 
 fn crest_box(p: &mut ChildSpawnerCommands, text: &str, accent: Color, size: f32) {

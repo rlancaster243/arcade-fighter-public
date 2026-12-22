@@ -19,6 +19,16 @@ pub struct AppConfig {
     pub initial_stage: Option<usize>,
 }
 
+fn parse_stage_arg(value: &str) -> Option<usize> {
+    match value {
+        "stage1" | "0" => Some(0),
+        "stage2" | "1" => Some(1),
+        "stage3" | "2" => Some(2),
+        "stage4" | "3" => Some(3),
+        _ => value.parse::<usize>().ok(),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn query_param(search: &str, keys: &[&str]) -> Option<String> {
     let trimmed = search.trim_start_matches('?');
@@ -49,11 +59,8 @@ impl AppConfig {
             let quick_match = query_flag_enabled(&search);
             let initial_p1 = query_param(&search, &["p1"]).filter(|v| !v.is_empty());
             let initial_p2 = query_param(&search, &["p2"]).filter(|v| !v.is_empty());
-            let initial_stage = query_param(&search, &["stage"]).and_then(|v| match v.as_str() {
-                "stage1" | "0" => Some(0),
-                "stage2" | "1" => Some(1),
-                _ => v.parse::<usize>().ok(),
-            });
+            let initial_stage =
+                query_param(&search, &["stage"]).and_then(|v| parse_stage_arg(&v));
 
             Self {
                 assets_dir: Some(PathBuf::from("assets/tripo3d")),
@@ -98,7 +105,7 @@ impl AppConfig {
                         initial_p2 = args.next();
                     }
                     "--stage" => {
-                        initial_stage = args.next().and_then(|v| v.parse::<usize>().ok());
+                        initial_stage = args.next().and_then(|v| parse_stage_arg(&v));
                     }
                     _ if arg.starts_with("--assets-dir=") => {
                         assets_dir =
@@ -148,5 +155,23 @@ impl AppConfig {
                 initial_stage,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stage_arg;
+
+    #[test]
+    fn parse_stage_arg_supports_all_four_stages_by_id_or_index() {
+        assert_eq!(parse_stage_arg("stage1"), Some(0));
+        assert_eq!(parse_stage_arg("0"), Some(0));
+        assert_eq!(parse_stage_arg("stage2"), Some(1));
+        assert_eq!(parse_stage_arg("1"), Some(1));
+        assert_eq!(parse_stage_arg("stage3"), Some(2));
+        assert_eq!(parse_stage_arg("2"), Some(2));
+        assert_eq!(parse_stage_arg("stage4"), Some(3));
+        assert_eq!(parse_stage_arg("3"), Some(3));
+        assert_eq!(parse_stage_arg("nope"), None);
     }
 }
