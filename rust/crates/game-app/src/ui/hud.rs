@@ -512,7 +512,11 @@ pub fn sync_hud(
     for (part, node, fill, border, shadow, text, text_color, transform) in &mut parts {
         let set_width = |node: Option<Mut<Node>>, fraction: f32| {
             if let Some(mut n) = node {
-                n.width = pct(fraction * 100.0);
+                let width = pct(fraction * 100.0);
+                // Writing through `Mut` marks the node changed, so skip bars at rest.
+                if n.width != width {
+                    n.width = width;
+                }
             }
         };
         let paint = |fill: Option<Mut<BackgroundColor>>, color: Color| {

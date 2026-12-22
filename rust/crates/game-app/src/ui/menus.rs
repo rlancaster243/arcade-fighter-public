@@ -37,8 +37,9 @@ const CONTROLS: [(&str, &str, &str); 5] = [
     ("L.KICK", "J", "NUM1 / L"),
     ("H.KICK", "K", "NUM2 / ;"),
 ];
-/// `P` and `Tab` send the pause command, `Esc` sends back, which also pauses a running match.
-const PAUSE_KEYS: &str = "ESC / START / TAB / P";
+/// `P`, `Tab`, and gamepad Start send the pause command. `Esc` and gamepad B send back, which also
+/// pauses a running match.
+const PAUSE_KEYS: &str = "ESC / TAB / P / PAD START / PAD B";
 const P_KEY_NOTE: &str = "* P also pauses the match. Use NUM5 for P2 heavy punch.";
 
 /// Child of `MenuPanel` that owns the current screen's nodes.

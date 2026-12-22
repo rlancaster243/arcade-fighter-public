@@ -336,8 +336,8 @@ pub struct BannerDirector {
     queue: VecDeque<BannerCue>,
     age: f32,
     last: Option<LastFrame>,
-    /// Round-clock ticks elapsed since the clock entered its final displayed second.
-    final_second: Option<i32>,
+    /// Round-clock ticks elapsed since the clock entered its displayed second.
+    second_ticks: i32,
     /// Whether each fighter's health was seen at zero during the current round.
     saw_zero_health: [bool; 2],
 }
@@ -346,6 +346,7 @@ pub struct BannerDirector {
 struct LastFrame {
     tick: i32,
     hitstop: i32,
+    timer_seconds: i32,
     round: RoundRenderState,
 }
 
@@ -358,8 +359,8 @@ impl LastFrame {
 }
 
 impl BannerDirector {
-    /// Clock ticks into the final second (of 60) from which a round end counts as a timeout. The
-    /// slack covers slow frames that first saw the final second a little late.
+    const TICKS_PER_SECOND: i32 = 60;
+    /// Clock ticks into the final second from which a round end counts as a timeout.
     const TIMEOUT_TICKS: i32 = 58;
 
     pub fn current(&self) -> Option<(BannerCue, f32)> {
@@ -409,9 +410,8 @@ impl BannerDirector {
         }
         let hit_on_final_tick = frame.sides.iter().any(|s| s.hits_taken > 0);
         let timed_out = !hit_on_final_tick
-            && self
-                .final_second
-                .is_some_and(|t| t + last.clock_ticks_until(frame.tick) >= Self::TIMEOUT_TICKS);
+            && last.timer_seconds == 1
+            && self.second_ticks + last.clock_ticks_until(frame.tick) >= Self::TIMEOUT_TICKS;
         let wins = |r: &RoundRenderState| (r.p1_rounds_won, r.p2_rounds_won);
         if timed_out {
             BannerCue::TimeOver
@@ -446,19 +446,27 @@ impl BannerDirector {
             .filter(|l| l.round.round_number == frame.round.round_number);
         if same_round.is_none() {
             self.saw_zero_health = [false; 2];
-            self.final_second = None;
         }
         for (side, saw) in self.saw_zero_health.iter_mut().enumerate() {
             *saw |= frame.health(side) <= 0;
         }
-        self.final_second =
-            (frame.hud.timer_seconds == 1).then(|| match (self.final_second, same_round) {
-                (Some(t), Some(last)) => t + last.clock_ticks_until(frame.tick),
-                _ => 0,
-            });
+        // Followed through every second, so a slow frame that first sees the final second late
+        // still knows how much of it has gone by.
+        self.second_ticks = same_round.map_or(0, |last| {
+            let ran = last.clock_ticks_until(frame.tick);
+            let seconds = last.timer_seconds - frame.hud.timer_seconds;
+            let ticks = self.second_ticks + ran - seconds * Self::TICKS_PER_SECOND;
+            if seconds > 0 {
+                // The step happened within these `ran` ticks, which also corrects any drift.
+                ticks.clamp(0, (ran - 1).max(0))
+            } else {
+                ticks
+            }
+        });
         self.last = Some(LastFrame {
             tick: frame.tick,
             hitstop: frame.hitstop,
+            timer_seconds: frame.hud.timer_seconds,
             round: frame.round,
         });
     }
@@ -525,8 +533,14 @@ impl ArcadeUiState {
         }
 
         if !paused {
+            let finished = matches!(menu.screen, MenuScreen::Result(_));
             for (side, bar) in self.bars.iter_mut().enumerate() {
-                bar.ease(BarMotion::targets(frame, side), dt);
+                let mut target = BarMotion::targets(frame, side);
+                if finished {
+                    // The simulation has stopped, so its trail value never catches up by itself.
+                    target.trail = target.health;
+                }
+                bar.ease(target, dt);
             }
             for combo in &mut self.combos {
                 combo.advance(dt);
@@ -835,6 +849,38 @@ mod tests {
         assert_eq!(finish_in_final_second(None, false), BannerCue::TimeOver);
     }
 
+    /// A slow frame hides the start of the final second; the real rules then time the round out, or
+    /// a sparkless throw ends it early.
+    #[test]
+    fn hitch_into_final_second_keeps_the_finish_label() {
+        let finish = |hidden: std::ops::Range<i32>, lethal_left: Option<i32>| {
+            let mut sim = SimulationBootstrap::greybox_match(7);
+            let mut director = MatchDirector::default();
+            let mut builder = RenderSnapshotBuilder::new();
+            let mut b = BannerDirector::default();
+            sim.rules.round_tick = MatchRules::ROUND_TICK_LIMIT - 200;
+            sim.fighters[1].health = 300;
+            for _ in 0..300 {
+                sim.events.clear();
+                let left = MatchRules::ROUND_TICK_LIMIT - sim.rules.round_tick;
+                if lethal_left == Some(left) {
+                    sim.fighters[1].health = 0;
+                }
+                director.apply_rules(&mut sim);
+                let snap = builder.build(&sim, "stage1", 1.0 / 60.0);
+                if !hidden.contains(&left) {
+                    b.observe(&HudFrame::from_snapshot(&snap));
+                }
+                if sim.rules.round_number == 2 {
+                    return b.current().unwrap().0;
+                }
+            }
+            panic!("round never ended");
+        };
+        assert_eq!(finish(48..63, None), BannerCue::TimeOver);
+        assert_eq!(finish(48..63, Some(10)), BannerCue::Ko);
+    }
+
     #[test]
     fn banner_timing_is_brisk() {
         let total = |cues: &[BannerCue]| cues.iter().map(|c| c.duration()).sum::<f32>();
@@ -904,6 +950,48 @@ mod tests {
             assert!(bar.trail >= bar.health);
         }
         assert_eq!(bar, target);
+    }
+
+    #[test]
+    fn result_screen_drains_the_loser_trail_but_pause_freezes_it() {
+        let setup = super::super::tests::arcade_setup();
+        let mut menu = MenuShellState {
+            screen: MenuScreen::InMatch(setup.clone()),
+            ..Default::default()
+        };
+        let dt = 1.0 / 60.0;
+        let mut ui = ArcadeUiState::default();
+        ui.advance(&menu, Some(&frame(0, 2, (1, 0))), dt);
+
+        // The simulation stops here, with its own trail still far behind health.
+        let mut over = frame(1, 2, (2, 0));
+        over.hud.p2_health = 0;
+        over.hud.p2_damage_trail = 900;
+        over.round.match_over = true;
+        over.round.winner_slot = Some(0);
+
+        menu.screen = MenuScreen::MatchPaused(setup.clone());
+        let before = ui.bars;
+        for _ in 0..240 {
+            ui.advance(&menu, Some(&over), dt);
+        }
+        assert_eq!(ui.bars, before, "pause holds every bar");
+
+        menu.screen = MenuScreen::Result(app_logic::MatchResultSummary {
+            setup,
+            winner: Some(PlayerSlot::P1),
+            p1_rounds_won: 2,
+            p2_rounds_won: 0,
+        });
+        ui.advance(&menu, Some(&over), dt);
+        assert!(ui.bars[1].trail > 0.5, "drains smoothly instead of snapping");
+        for _ in 0..240 {
+            let last = ui.bars[1].trail;
+            ui.advance(&menu, Some(&over), dt);
+            assert!(ui.bars[1].trail <= last && ui.bars[1].trail >= ui.bars[1].health);
+        }
+        assert_eq!((ui.bars[1].health, ui.bars[1].trail), (0.0, 0.0));
+        assert_eq!(ui.bars[0].trail, 1.0, "the winner's full bar is untouched");
     }
 
     #[test]

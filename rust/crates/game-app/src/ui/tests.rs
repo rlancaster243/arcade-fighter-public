@@ -467,9 +467,35 @@ fn settings_list_pause_and_flag_the_p_key() {
     h.frames(1);
     let texts = h.all_text();
     let has = |s: &str| texts.iter().any(|t| t == s);
-    assert!(has("PAUSE") && has("ESC / START / TAB / P"), "{texts:?}");
+    assert!(has("PAUSE") && has("ESC / TAB / P / PAD START / PAD B"), "{texts:?}");
     assert!(has("NUM5 / P*") && !has("NUM5 / P"));
     assert!(texts.iter().any(|t| t.contains("P also pauses")));
+}
+
+#[test]
+fn bar_nodes_are_only_marked_changed_while_moving() {
+    #[derive(Resource, Default)]
+    struct Moved(usize);
+    let mut h = Harness::new(MenuScreen::InMatch(arcade_setup()), Some(snapshot()));
+    h.app.init_resource::<Moved>().add_systems(
+        Last,
+        |parts: Query<&HudPart, Changed<Node>>, mut count: ResMut<Moved>| {
+            count.0 = parts
+                .iter()
+                .filter(|p| matches!(p, HudPart::Health(_) | HudPart::Trail(_) | HudPart::Meter(_)))
+                .count();
+        },
+    );
+    h.frames(120);
+    assert_eq!(h.app.world().resource::<Moved>().0, 0, "at rest");
+
+    h.snap().hud.p2_damage_trail = 1000;
+    h.finish_match();
+    h.frames(1);
+    assert_eq!(h.app.world().resource::<Moved>().0, 2, "health and trail move");
+    h.frames(240);
+    assert_eq!(h.width::<P2TrailFill>(), 0.0);
+    assert_eq!(h.app.world().resource::<Moved>().0, 0, "result at rest");
 }
 
 #[derive(Resource, Default)]

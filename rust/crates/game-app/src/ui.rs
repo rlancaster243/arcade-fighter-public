@@ -1,7 +1,7 @@
 //! Arcade HUD and menu overlay.
 //!
 //! `main.rs` drives two entry points: `setup_ui_overlay` (Startup) and `update_ui_overlay`
-//! (Update). The latter writes the basic values through its queries and publishes the same view
+//! (Update). The latter writes visibility and basic text through its queries and publishes the same view
 //! to `state::bridge()`. Setup also registers the PostUpdate systems below, which read that view
 //! and `Res<Time>` to drive animation and rebuild menu screens in the same frame, before layout.
 
@@ -19,7 +19,7 @@ use bevy::ui::UiSystems;
 use render_api::RenderSnapshot;
 
 use roster::fighter_profile;
-use state::{ArcadeUiState, ratio};
+use state::ArcadeUiState;
 
 #[derive(Component)]
 pub struct UiOverlayRoot;
@@ -105,10 +105,6 @@ fn advance_ui_state(mut ui: ResMut<ArcadeUiState>, time: Res<Time>) {
     }
 }
 
-fn bar_width(cur: i32, cap: i32) -> Val {
-    Val::Percent(ratio(cur, cap) * 100.0)
-}
-
 fn write_text(mut query: Query<&mut Text, impl bevy::ecs::query::QueryFilter>, value: &str) {
     for mut t in query.iter_mut() {
         if t.0 != value {
@@ -123,7 +119,8 @@ pub fn update_ui_overlay(
     snapshot: Option<&RenderSnapshot>,
     mut hud_vis: Query<&mut Visibility, (With<HudContainer>, Without<MenuPanel>)>,
     mut panel_vis: Query<&mut Visibility, (With<MenuPanel>, Without<HudContainer>)>,
-    mut bar_nodes: ParamSet<(
+    // Bar widths belong to `hud::sync_hud`; writing them here too would mark them changed each frame.
+    _bar_nodes: ParamSet<(
         Query<&mut Node, With<P1HealthFill>>,
         Query<&mut Node, With<P1TrailFill>>,
         Query<&mut Node, With<P2HealthFill>>,
@@ -162,27 +159,7 @@ pub fn update_ui_overlay(
     }
 
     if let Some(snap) = snapshot {
-        // Exact simulation values; `hud::sync_hud` replaces them with eased widths.
         let h = &snap.hud;
-        for mut n in bar_nodes.p0().iter_mut() {
-            n.width = bar_width(h.p1_health, h.p1_health_cap);
-        }
-        for mut n in bar_nodes.p1().iter_mut() {
-            n.width = bar_width(h.p1_damage_trail, h.p1_health_cap);
-        }
-        for mut n in bar_nodes.p2().iter_mut() {
-            n.width = bar_width(h.p2_health, h.p2_health_cap);
-        }
-        for mut n in bar_nodes.p3().iter_mut() {
-            n.width = bar_width(h.p2_damage_trail, h.p2_health_cap);
-        }
-        for mut n in bar_nodes.p4().iter_mut() {
-            n.width = bar_width(h.p1_meter, h.meter_cap);
-        }
-        for mut n in bar_nodes.p5().iter_mut() {
-            n.width = bar_width(h.p2_meter, h.meter_cap);
-        }
-
         write_text(texts.p0(), &format!("{:02}", h.timer_seconds.clamp(0, 99)));
         let name = |slot: usize| {
             snap.fighters
