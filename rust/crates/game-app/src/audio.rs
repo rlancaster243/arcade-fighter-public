@@ -231,3 +231,38 @@ pub fn sync_stage_ambient(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bevy::audio::{AudioSource, Decodable, Source};
+
+    /// Proves Bevy's `wav` feature is enabled so shipped 16-bit PCM WAV clips decode
+    /// instead of panicking with `UnrecognizedFormat` (native and web).
+    #[test]
+    fn shipped_pcm_wav_decodes_via_bevy_audio_source() {
+        let files = [
+            "hit_light.wav",
+            "hit_heavy.wav",
+            "block.wav",
+            "ko.wav",
+            "ambient_bells.wav",
+        ];
+        for file in files {
+            let bytes: &'static [u8] = match file {
+                "hit_light.wav" => include_bytes!("../../../../Content/Audio/hit_light.wav"),
+                "hit_heavy.wav" => include_bytes!("../../../../Content/Audio/hit_heavy.wav"),
+                "block.wav" => include_bytes!("../../../../Content/Audio/block.wav"),
+                "ko.wav" => include_bytes!("../../../../Content/Audio/ko.wav"),
+                "ambient_bells.wav" => include_bytes!("../../../../Content/Audio/ambient_bells.wav"),
+                _ => unreachable!(),
+            };
+            assert!(bytes.len() > 44 && &bytes[0..4] == b"RIFF", "{file} is a RIFF WAV");
+            let source = AudioSource { bytes: bytes.into() };
+            let mut decoder = Decodable::decoder(&source);
+            let samples = decoder.by_ref().take(4096).count();
+            assert!(samples > 0, "{file} decoded to zero samples");
+            assert!(decoder.sample_rate().get() > 0, "{file} has a sample rate");
+            assert!(decoder.channels().get() > 0, "{file} has channels");
+        }
+    }
+}
