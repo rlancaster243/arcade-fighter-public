@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::contracts::{
     FighterDef, FighterState, FighterStateKind, FighterStepping, Fixed, GameEvent, GameEventKind,
     GameSnapshot, Hitbox, MatchRules, MoveDef, MoveFrameBoxes, MoveInputKind, PlayerSlot,
-    Projectile, ProjectileSpawn, Vec2,
+    Projectile, ProjectileImpact, ProjectileSpawn, Vec2,
 };
 
 pub struct FighterConstants;
@@ -12,20 +12,22 @@ impl FighterConstants {
     pub const GROUND_Y: i32 = 0;
     pub const JUMP_STARTUP_TICKS: i32 = 4;
     pub const LANDING_TICKS: i32 = 3;
-    pub const THROW_TECH_WINDOW_TICKS: i32 = 7;
-    pub const THROW_RANGE_RAW: i32 = 48 * Fixed::SCALE;
-    pub const NORMAL_RECOVERY_CANCEL_FRAMES: i32 = 2;
     pub const DEFAULT_GETUP_TICKS: i32 = 11;
     pub const DEFAULT_KNOCKDOWN_TICKS: i32 = 21;
-    pub const BUILTIN_JUMP_COMMAND: &'static str = "__jump__";
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FighterRuntimeSlot {
-    pub armor_hits_remaining: i32,
-    pub queued_move_id: String,
-    pub jump_queued: bool,
-    pub executing_move_id: String,
+    /// A button or dash pressed this many ticks (counting its own) before the fighter is free
+    /// still comes out on the first free tick. The count holds still during hitstop.
+    pub const INPUT_BUFFER_TICKS: i32 = 6;
+    /// After contact, an attack can be cancelled during its active frames and this far into recovery.
+    pub const CANCEL_RECOVERY_TICKS: i32 = 6;
+    /// A normal may still become a throw this early in startup, so LP+LK need not land on one tick.
+    pub const THROW_CHORD_LENIENCY_TICKS: i32 = 2;
+
+    pub const BUILTIN_JUMP_COMMAND: &'static str = "__jump__";
+    pub const BUILTIN_JUMP_FORWARD_COMMAND: &'static str = "__jump_forward__";
+    pub const BUILTIN_JUMP_BACK_COMMAND: &'static str = "__jump_back__";
+    pub const BUILTIN_DASH_FORWARD_COMMAND: &'static str = "__dash_forward__";
+    pub const BUILTIN_DASH_BACK_COMMAND: &'static str = "__dash_back__";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +113,66 @@ impl MovePhaseMath {
     }
 }
 
+/// Grounded movement: friction, walk acceleration, pushback slides, dash curves and jump arcs.
+/// All values are Q8 px/tick.
+pub struct GroundMotion;
+
+impl GroundMotion {
+    /// Speeds at or below this snap to rest, so friction always finishes.
+    const REST_SPEED: i32 = 64;
+    const MIN_SLIDE_STEP: i32 = 128;
+    const SLIDE_DIVISOR: i32 = 5;
+
+    pub const DASH_FORWARD_TICKS: i32 = 14;
+    pub const DASH_BACK_TICKS: i32 = 16;
+    /// A forward dash can be cancelled into an attack from this tick on.
+    pub const DASH_ATTACK_TICK: i32 = 4;
+    pub const BACKDASH_INVULNERABLE_TICKS: i32 = 6;
+
+    /// Percent of peak speed on each tick: a quick push-off that eases down to a walk.
+    const DASH_FORWARD_CURVE: [i32; Self::DASH_FORWARD_TICKS as usize] =
+        [50, 90, 100, 100, 100, 95, 90, 80, 70, 55, 40, 30, 20, 15];
+    /// The last ticks stand still: that is the backdash's punishable landing.
+    const DASH_BACK_CURVE: [i32; Self::DASH_BACK_TICKS as usize] =
+        [60, 100, 100, 95, 85, 75, 60, 50, 40, 30, 20, 10, 0, 0, 0, 0];
+
+    /// Halves the speed every tick, coming to rest within a few ticks at any fighter speed.
+    pub const fn friction(speed: i32) -> i32 {
+        if speed.abs() <= Self::REST_SPEED { 0 } else { speed / 2 }
+    }
+
+    /// Closes half the gap to `target` every tick.
+    pub const fn accelerate(speed: i32, target: i32) -> i32 {
+        let gap = target - speed;
+        if gap.abs() <= Self::REST_SPEED { target } else { speed + gap / 2 }
+    }
+
+    /// This tick's share of a pushback slide: fast at first, easing out, exact in total.
+    pub fn slide_step(remaining: i32) -> i32 {
+        let eased = (remaining / Self::SLIDE_DIVISOR).abs().max(Self::MIN_SLIDE_STEP);
+        eased.min(remaining.abs()) * remaining.signum()
+    }
+
+    /// Facing-relative dash speed; positive is forward.
+    pub fn dash_speed(kind: FighterStateKind, tick: i32, def: &FighterDef) -> i32 {
+        let (curve, peak): (&[i32], i32) = match kind {
+            FighterStateKind::DashForward => (&Self::DASH_FORWARD_CURVE, 768 + def.walk_forward),
+            FighterStateKind::DashBack => (&Self::DASH_BACK_CURVE, -(640 + def.walk_back)),
+            _ => return 0,
+        };
+        let percent = usize::try_from(tick).ok().and_then(|t| curve.get(t)).copied();
+        peak * percent.unwrap_or(0) / 100
+    }
+
+    fn jump_speed(command: &str, def: &FighterDef) -> i32 {
+        match command {
+            FighterConstants::BUILTIN_JUMP_FORWARD_COMMAND => 704 + def.walk_forward / 4,
+            FighterConstants::BUILTIN_JUMP_BACK_COMMAND => -(640 + def.walk_back / 4),
+            _ => 0,
+        }
+    }
+}
+
 pub struct FighterStateMachine;
 
 impl FighterStateMachine {
@@ -124,12 +186,12 @@ impl FighterStateMachine {
         )
     }
 
-    pub const fn can_cancel_from_recovery(kind: FighterStateKind) -> bool {
-        matches!(kind, FighterStateKind::AttackRecovery)
-    }
-
     pub const fn is_grounded(kind: FighterStateKind) -> bool {
         !matches!(kind, FighterStateKind::Airborne | FighterStateKind::JumpStartup)
+    }
+
+    pub const fn is_aloft(fighter: &FighterState) -> bool {
+        fighter.position.y.raw < FighterConstants::GROUND_Y
     }
 
     pub const fn is_attack_state(kind: FighterStateKind) -> bool {
@@ -152,180 +214,275 @@ impl FighterStateMachine {
         )
     }
 
-    pub fn apply_walk_velocity(fighter: &mut FighterState, walk_forward: i32, walk_back: i32) {
+    pub const fn is_dash(kind: FighterStateKind) -> bool {
+        matches!(kind, FighterStateKind::DashForward | FighterStateKind::DashBack)
+    }
+
+    /// States no attack may touch: being thrown or throwing, lying down, getting up, and the first
+    /// ticks of a backdash.
+    pub const fn is_untouchable(fighter: &FighterState) -> bool {
         match fighter.kind {
-            FighterStateKind::WalkForward => {
-                let raw = if fighter.facing_right {
-                    walk_forward
-                } else {
-                    -walk_forward
-                };
-                fighter.velocity = Vec2::new(Fixed::new(raw), Fixed::ZERO);
+            FighterStateKind::Knockdown
+            | FighterStateKind::Getup
+            | FighterStateKind::Throwing
+            | FighterStateKind::BeingThrown
+            | FighterStateKind::Ko
+            | FighterStateKind::Win => true,
+            FighterStateKind::DashBack => {
+                fighter.state_tick < GroundMotion::BACKDASH_INVULNERABLE_TICKS
             }
-            FighterStateKind::WalkBack => {
-                let raw = if fighter.facing_right {
-                    -walk_back
-                } else {
-                    walk_back
-                };
-                fighter.velocity = Vec2::new(Fixed::new(raw), Fixed::ZERO);
-            }
-            _ => {
-                if Self::is_grounded(fighter.kind) {
-                    fighter.velocity = Vec2::new(Fixed::ZERO, fighter.velocity.y);
-                }
-            }
+            _ => false,
         }
     }
 
-    pub fn integrate_position(fighter: &mut FighterState, gravity: i32) {
-        let vx = fighter.velocity.x.raw;
-        let mut vy = fighter.velocity.y.raw;
+    /// A normal used during a jump: it keeps the jump's arc and lasts until landing.
+    pub fn is_air_normal(fighter: &FighterState, move_def: &MoveDef) -> bool {
+        move_def.input_kind == MoveInputKind::Normal
+            && Self::is_attack_state(fighter.kind)
+            && Self::is_aloft(fighter)
+    }
 
-        let aloft = fighter.position.y.raw < FighterConstants::GROUND_Y
-            && !Self::is_attack_state(fighter.kind);
-        if !Self::is_grounded(fighter.kind) || aloft {
-            vy = vy.wrapping_add(gravity);
-            fighter.velocity.y = Fixed::new(vy);
+    /// Cancel rules. Only contact (hit, block or armor) opens the window: normals chain upwards in
+    /// strength and into specials and supers, specials only into supers.
+    pub fn can_cancel(fighter: &FighterState, current: &MoveDef, next: &MoveDef) -> bool {
+        if current.input_kind == MoveInputKind::Normal
+            && next.input_kind == MoveInputKind::ThrowMove
+            && fighter.kind == FighterStateKind::AttackStartup
+            && fighter.state_tick < FighterConstants::THROW_CHORD_LENIENCY_TICKS
+        {
+            return true;
         }
-
-        fighter.position = Vec2::new(
-            Fixed::new(fighter.position.x.raw.wrapping_add(vx)),
-            Fixed::new(fighter.position.y.raw.wrapping_add(vy)),
-        );
-
-        if fighter.position.y.raw > FighterConstants::GROUND_Y {
-            fighter.position.y = Fixed::new(FighterConstants::GROUND_Y);
-            fighter.velocity.y = Fixed::ZERO;
-            if fighter.kind == FighterStateKind::Airborne {
-                fighter.kind = FighterStateKind::Landing;
-                fighter.timer = 0;
-                fighter.state_tick = 0;
-            }
+        let window_end =
+            current.startup + current.active + FighterConstants::CANCEL_RECOVERY_TICKS;
+        if !fighter.attack_contact
+            || Self::is_aloft(fighter)
+            || !(current.startup..window_end).contains(&fighter.state_tick)
+        {
+            return false;
+        }
+        match (current.input_kind, next.input_kind) {
+            (MoveInputKind::Normal, MoveInputKind::Normal) => next.strength > current.strength,
+            (MoveInputKind::Normal, MoveInputKind::Special | MoveInputKind::SuperMove)
+            | (MoveInputKind::Special, MoveInputKind::SuperMove) => true,
+            _ => false,
         }
     }
 
-    pub fn begin_attack(
-        fighter: &mut FighterState,
-        move_id: &str,
-        runtime: &mut FighterRuntimeSlot,
-        move_def: &MoveDef,
-    ) {
+    pub fn begin_attack(fighter: &mut FighterState, move_def: &MoveDef) {
         fighter.kind = FighterStateKind::AttackStartup;
-        fighter.active_move_id = move_id.to_string();
-        fighter.executing_move_id = move_id.to_string();
+        fighter.active_move_id = move_def.id.clone();
+        fighter.executing_move_id = move_def.id.clone();
         fighter.state_tick = 0;
         fighter.timer = 0;
-        runtime.executing_move_id = move_id.to_string();
-        runtime.armor_hits_remaining = MovePhaseMath::armor_hits(move_def);
-        runtime.queued_move_id.clear();
         fighter.attack_contact = false;
         fighter.strike_spent = false;
         fighter.armor_remaining = move_def.armor_hits;
     }
 
-    pub fn apply_move_velocity(fighter: &mut FighterState, move_def: &MoveDef) {
-        let index = fighter.state_tick;
-        if index < 0 || (index as usize) >= move_def.velocities.len() {
-            return;
-        }
-        let sample = move_def.velocities[index as usize];
-        let sign: i32 = if fighter.facing_right { 1 } else { -1 };
-        fighter.velocity = Vec2::new(
-            Fixed::new(sample.x.wrapping_mul(sign)),
-            Fixed::new(sample.y),
-        );
+    /// Drops everything about the current attack. Being hit, blocking and finishing a move all go
+    /// through here, so an interrupted attack can never resume.
+    pub fn clear_attack(fighter: &mut FighterState) {
+        fighter.active_move_id.clear();
+        fighter.executing_move_id.clear();
+        fighter.state_tick = 0;
+        fighter.timer = 0;
+        fighter.attack_contact = false;
+        fighter.strike_spent = false;
+        fighter.armor_remaining = 0;
     }
 
-    pub fn advance_attack(
-        fighter: &mut FighterState,
-        runtime: &mut FighterRuntimeSlot,
-        move_def: &MoveDef,
-    ) {
+    pub fn clear_buffer(fighter: &mut FighterState) {
+        fighter.buffered_move_id.clear();
+        fighter.buffer_ticks = 0;
+    }
+
+    fn enter(fighter: &mut FighterState, kind: FighterStateKind) {
+        fighter.kind = kind;
+        fighter.timer = 0;
+        fighter.state_tick = 0;
+    }
+
+    pub fn advance_attack(fighter: &mut FighterState, move_def: &MoveDef) {
         fighter.state_tick = fighter.state_tick.wrapping_add(1);
-        let Some(phase) = MovePhaseMath::attack_phase(fighter.state_tick, move_def) else {
-            fighter.kind = Self::recovered_kind(fighter);
-            fighter.active_move_id.clear();
-            fighter.executing_move_id.clear();
-            fighter.state_tick = 0;
-            fighter.timer = 0;
-            fighter.attack_contact = false;
-            fighter.strike_spent = false;
-            fighter.armor_remaining = 0;
-            runtime.executing_move_id.clear();
-            runtime.armor_hits_remaining = 0;
-            return;
-        };
-        fighter.kind = MovePhaseMath::attack_kind(phase);
+        if Self::is_air_normal(fighter, move_def) {
+            // Hold the last recovery frame until the feet touch down.
+            fighter.state_tick = fighter.state_tick.min(MovePhaseMath::total_frames(move_def) - 1);
+        }
+        match MovePhaseMath::attack_phase(fighter.state_tick, move_def) {
+            Some(phase) => fighter.kind = MovePhaseMath::attack_kind(phase),
+            None => {
+                fighter.kind = Self::recovered_kind(fighter);
+                Self::clear_attack(fighter);
+            }
+        }
     }
 
-    pub fn advance_jump(fighter: &mut FighterState, jump_velocity_y: i32) {
+    fn advance_jump(fighter: &mut FighterState, jump_velocity_y: i32) {
         match fighter.kind {
             FighterStateKind::JumpStartup => {
                 fighter.timer = fighter.timer.wrapping_add(1);
                 if fighter.timer >= FighterConstants::JUMP_STARTUP_TICKS {
-                    fighter.kind = FighterStateKind::Airborne;
-                    fighter.velocity.y = Fixed::new(jump_velocity_y);
-                    fighter.timer = 0;
+                    Self::enter(fighter, FighterStateKind::Airborne);
+                    fighter.velocity =
+                        Vec2::new(Fixed::new(fighter.momentum_x), Fixed::new(jump_velocity_y));
+                    fighter.momentum_x = 0;
                 }
             }
             FighterStateKind::Landing => {
                 fighter.timer = fighter.timer.wrapping_add(1);
                 if fighter.timer >= FighterConstants::LANDING_TICKS {
-                    fighter.kind = FighterStateKind::Idle;
-                    fighter.timer = 0;
-                    fighter.state_tick = 0;
+                    Self::enter(fighter, FighterStateKind::Idle);
                 }
             }
             _ => {}
         }
     }
 
+    fn advance_dash(fighter: &mut FighterState) {
+        let total = match fighter.kind {
+            FighterStateKind::DashForward => GroundMotion::DASH_FORWARD_TICKS,
+            FighterStateKind::DashBack => GroundMotion::DASH_BACK_TICKS,
+            _ => return,
+        };
+        if fighter.state_tick >= total {
+            Self::enter(fighter, FighterStateKind::Idle);
+        }
+    }
+
     pub const fn recovered_kind(fighter: &FighterState) -> FighterStateKind {
-        if fighter.position.y.raw < FighterConstants::GROUND_Y {
+        if Self::is_aloft(fighter) {
             FighterStateKind::Airborne
         } else {
             FighterStateKind::Idle
         }
     }
 
+    /// Ends a finished blockstun or getup. This happens at the start of a tick, just before the stick
+    /// is read, rather than when the timer runs out: hits resolve at the end of a tick, so freeing the
+    /// fighter there would leave one tick on which holding back could not block.
+    pub fn release_guard(fighter: &mut FighterState) {
+        if Self::is_guard_lingering(fighter) {
+            fighter.kind = Self::recovered_kind(fighter);
+            Self::clear_attack(fighter);
+        }
+    }
+
+    /// Blockstun or getup that has run out but still protects until the fighter's next input.
+    pub const fn is_guard_lingering(fighter: &FighterState) -> bool {
+        fighter.timer <= 0
+            && matches!(
+                fighter.kind,
+                FighterStateKind::BlockstunStand
+                    | FighterStateKind::BlockstunCrouch
+                    | FighterStateKind::Getup
+            )
+    }
+
     pub fn advance_timer_states(fighter: &mut FighterState) {
-        match fighter.kind {
+        if !matches!(
+            fighter.kind,
             FighterStateKind::Hitstun
-            | FighterStateKind::BlockstunStand
-            | FighterStateKind::BlockstunCrouch
-            | FighterStateKind::Knockdown
-            | FighterStateKind::BeingThrown
-            | FighterStateKind::Getup => {
-                if fighter.timer <= 0 {
-                    fighter.kind = Self::recovered_kind(fighter);
-                    fighter.timer = 0;
-                    fighter.active_move_id.clear();
-                    return;
-                }
-                fighter.timer = fighter.timer.wrapping_sub(1);
-                if fighter.timer == 0 {
-                    if fighter.kind == FighterStateKind::Knockdown
-                        && fighter.position.y.raw < FighterConstants::GROUND_Y
-                    {
-                        fighter.timer = 1;
-                    } else if fighter.kind == FighterStateKind::Knockdown {
-                        fighter.kind = FighterStateKind::Getup;
-                        fighter.timer = FighterConstants::DEFAULT_GETUP_TICKS;
-                    } else {
-                        fighter.kind = Self::recovered_kind(fighter);
-                        fighter.active_move_id.clear();
-                    }
-                }
+                | FighterStateKind::BlockstunStand
+                | FighterStateKind::BlockstunCrouch
+                | FighterStateKind::Knockdown
+                | FighterStateKind::BeingThrown
+                | FighterStateKind::Getup
+                | FighterStateKind::Throwing
+        ) {
+            return;
+        }
+        fighter.timer = fighter.timer.wrapping_sub(1);
+        if fighter.timer > 0 {
+            return;
+        }
+        match fighter.kind {
+            // Still falling: stay down until the floor.
+            FighterStateKind::Knockdown if Self::is_aloft(fighter) => fighter.timer = 1,
+            FighterStateKind::Knockdown => {
+                Self::enter(fighter, FighterStateKind::Getup);
+                fighter.timer = FighterConstants::DEFAULT_GETUP_TICKS;
             }
-            FighterStateKind::Throwing => {
-                fighter.timer = fighter.timer.wrapping_sub(1);
-                if fighter.timer <= 0 {
-                    fighter.kind = Self::recovered_kind(fighter);
-                    fighter.active_move_id.clear();
-                }
+            FighterStateKind::BeingThrown => {
+                Self::enter(fighter, FighterStateKind::Knockdown);
+                fighter.timer = FighterConstants::DEFAULT_KNOCKDOWN_TICKS;
             }
-            _ => {}
+            FighterStateKind::Hitstun | FighterStateKind::Throwing => {
+                fighter.kind = Self::recovered_kind(fighter);
+                Self::clear_attack(fighter);
+            }
+            // Blockstun and getup wait for `release_guard`.
+            _ => fighter.timer = 0,
+        }
+    }
+
+    /// Sets this tick's velocity from the state: walk ramp, dash curve, attack step-in, or friction.
+    fn drive(fighter: &mut FighterState, def: &FighterDef, attack: Option<&MoveDef>) {
+        let sign = if fighter.facing_right { 1 } else { -1 };
+        match fighter.kind {
+            FighterStateKind::Airborne => return,
+            FighterStateKind::JumpStartup => {
+                // `momentum_x` already holds the jump speed; lean into it before leaving the floor.
+                fighter.velocity = Vec2::new(Fixed::new(fighter.momentum_x / 2), Fixed::ZERO);
+                return;
+            }
+            FighterStateKind::WalkForward => {
+                fighter.momentum_x =
+                    GroundMotion::accelerate(fighter.momentum_x, sign * def.walk_forward);
+            }
+            FighterStateKind::WalkBack => {
+                fighter.momentum_x =
+                    GroundMotion::accelerate(fighter.momentum_x, -sign * def.walk_back);
+            }
+            FighterStateKind::DashForward | FighterStateKind::DashBack => {
+                fighter.momentum_x =
+                    sign * GroundMotion::dash_speed(fighter.kind, fighter.state_tick, def);
+            }
+            _ => fighter.momentum_x = GroundMotion::friction(fighter.momentum_x),
+        }
+        fighter.velocity.x = Fixed::new(fighter.momentum_x);
+
+        let Some(move_def) = attack else { return };
+        let sample = usize::try_from(fighter.state_tick)
+            .ok()
+            .and_then(|t| move_def.velocities.get(t));
+        let (mut x, y) = sample.map_or((0, 0), |v| (v.x, v.y));
+        // A normal plants on impact instead of ploughing through its target.
+        if fighter.attack_contact && move_def.input_kind == MoveInputKind::Normal {
+            x = x.min(0);
+        }
+        fighter.velocity = Vec2::new(
+            Fixed::new(fighter.momentum_x.wrapping_add(x.wrapping_mul(sign))),
+            Fixed::new(y),
+        );
+    }
+
+    /// Moves the fighter one tick. `free_fall` is false while an attack authors its own height.
+    fn integrate_position(fighter: &mut FighterState, gravity: i32, free_fall: bool) {
+        let falling = free_fall
+            && (fighter.kind == FighterStateKind::Airborne || Self::is_aloft(fighter));
+        if falling {
+            fighter.velocity.y = Fixed::new(fighter.velocity.y.raw.wrapping_add(gravity));
+        }
+        let slide = GroundMotion::slide_step(fighter.pushback_remaining);
+        fighter.pushback_remaining -= slide;
+
+        fighter.position = Vec2::new(
+            Fixed::new(
+                fighter.position.x.raw.wrapping_add(fighter.velocity.x.raw).wrapping_add(slide),
+            ),
+            Fixed::new(fighter.position.y.raw.wrapping_add(fighter.velocity.y.raw)),
+        );
+
+        if fighter.position.y.raw >= FighterConstants::GROUND_Y {
+            fighter.position.y = Fixed::new(FighterConstants::GROUND_Y);
+            fighter.velocity.y = Fixed::ZERO;
+            let jumped = fighter.kind == FighterStateKind::Airborne
+                || Self::is_attack_state(fighter.kind);
+            if falling && jumped {
+                fighter.momentum_x = fighter.velocity.x.raw;
+                Self::clear_attack(fighter);
+                Self::enter(fighter, FighterStateKind::Landing);
+            }
         }
     }
 }
@@ -370,6 +527,7 @@ impl ProjectileLogic {
         facing_right: bool,
         spawn: ProjectileSpawn,
         position: Vec2,
+        impact: ProjectileImpact,
     ) -> Projectile {
         let speed = Fixed::new(if facing_right { spawn.speed } else { -spawn.speed });
         Projectile {
@@ -382,6 +540,7 @@ impl ProjectileLogic {
             lifetime_ticks: spawn.lifetime,
             active: true,
             hits_airborne: spawn.hits_airborne,
+            impact,
         }
     }
 
@@ -407,69 +566,62 @@ impl ProjectileLogic {
 pub struct ThrowLogic;
 
 impl ThrowLogic {
-    pub fn horizontal_distance(a: &FighterState, b: &FighterState) -> i32 {
-        let dx = a.position.x.raw - b.position.x.raw;
-        if dx < 0 { -dx } else { dx }
-    }
+    pub const BREAK_TICKS: i32 = 12;
+    pub const BREAK_PUSHBACK_PX: i32 = 28;
 
-    pub fn can_connect_throw(
-        attacker: &FighterState,
-        defender: &FighterState,
-        move_def: &MoveDef,
-    ) -> bool {
-        if move_def.input_kind != MoveInputKind::ThrowMove {
-            return false;
-        }
-        if Self::horizontal_distance(attacker, defender) > FighterConstants::THROW_RANGE_RAW {
-            return false;
-        }
-        if FighterStateMachine::is_hitstun_like(defender.kind) {
-            return false;
-        }
-        if defender.kind == FighterStateKind::BeingThrown {
-            return false;
-        }
-        defender.position.y.raw >= FighterConstants::GROUND_Y
-    }
-
+    /// Puts both fighters into the throw. Damage and pushback are the caller's job.
     pub fn begin_throw_states(
         attacker: &mut FighterState,
         defender: &mut FighterState,
         move_def: &MoveDef,
     ) {
         attacker.kind = FighterStateKind::Throwing;
-        attacker.timer = move_def.recovery + 2;
-        attacker.active_move_id = move_def.id.clone();
+        attacker.state_tick = 0;
+        attacker.timer = move_def.hitstun + 6;
 
+        FighterStateMachine::clear_attack(defender);
+        FighterStateMachine::clear_buffer(defender);
         defender.kind = FighterStateKind::BeingThrown;
         defender.timer = move_def.hitstun;
-        defender.active_move_id = move_def.id.clone();
         defender.velocity = Vec2::ZERO;
+        defender.momentum_x = 0;
     }
 
-    pub fn tech_throw(defender: &mut FighterState, attacker: &mut FighterState) {
-        defender.kind = FighterStateMachine::recovered_kind(defender);
-        defender.timer = 0;
-        defender.active_move_id.clear();
-        attacker.kind = FighterStateKind::AttackRecovery;
-        attacker.timer = 0;
+    /// A normal throw that meets another normal throw is broken; command grabs cannot be.
+    pub fn breaks(move_def: &MoveDef, defender: &FighterState, defender_def: &FighterDef) -> bool {
+        move_def.input_kind == MoveInputKind::ThrowMove
+            && matches!(
+                defender.kind,
+                FighterStateKind::AttackStartup | FighterStateKind::AttackActive
+            )
+            && defender_def.moves.iter().any(|m| {
+                m.id == defender.active_move_id && m.input_kind == MoveInputKind::ThrowMove
+            })
+    }
+
+    /// Both fighters shove off each other. `away` is the sign of the direction to slide.
+    pub fn break_throw(fighter: &mut FighterState, away: i32) {
+        FighterStateMachine::clear_attack(fighter);
+        FighterStateMachine::clear_buffer(fighter);
+        fighter.kind = FighterStateKind::BlockstunStand;
+        fighter.timer = Self::BREAK_TICKS;
+        fighter.velocity = Vec2::ZERO;
+        fighter.momentum_x = 0;
+        fighter.pushback_remaining = away * Self::BREAK_PUSHBACK_PX * Fixed::SCALE;
     }
 }
 
-/// Frame-data executor and fighter state machine.
+/// Frame-data executor and fighter state machine. It holds no state of its own: everything a
+/// fighter is doing or has queued lives in `FighterState`, and therefore in the state hash.
 /// Uses `BTreeMap` so fallback lookup order is deterministic.
 #[derive(Debug, Clone, Default)]
 pub struct FighterStepper {
     pub definitions: BTreeMap<String, FighterDef>,
-    runtime: Vec<FighterRuntimeSlot>,
 }
 
 impl FighterStepper {
     pub fn new(definitions: BTreeMap<String, FighterDef>) -> Self {
-        Self {
-            definitions,
-            runtime: Vec::new(),
-        }
+        Self { definitions }
     }
 
     pub fn register_definition(&mut self, def: FighterDef) {
@@ -486,10 +638,7 @@ impl FighterStepper {
         let Some(def) = self.lookup_def(def_id) else {
             return false;
         };
-        if !FighterStateMachine::is_attack_state(fighter.kind) {
-            return false;
-        }
-        let Some(move_def) = def.moves.iter().find(|m| m.id == fighter.active_move_id) else {
+        let Some(move_def) = Self::current_move(fighter, def) else {
             return false;
         };
         if move_def.invulnerable_frames.contains(&fighter.state_tick) {
@@ -499,176 +648,144 @@ impl FighterStepper {
         MovePhaseMath::is_invulnerable_frame(&boxes)
     }
 
-    pub fn armor_hits_remaining(&self, slot: PlayerSlot) -> i32 {
-        self.runtime
-            .get(slot.index())
-            .map_or(0, |r| r.armor_hits_remaining)
-    }
-
-    pub fn consume_armor_hit(&mut self, slot: PlayerSlot, snapshot: &mut GameSnapshot) -> bool {
-        let idx = slot.index();
-        if idx >= snapshot.fighters.len() || snapshot.fighters[idx].armor_remaining <= 0 {
-            return false;
+    fn current_move<'a>(fighter: &FighterState, def: &'a FighterDef) -> Option<&'a MoveDef> {
+        if !FighterStateMachine::is_attack_state(fighter.kind) {
+            return None;
         }
-        snapshot.fighters[idx].armor_remaining =
-            snapshot.fighters[idx].armor_remaining.wrapping_sub(1);
-        if let Some(rt) = self.runtime.get_mut(idx) {
-            rt.armor_hits_remaining = snapshot.fighters[idx].armor_remaining;
-        }
-        true
-    }
-
-    fn ensure_runtime(&mut self, count: usize) {
-        if self.runtime.len() < count {
-            self.runtime.resize_with(count, FighterRuntimeSlot::default);
-        }
+        def.moves.iter().find(|m| m.id == fighter.active_move_id)
     }
 
     fn step_one_fighter(
         fighter: &mut FighterState,
-        runtime: &mut FighterRuntimeSlot,
         def: &FighterDef,
         slot: PlayerSlot,
         snapshot: &mut GameSnapshot,
     ) {
-        runtime.executing_move_id = fighter.executing_move_id.clone();
-        runtime.armor_hits_remaining = fighter.armor_remaining;
-        Self::capture_queued_commands(fighter, runtime);
-
-        let mut started_this_step = false;
-        if FighterStateMachine::can_start_move(fighter.kind) {
-            started_this_step = Self::try_start_queued(fighter, runtime, def);
+        if !matches!(
+            fighter.kind,
+            FighterStateKind::Hitstun | FighterStateKind::BeingThrown | FighterStateKind::Knockdown
+        ) {
+            fighter.combo_count = 0;
         }
 
-        if runtime.jump_queued
-            && FighterStateMachine::is_grounded(fighter.kind)
-            && FighterStateMachine::can_start_move(fighter.kind)
-        {
-            fighter.kind = FighterStateKind::JumpStartup;
-            fighter.timer = 0;
-            runtime.jump_queued = false;
-        }
+        FighterStateMachine::release_guard(fighter);
 
-        if FighterStateMachine::is_attack_state(fighter.kind) {
-            if let Some(move_def) = def.moves.iter().find(|m| m.id == fighter.active_move_id) {
-                if !Self::try_cancel(fighter, runtime, def, move_def) {
-                    if !started_this_step {
-                        let was_active = fighter.kind == FighterStateKind::AttackActive;
-                        let connected = fighter.attack_contact;
-                        let move_id = fighter.active_move_id.clone();
-                        FighterStateMachine::advance_attack(fighter, runtime, move_def);
-                        if was_active
-                            && fighter.kind != FighterStateKind::AttackActive
-                            && !connected
-                            && move_def.active > 0
-                        {
-                            snapshot.events.push(GameEvent {
-                                kind: GameEventKind::Whiff,
-                                tick: snapshot.tick,
-                                attacker: slot,
-                                defender: slot.opponent(),
-                                move_id,
-                                damage: 0,
-                            });
-                        }
-                    }
-                    if FighterStateMachine::is_attack_state(fighter.kind) {
-                        Self::maybe_spawn_projectile(fighter, move_def, slot, snapshot);
-                    }
-                }
+        // The parser issues a jump by naming it as the active move of a free fighter.
+        let jump = if FighterStateMachine::can_start_move(fighter.kind) {
+            std::mem::take(&mut fighter.active_move_id)
+        } else {
+            String::new()
+        };
+
+        let started = Self::try_buffered_command(fighter, def);
+        if !started {
+            if !jump.is_empty() {
+                let sign = if fighter.facing_right { 1 } else { -1 };
+                FighterStateMachine::enter(fighter, FighterStateKind::JumpStartup);
+                fighter.momentum_x = sign * GroundMotion::jump_speed(&jump, def);
+            } else if FighterStateMachine::is_attack_state(fighter.kind) {
+                Self::advance_attack(fighter, def, slot, snapshot);
+            } else {
+                fighter.state_tick = fighter.state_tick.wrapping_add(1).max(0);
             }
+        }
+
+        let attack = Self::current_move(fighter, def);
+        if let Some(move_def) = attack {
+            Self::maybe_spawn_projectile(fighter, move_def, slot, snapshot);
         }
 
         FighterStateMachine::advance_jump(fighter, def.jump_velocity_y);
+        FighterStateMachine::advance_dash(fighter);
         FighterStateMachine::advance_timer_states(fighter);
-        FighterStateMachine::apply_walk_velocity(fighter, def.walk_forward, def.walk_back);
-        if FighterStateMachine::is_attack_state(fighter.kind) {
-            if let Some(move_def) = def.moves.iter().find(|m| m.id == fighter.active_move_id) {
-                if !move_def.velocities.is_empty() {
-                    FighterStateMachine::apply_move_velocity(fighter, move_def);
-                }
-            }
+
+        let air_normal = attack.is_some_and(|m| FighterStateMachine::is_air_normal(fighter, m));
+        if !air_normal {
+            FighterStateMachine::drive(fighter, def, attack);
         }
-        FighterStateMachine::integrate_position(fighter, def.gravity);
+        FighterStateMachine::integrate_position(
+            fighter,
+            def.gravity,
+            attack.is_none() || air_normal,
+        );
+
+        if fighter.buffer_ticks > 0 {
+            fighter.buffer_ticks -= 1;
+        }
+        if fighter.buffer_ticks == 0 {
+            FighterStateMachine::clear_buffer(fighter);
+        }
     }
 
-    fn capture_queued_commands(fighter: &mut FighterState, runtime: &mut FighterRuntimeSlot) {
-        if fighter.active_move_id == FighterConstants::BUILTIN_JUMP_COMMAND {
-            runtime.jump_queued = true;
-            if !FighterStateMachine::is_attack_state(fighter.kind) {
-                fighter.active_move_id.clear();
-            }
-            return;
-        }
-
-        if fighter.active_move_id.is_empty() {
-            return;
-        }
-
-        if FighterStateMachine::is_attack_state(fighter.kind) {
-            let executing = runtime.executing_move_id.clone();
-            if !executing.is_empty() && fighter.active_move_id != executing {
-                runtime.queued_move_id = fighter.active_move_id.clone();
-            }
-            fighter.active_move_id = executing;
-            return;
-        }
-
-        runtime.queued_move_id = std::mem::take(&mut fighter.active_move_id);
-    }
-
-    fn try_start_queued(
+    fn advance_attack(
         fighter: &mut FighterState,
-        runtime: &mut FighterRuntimeSlot,
         def: &FighterDef,
-    ) -> bool {
-        if runtime.queued_move_id.is_empty() {
+        slot: PlayerSlot,
+        snapshot: &mut GameSnapshot,
+    ) {
+        let Some(move_def) = Self::current_move(fighter, def) else {
+            return;
+        };
+        let was_active = fighter.kind == FighterStateKind::AttackActive;
+        let connected = fighter.attack_contact;
+        FighterStateMachine::advance_attack(fighter, move_def);
+        if was_active && fighter.kind != FighterStateKind::AttackActive && !connected {
+            snapshot.events.push(GameEvent {
+                kind: GameEventKind::Whiff,
+                tick: snapshot.tick,
+                attacker: slot,
+                defender: slot.opponent(),
+                move_id: move_def.id.clone(),
+                damage: 0,
+            });
+        }
+    }
+
+    /// Runs the buffered command if the fighter is free, or if the current attack can cancel into it.
+    /// Returns whether a new state began. A command that cannot come out yet stays buffered.
+    fn try_buffered_command(fighter: &mut FighterState, def: &FighterDef) -> bool {
+        if fighter.buffered_move_id.is_empty() {
             return false;
         }
-        let move_id = runtime.queued_move_id.clone();
-        let Some(move_def) = def.moves.iter().find(|m| m.id == move_id) else {
-            runtime.queued_move_id.clear();
+        let free = FighterStateMachine::can_start_move(fighter.kind);
+        let dash = match fighter.buffered_move_id.as_str() {
+            FighterConstants::BUILTIN_DASH_FORWARD_COMMAND => Some(FighterStateKind::DashForward),
+            FighterConstants::BUILTIN_DASH_BACK_COMMAND => Some(FighterStateKind::DashBack),
+            _ => None,
+        };
+        if let Some(kind) = dash {
+            if free {
+                FighterStateMachine::enter(fighter, kind);
+                FighterStateMachine::clear_buffer(fighter);
+            }
+            return free;
+        }
+
+        let Some(next) = def.moves.iter().find(|m| m.id == fighter.buffered_move_id) else {
+            FighterStateMachine::clear_buffer(fighter);
             return false;
         };
-        if move_def.input_kind == MoveInputKind::SuperMove
-            && fighter.meter < MatchRules::SUPER_METER_COST
-        {
-            runtime.queued_move_id.clear();
+        let allowed = free
+            || match fighter.kind {
+                FighterStateKind::DashForward => {
+                    fighter.state_tick >= GroundMotion::DASH_ATTACK_TICK
+                }
+                FighterStateKind::Airborne => next.input_kind == MoveInputKind::Normal,
+                _ => Self::current_move(fighter, def)
+                    .is_some_and(|m| FighterStateMachine::can_cancel(fighter, m, next)),
+            };
+        if !allowed {
             return false;
         }
-        runtime.queued_move_id.clear();
-        FighterStateMachine::begin_attack(fighter, &move_id, runtime, move_def);
-        if move_def.input_kind == MoveInputKind::SuperMove {
+        if next.input_kind == MoveInputKind::SuperMove {
+            if fighter.meter < MatchRules::SUPER_METER_COST {
+                FighterStateMachine::clear_buffer(fighter);
+                return false;
+            }
             fighter.meter = fighter.meter.wrapping_sub(MatchRules::SUPER_METER_COST);
         }
-        true
-    }
-
-    fn try_cancel(
-        fighter: &mut FighterState,
-        runtime: &mut FighterRuntimeSlot,
-        def: &FighterDef,
-        move_def: &MoveDef,
-    ) -> bool {
-        if fighter.kind != FighterStateKind::AttackRecovery {
-            return false;
-        }
-        if fighter.position.y.raw < FighterConstants::GROUND_Y {
-            return false;
-        }
-        if runtime.queued_move_id.is_empty() {
-            return false;
-        }
-        let frames_into_recovery = fighter.state_tick - move_def.startup - move_def.active;
-        if frames_into_recovery < move_def.recovery - FighterConstants::NORMAL_RECOVERY_CANCEL_FRAMES
-        {
-            return false;
-        }
-        let next_id = std::mem::take(&mut runtime.queued_move_id);
-        let Some(next_move) = def.moves.iter().find(|m| m.id == next_id) else {
-            return false;
-        };
-        FighterStateMachine::begin_attack(fighter, &next_id, runtime, next_move);
+        FighterStateMachine::begin_attack(fighter, next);
+        FighterStateMachine::clear_buffer(fighter);
         true
     }
 
@@ -689,83 +806,40 @@ impl FighterStepper {
             return;
         }
         let id = ProjectileLogic::spawn_id(snapshot);
-        let projectile =
-            ProjectileLogic::make_projectile(id, slot, fighter.facing_right, spawn, fighter.position);
+        let impact = ProjectileImpact {
+            hitstun: move_def.hitstun,
+            blockstun: move_def.blockstun,
+            pushback_hit: move_def.pushback_hit,
+            pushback_block: move_def.pushback_block,
+            hitstop: move_def.hitstop,
+            meter_gain: move_def.meter_gain,
+            strength: move_def.strength,
+        };
+        let projectile = ProjectileLogic::make_projectile(
+            id,
+            slot,
+            fighter.facing_right,
+            spawn,
+            fighter.position,
+            impact,
+        );
         snapshot.projectiles.push(projectile);
     }
 
-    fn handle_throw_resolution(&mut self, snapshot: &mut GameSnapshot) {
+    /// Turns every free, landing or rising fighter towards the opponent. Attacks, jumps, dashes and
+    /// stun keep the facing they started with.
+    fn face_opponents(snapshot: &mut GameSnapshot) {
         if snapshot.fighters.len() < 2 {
             return;
         }
-        for attacker_slot in PlayerSlot::ALL {
-            let a_idx = attacker_slot.index();
-            let mut attacker = snapshot.fighters[a_idx].clone();
-            if attacker.kind != FighterStateKind::AttackActive || attacker.strike_spent {
-                continue;
+        let x = [0, 1].map(|i: usize| snapshot.fighters[i].position.x.raw);
+        for (i, fighter) in snapshot.fighters.iter_mut().take(2).enumerate() {
+            let can_turn = FighterStateMachine::can_start_move(fighter.kind)
+                || FighterStateMachine::is_guard_lingering(fighter)
+                || matches!(fighter.kind, FighterStateKind::Landing | FighterStateKind::Getup);
+            if can_turn && x[i] != x[1 - i] {
+                fighter.facing_right = x[i] < x[1 - i];
             }
-            let Some(def_id) = snapshot.fighter_ids.get(a_idx).map(String::as_str) else {
-                continue;
-            };
-            let Some(def) = self.lookup_def(def_id) else {
-                continue;
-            };
-            let Some(move_def) = def
-                .moves
-                .iter()
-                .find(|m| m.id == attacker.active_move_id)
-                .cloned()
-            else {
-                continue;
-            };
-            if move_def.input_kind != MoveInputKind::ThrowMove {
-                continue;
-            }
-
-            let defender_idx = if a_idx == 0 { 1 } else { 0 };
-            let mut defender = snapshot.fighters[defender_idx].clone();
-            let defender_queued = self
-                .runtime
-                .get(defender_idx)
-                .map(|r| r.queued_move_id.as_str())
-                .unwrap_or("");
-
-            if move_def.whiffs_vs_airborne && defender.kind == FighterStateKind::Airborne {
-                continue;
-            }
-
-            if defender.active_move_id == move_def.id || defender_queued == move_def.id {
-                if let Some(rt) = self.runtime.get_mut(defender_idx) {
-                    rt.queued_move_id.clear();
-                }
-                ThrowLogic::tech_throw(&mut defender, &mut attacker);
-                attacker.attack_contact = true;
-                attacker.strike_spent = true;
-                snapshot.fighters[a_idx] = attacker;
-                snapshot.fighters[defender_idx] = defender;
-                continue;
-            }
-
-            if !ThrowLogic::can_connect_throw(&attacker, &defender, &move_def) {
-                continue;
-            }
-            ThrowLogic::begin_throw_states(&mut attacker, &mut defender, &move_def);
-            attacker.attack_contact = true;
-            attacker.strike_spent = true;
-            snapshot.fighters[a_idx] = attacker;
-            snapshot.fighters[defender_idx] = defender;
-            snapshot.events.push(GameEvent {
-                kind: GameEventKind::ThrowHit,
-                tick: snapshot.tick,
-                attacker: attacker_slot,
-                defender: if defender_idx == 0 {
-                    PlayerSlot::P1
-                } else {
-                    PlayerSlot::P2
-                },
-                move_id: move_def.id,
-                damage: move_def.damage,
-            });
         }
     }
 }
@@ -775,7 +849,6 @@ impl FighterStepping for FighterStepper {
         if snapshot.rules.hitstop_remaining > 0 {
             return;
         }
-        self.ensure_runtime(snapshot.fighters.len());
         ProjectileLogic::step_projectiles(&mut snapshot.projectiles);
 
         for slot in PlayerSlot::ALL {
@@ -783,22 +856,15 @@ impl FighterStepping for FighterStepper {
             if idx >= snapshot.fighters.len() {
                 continue;
             }
-            let def_id = snapshot
-                .fighter_ids
-                .get(idx)
-                .map(String::as_str)
-                .unwrap_or("");
-            let Some(def) = self.lookup_def(def_id).cloned() else {
+            let def_id = snapshot.fighter_ids.get(idx).map_or("", String::as_str);
+            let Some(def) = self.lookup_def(def_id) else {
                 continue;
             };
-
             let mut fighter = snapshot.fighters[idx].clone();
-            let mut slot_runtime = self.runtime[idx].clone();
-            Self::step_one_fighter(&mut fighter, &mut slot_runtime, &def, slot, snapshot);
-            self.runtime[idx] = slot_runtime;
+            Self::step_one_fighter(&mut fighter, def, slot, snapshot);
             snapshot.fighters[idx] = fighter;
         }
 
-        self.handle_throw_resolution(snapshot);
+        Self::face_opponents(snapshot);
     }
 }

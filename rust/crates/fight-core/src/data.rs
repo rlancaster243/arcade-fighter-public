@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::contracts::{
     CounterWindow, Direction, FighterDef, FighterStateKind, FrameVelocity, GuardLevel, Hitbox,
-    InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, ProjectileSpawn,
+    InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, ProjectileSpawn, StrikeStrength,
 };
 use crate::simulation::{Simulation, SimulationBootstrap};
 
@@ -65,6 +65,8 @@ pub enum FighterLoadError {
     MissingCounterFollowUp(String),
     #[error("invalid multi-hit: {0}")]
     InvalidMultiHit(String),
+    #[error("unknown strength: {0}")]
+    UnknownStrength(String),
     #[error("negative walk speed")]
     NegativeWalkSpeed,
 }
@@ -192,6 +194,8 @@ pub struct MoveJSON {
     pub whiffs_vs_airborne: Option<bool>,
     pub counter: Option<CounterJSON>,
     pub hits: Option<Vec<HitJSON>>,
+    pub strength: Option<String>,
+    pub knockdown: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +265,33 @@ fn classify_move_input(input: &MoveInputJSON) -> MoveInputKind {
         return MoveInputKind::ThrowMove;
     }
     MoveInputKind::Normal
+}
+
+/// Explicit `strength`, or the default for the input: LP light, LK medium, HP/HK heavy.
+fn strike_strength(move_json: &MoveJSON) -> Result<StrikeStrength, FighterLoadError> {
+    if let Some(raw) = move_json.strength.as_deref() {
+        return match raw {
+            "light" => Ok(StrikeStrength::Light),
+            "medium" => Ok(StrikeStrength::Medium),
+            "heavy" => Ok(StrikeStrength::Heavy),
+            "special" => Ok(StrikeStrength::Special),
+            "super" => Ok(StrikeStrength::Super),
+            _ => Err(FighterLoadError::UnknownStrength(format!(
+                "{}: {raw}",
+                move_json.id
+            ))),
+        };
+    }
+    Ok(match classify_move_input(&move_json.input) {
+        MoveInputKind::SuperMove => StrikeStrength::Super,
+        MoveInputKind::Special => StrikeStrength::Special,
+        MoveInputKind::ThrowMove => StrikeStrength::Heavy,
+        MoveInputKind::Normal => match move_json.input.button.as_deref() {
+            Some("HP" | "HK") => StrikeStrength::Heavy,
+            Some("LK") => StrikeStrength::Medium,
+            _ => StrikeStrength::Light,
+        },
+    })
 }
 
 pub struct FighterValidator;
@@ -381,6 +412,8 @@ impl FighterValidator {
                 whiffs_vs_airborne,
                 counter,
                 hits,
+                strength: strike_strength(move_json)?,
+                knockdown: move_json.knockdown.unwrap_or(false),
             });
         }
 

@@ -90,7 +90,9 @@ pub(super) fn pose(
         } else {
             0.
         };
-        let strike = if !f.active_move_id.is_empty() {
+        let strike = if let Some(extension) = motion::strike_extension(&f.motion) {
+            extension
+        } else if !f.active_move_id.is_empty() {
             (phase * 1.2).min(std::f32::consts::PI).sin()
         } else {
             0.

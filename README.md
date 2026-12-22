@@ -33,6 +33,8 @@ An original 2.5D one-on-one arcade fighting game built in **Rust** with **Bevy 0
 
 - **Block:** hold back to block high/mid attacks, or crouch to block low/mid attacks.
 - **Throw:** Light Punch + Light Kick together at close range.
+- **Dash:** double-tap forward or back. A forward dash can be cancelled into an attack.
+- **Combos:** once an attack touches, chain Light Punch > Light Kick > either heavy > special > super. Rules are in [`docs/strike-mechanics.md`](docs/strike-mechanics.md).
 - **Menus:** Arrow keys or WASD to move, Enter or Space to confirm, Esc to go back.
 - **Pause:** P or Esc during a fight.
 

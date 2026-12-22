@@ -90,6 +90,7 @@ fn fighter(slot: u8, id: &str) -> FighterRenderState {
         meter: 0,
         meter_cap: 1000,
         active_move_id: String::new(),
+        motion: Default::default(),
     }
 }
 

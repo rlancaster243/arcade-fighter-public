@@ -91,7 +91,9 @@ fn start_match_for_setup(
         sim,
         snapshot,
         stage_id,
-        builder: RenderSnapshotBuilder::new(),
+        builder: RenderSnapshotBuilder::new().with_definitions(
+            FighterDefinitionMap::keyed_by_roster_pick(&setup.p1.id, &p1, &setup.p2.id, &p2),
+        ),
         sfx_inbox: FXEventInbox::new(),
         move_meta,
         ai_p2,

@@ -13,13 +13,52 @@ pub(super) struct Fighter {
 }
 
 impl Fighter {
+    #[cfg(test)]
+    pub(super) fn for_test(slot: u8) -> Self {
+        Self {
+            slot,
+            id: String::new(),
+            skin: FighterSkinId::Primary,
+            textures: None,
+            tint: None,
+        }
+    }
+
     fn state<'a>(&self, s: &'a RenderSnapshot) -> Option<&'a FighterRenderState> {
         s.fighters.iter().find(|f| f.slot == self.slot)
     }
 }
 
+/// Clip bundles still waiting to be bound to the rig.
 #[derive(Component)]
 pub(super) struct Bundles(Vec<(String, Handle<Gltf>)>);
+
+/// Every clip bundle of a fighter, kept for when its scene respawns.
+#[derive(Component)]
+pub(super) struct ClipBundles(Vec<(String, Handle<Gltf>)>);
+
+/// Queues a fighter's clips again when its scene has respawned with a fresh, unbound player. That
+/// happens whenever the body's GLB, which also holds clips, finishes loading a second time; without
+/// this the fighter would stand in its bind pose for the rest of the match.
+pub(super) fn rebind(
+    mut commands: Commands,
+    rigs: Query<(Entity, &ClipBundles, Option<&Bundles>)>,
+    children: Query<&Children>,
+    players: Query<Has<Playback>, With<AnimationPlayer>>,
+) {
+    for (entity, clips, waiting) in &rigs {
+        // A new player needs all of the clips, including any the old one had already taken.
+        if waiting.is_some_and(|w| w.0.len() == clips.0.len()) {
+            continue;
+        }
+        let mut bound = children
+            .iter_descendants(entity)
+            .filter_map(|id| players.get(id).ok());
+        if bound.next() == Some(false) {
+            commands.entity(entity).insert(Bundles(clips.0.clone()));
+        }
+    }
+}
 
 fn textures(
     server: &AssetServer,
@@ -103,12 +142,16 @@ pub(super) fn sync(
             if alt {
                 rig.textures = textures(server, &root, e);
             }
-            let bundles = e
+            let bundles: Vec<_> = e
                 .anim_glb_paths
                 .iter()
                 .filter_map(|path| Some((path.clone(), server.load(uri(path)?))))
                 .collect();
-            entity.insert((meshy::scene(server, path), Bundles(bundles)));
+            entity.insert((
+                meshy::scene(server, path),
+                ClipBundles(bundles.clone()),
+                Bundles(bundles),
+            ));
         } else {
             let color = tint
                 .or_else(|| entry.map(|e| rgba(e.placeholder.color_rgba)))
@@ -136,11 +179,37 @@ struct Clip {
 
 #[derive(Component)]
 pub(super) struct Playback {
-    slot: u8,
+    pub(super) slot: u8,
     clips: Vec<Clip>,
     /// `(hips_entity, rest_up_coord, z_is_up)`: Meshy Hips are Y-up in local space;
     /// Tripo3D Mixamo Hips live under a rotated Root node so local +Z is world +Y.
     hips: Option<(Entity, f32, bool)>,
+}
+
+#[cfg(test)]
+impl ClipBundles {
+    pub(super) fn for_test() -> Self {
+        Self(vec![("clips.glb".into(), Handle::default())])
+    }
+}
+
+#[cfg(test)]
+impl Playback {
+    pub(super) fn for_test(
+        slot: u8,
+        clips: impl IntoIterator<Item = (&'static str, Handle<AnimationClip>, AnimationNodeIndex)>,
+    ) -> Self {
+        let clips = clips
+            .into_iter()
+            .map(|(name, handle, node)| Clip {
+                source: String::new(),
+                name: name.into(),
+                handle,
+                node,
+            })
+            .collect();
+        Self { slot, clips, hips: None }
+    }
 }
 
 #[derive(Component)]
@@ -223,10 +292,10 @@ pub(super) fn sample(
     latest: Res<LatestRenderSnapshot>,
     manifest: Res<MeshyManifestResource>,
     clips: Res<Assets<AnimationClip>>,
-    mut players: Query<(&Playback, &mut AnimationPlayer)>,
+    mut players: Query<(&Playback, &mut AnimationPlayer, Option<&motion::Motion>)>,
 ) {
     let Some(s) = &latest.0 else { return };
-    for (playback, mut player) in &mut players {
+    for (playback, mut player, motion) in &mut players {
         let Some(f) = s.fighters.iter().find(|f| f.slot == playback.slot) else {
             continue;
         };
@@ -247,9 +316,21 @@ pub(super) fn sample(
         let Some(asset) = clips.get(&clip.handle) else {
             continue;
         };
-        // A KO holds the authored final pose even as the round clock runs.
-        let tick = if f.pose_key == "ko_0" { 0 } else { f.pose_tick };
-        let time = sample_clip_time_secs(tick, mapping, asset.duration());
+        // The timing tables describe the mapped clip, not a stand-in for one still loading.
+        let synced = motion
+            .filter(|_| clip.name == mapping.clip_name)
+            .and_then(|m| motion::clip_fraction(&clip.name, &f.motion, m.ticks));
+        let time = if let Some(fraction) = synced {
+            fraction * asset.duration()
+        } else {
+            let tick = match motion {
+                // A KO holds the authored final pose even as the round clock runs.
+                _ if f.pose_key == "ko_0" => 0,
+                Some(m) if f.motion.phase.is_final() => m.ticks as i32,
+                _ => f.pose_tick,
+            };
+            sample_clip_time_secs(tick, mapping, asset.duration())
+        };
         if !player.is_playing_animation(clip.node) {
             player.stop_all();
             if let Some((hips, rest_y, z_up)) = playback.hips {

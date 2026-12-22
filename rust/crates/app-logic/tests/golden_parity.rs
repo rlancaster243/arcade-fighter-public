@@ -9,29 +9,37 @@ use fight_core::{
     FighterLoader, Fixed, InputFrame, MatchRules, PlayerSlot, ReplayRunner, RosterMatchConfig,
     RosterMatchDriver, RosterSimReport,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
+// Field order matches expected-hashes.json, so regenerating it only changes the hashes.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExpectedHashesCatalog {
     schema_version: i32,
+    catalog_fighters: Vec<String>,
     scenarios: Vec<Scenario>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Scenario {
     id: String,
     kind: String,
     stage_id: String,
     fighters: Vec<String>,
-    tick_hashes: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     replay_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     match_seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tick_limit: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     p1_difficulty: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     p2_difficulty: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     script_seed: Option<u64>,
+    tick_hashes: Vec<u64>,
 }
 
 struct KitScript {
@@ -400,14 +408,34 @@ fn run_scenario(scenario: &Scenario, repo_root: &Path) -> Vec<u64> {
     }
 }
 
+const EXPECTED_HASHES: &str = "rust/crates/fight-core/tests/contracts/expected-hashes.json";
+
+fn load_catalog(repo_root: &Path) -> ExpectedHashesCatalog {
+    let data = fs::read(repo_root.join(EXPECTED_HASHES)).expect("read expected-hashes.json");
+    serde_json::from_slice(&data).expect("decode expected-hashes.json")
+}
+
+/// Rewrites the golden file after a deliberate rules or frame-data change:
+/// `cargo test -p app-logic --test golden_parity regenerate -- --ignored`
+#[test]
+#[ignore = "rewrites expected-hashes.json"]
+fn regenerate_golden_hashes() {
+    let repo_root = ContentPaths::repo_root();
+    let mut catalog = load_catalog(&repo_root);
+    for scenario in &mut catalog.scenarios {
+        let hashes = run_scenario(scenario, &repo_root);
+        assert_eq!(hashes, run_scenario(scenario, &repo_root), "{} is random", scenario.id);
+        scenario.tick_hashes = hashes;
+    }
+    let mut json = serde_json::to_string_pretty(&catalog).expect("encode");
+    json.push('\n');
+    fs::write(repo_root.join(EXPECTED_HASHES), json).expect("write expected-hashes.json");
+}
+
 #[test]
 fn golden_expected_hashes_all_2557_ticks_match_exact() {
     let repo_root = ContentPaths::repo_root();
-    let catalog_path =
-        repo_root.join("rust/crates/fight-core/tests/contracts/expected-hashes.json");
-    let data = fs::read(&catalog_path).expect("read expected-hashes.json");
-    let catalog: ExpectedHashesCatalog =
-        serde_json::from_slice(&data).expect("decode expected-hashes.json");
+    let catalog = load_catalog(&repo_root);
     assert_eq!(catalog.schema_version, 2);
     assert_eq!(catalog.scenarios.len(), 10);
 

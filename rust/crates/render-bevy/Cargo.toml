@@ -7,3 +7,7 @@ edition.workspace = true
 bevy.workspace = true
 render-api = { path = "../render-api" }
 assets-meshy = { path = "../assets-meshy" }
+
+[dev-dependencies]
+app-logic = { path = "../app-logic" }
+fight-core = { path = "../fight-core" }

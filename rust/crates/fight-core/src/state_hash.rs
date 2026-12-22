@@ -41,6 +41,11 @@ impl StateHash {
             bytes.push(u8::from(f.attack_contact));
             bytes.push(u8::from(f.strike_spent));
             Self::append_varint_i32(f.armor_remaining, &mut bytes);
+            Self::append_string(&f.buffered_move_id, &mut bytes);
+            Self::append_varint_i32(f.buffer_ticks, &mut bytes);
+            Self::append_varint_i32(f.momentum_x, &mut bytes);
+            Self::append_varint_i32(f.pushback_remaining, &mut bytes);
+            Self::append_varint_i32(f.combo_count, &mut bytes);
         }
         Self::append_varint_i32(snapshot.projectiles.len() as i32, &mut bytes);
         for p in &snapshot.projectiles {
@@ -54,6 +59,13 @@ impl StateHash {
             Self::append_varint_i32(p.lifetime_ticks, &mut bytes);
             bytes.push(u8::from(p.active));
             bytes.push(u8::from(p.hits_airborne));
+            Self::append_varint_i32(p.impact.hitstun, &mut bytes);
+            Self::append_varint_i32(p.impact.blockstun, &mut bytes);
+            Self::append_varint_i32(p.impact.pushback_hit, &mut bytes);
+            Self::append_varint_i32(p.impact.pushback_block, &mut bytes);
+            Self::append_varint_i32(p.impact.hitstop, &mut bytes);
+            Self::append_varint_i32(p.impact.meter_gain, &mut bytes);
+            Self::append_varint_i32(p.impact.strength as i32, &mut bytes);
         }
         let r = &snapshot.rules;
         Self::append_varint_i32(r.round_number, &mut bytes);

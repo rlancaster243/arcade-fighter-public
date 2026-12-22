@@ -34,6 +34,76 @@ pub enum FighterSkinId {
     Alternate,
 }
 
+/// What a fighter's body is doing, reduced to what animation needs to tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MotionPhase {
+    #[default]
+    Neutral,
+    WalkForward,
+    WalkBack,
+    DashForward,
+    DashBack,
+    Crouch,
+    JumpStartup,
+    Airborne,
+    Landing,
+    /// Any attack, from its first startup frame to its last recovery frame.
+    Strike,
+    /// A throw that has connected.
+    Throwing,
+    Thrown,
+    Hitstun,
+    BlockStand,
+    BlockCrouch,
+    Knockdown,
+    Getup,
+    Ko,
+    Win,
+}
+
+impl MotionPhase {
+    /// On the receiving end of a contact.
+    pub const fn is_struck(self) -> bool {
+        matches!(
+            self,
+            Self::Thrown
+                | Self::Hitstun
+                | Self::BlockStand
+                | Self::BlockCrouch
+                | Self::Knockdown
+                | Self::Ko
+        )
+    }
+
+    /// States that end a round. The simulation may stop on them, so its ticks cannot animate them.
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Ko | Self::Win)
+    }
+}
+
+/// Frame data and state timing for syncing animation with the simulation. Every tick count holds
+/// still during hitstop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MotionRenderState {
+    pub phase: MotionPhase,
+    /// Changes each time a new motion begins, even when the same move or reaction starts over.
+    pub serial: u32,
+    /// Ticks since the motion began. A strike's hitbox is live from `startup` for `active` ticks.
+    pub tick: i32,
+    /// Ticks left in the motion, or 0 when it has no fixed length. Strikes use their frame data.
+    pub remaining: i32,
+    /// Frame data of the current strike; all zero when the move is unknown.
+    pub startup: i32,
+    pub active: i32,
+    pub recovery: i32,
+    /// The current strike is a heavy normal or stronger.
+    pub heavy: bool,
+    /// Authored walk speed in Q8 px per tick while walking, otherwise 0.
+    pub walk_speed: i32,
+    /// Vertical speed in Q8 px per tick; positive is up.
+    pub rise_speed: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FighterRenderState {
     pub slot: u8,
@@ -60,6 +130,8 @@ pub struct FighterRenderState {
     pub meter: i32,
     pub meter_cap: i32,
     pub active_move_id: String,
+    #[serde(default)]
+    pub motion: MotionRenderState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -223,6 +223,21 @@ pub enum MoveInputKind {
     ThrowMove = 3,
 }
 
+/// How hard an attack hits. Orders the chain routes (a normal chains into any stronger normal, then
+/// into a special, then into a super) and scales hitstop.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum StrikeStrength {
+    #[default]
+    Light = 0,
+    Medium = 1,
+    Heavy = 2,
+    Special = 3,
+    Super = 4,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct MoveFrameBoxes {
     pub hit: Vec<Hitbox>,
@@ -293,6 +308,9 @@ pub struct MoveDef {
     pub whiffs_vs_airborne: bool,
     pub counter: Option<CounterWindow>,
     pub hits: Vec<MoveHit>,
+    pub strength: StrikeStrength,
+    /// The last hit of the move knocks down instead of causing hitstun.
+    pub knockdown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -319,6 +337,8 @@ pub enum FighterStateKind {
     BeingThrown = 17,
     Ko = 18,
     Win = 19,
+    DashForward = 20,
+    DashBack = 21,
 }
 
 impl FighterStateKind {
@@ -344,6 +364,8 @@ impl FighterStateKind {
             "beingThrown" => Some(Self::BeingThrown),
             "ko" => Some(Self::Ko),
             "win" => Some(Self::Win),
+            "dashForward" => Some(Self::DashForward),
+            "dashBack" => Some(Self::DashBack),
             _ => None,
         }
     }
@@ -409,6 +431,17 @@ pub struct FighterState {
     pub attack_contact: bool,
     pub strike_spent: bool,
     pub armor_remaining: i32,
+    /// Latest command waiting for a chance to come out: a move id or a dash command.
+    pub buffered_move_id: String,
+    /// Unfrozen ticks the buffered command stays live.
+    pub buffer_ticks: i32,
+    /// Ground speed in Q8 px/tick (world X) that friction is still wearing down. Walks and dashes
+    /// feed it; attacks inherit it, so a strike out of a run keeps moving.
+    pub momentum_x: i32,
+    /// Signed Q8 distance (world X) this fighter still has to slide from the last contact.
+    pub pushback_remaining: i32,
+    /// Attacks that have hit this fighter in the current combo.
+    pub combo_count: i32,
 }
 
 impl Default for FighterState {
@@ -427,8 +460,25 @@ impl Default for FighterState {
             attack_contact: false,
             strike_spent: false,
             armor_remaining: 0,
+            buffered_move_id: String::new(),
+            buffer_ticks: 0,
+            momentum_x: 0,
+            pushback_remaining: 0,
+            combo_count: 0,
         }
     }
+}
+
+/// Contact data a projectile carries from the move that fired it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ProjectileImpact {
+    pub hitstun: i32,
+    pub blockstun: i32,
+    pub pushback_hit: i32,
+    pub pushback_block: i32,
+    pub hitstop: i32,
+    pub meter_gain: i32,
+    pub strength: StrikeStrength,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -442,6 +492,7 @@ pub struct Projectile {
     pub lifetime_ticks: i32,
     pub active: bool,
     pub hits_airborne: bool,
+    pub impact: ProjectileImpact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
