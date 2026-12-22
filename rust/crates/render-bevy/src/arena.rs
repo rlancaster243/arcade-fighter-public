@@ -8,7 +8,19 @@ use render_api::CameraSnapshot;
 
 const DISTANCE: f32 = 7.;
 const HEIGHT: f32 = 216. / PIXELS_PER_METER;
-const ARENA_CENTER_X: f32 = VIEW_WIDTH / 2.;
+const ASPECT_RATIO: f32 = 384. / 216.;
+const ARENA_CENTER_X: f32 = 0.;
+
+/// Top fraction of the viewport reserved for the HUD (health/super bars, timer, stage label).
+pub(super) const HUD_TOP_FRACTION: f32 = 0.21;
+/// Minimum world-meter margin below the floor (y = 0) so grounded feet and shadows stay visible.
+const FLOOR_BOTTOM_MARGIN: f32 = 0.45;
+/// Horizontal breathing room (meters) outside each fighter's center to prevent viewport edge clipping.
+pub(super) const HORIZONTAL_EDGE_MARGIN: f32 = 0.90;
+/// Extra vertical clearance (meters) above model height for hoods, helmets, and weapons.
+const HEAD_CLEARANCE_M: f32 = 0.20;
+/// Maximum camera pull-back distance when framing wide separation or high jumps.
+const MAX_DISTANCE: f32 = 10.5;
 
 // Curved HD panoramic backdrop geometry: exact 16:9 aspect ratio with gentle concave wrap.
 // y = 0 sits at ~37% up from the image bottom so painted foreground floors are occluded
@@ -41,6 +53,66 @@ fn camera_position(c: CameraSnapshot) -> Vec3 {
         + Vec3::Z * DISTANCE
 }
 
+/// Computes the framed 3D camera position from the snapshot so:
+/// 1. High jumps for all fighters stay cleanly below the top HUD bar, while keeping the floor visible.
+/// 2. Cornered or widely separated fighters on all 4 stages (including wider stage4) never clip off-screen.
+pub(super) fn framed_camera_position(s: &RenderSnapshot, manifest: &MeshyManifest) -> Vec3 {
+    let base = camera_position(s.camera);
+    if s.fighters.is_empty() {
+        return base;
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_head_y = 0.0f32;
+
+    for f in &s.fighters {
+        let p = world(f.scene_x, f.scene_y);
+        let entry = manifest.fighter(&f.fighter_id);
+        let model_h = entry.map_or(1.85, |e| e.model_height_m);
+        let feet_off = entry.map_or(0.0, |e| e.feet_offset_y);
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        max_head_y = max_head_y.max(p.y + feet_off + model_h + HEAD_CLEARANCE_M);
+    }
+
+    let req_left = min_x - HORIZONTAL_EDGE_MARGIN;
+    let req_right = max_x + HORIZONTAL_EDGE_MARGIN;
+    let req_half_w = (req_right - req_left) * 0.5;
+
+    let base_half_h = HEIGHT * 0.5;
+    let hud_scale = 1.0 - 2.0 * HUD_TOP_FRACTION; // top safe Y = cam_y + hud_scale * half_h
+
+    let min_half_h_for_x = req_half_w / ASPECT_RATIO;
+    let min_half_h_for_y = (max_head_y + FLOOR_BOTTOM_MARGIN) / (1.0 + hud_scale);
+    let desired_half_h = base_half_h.max(min_half_h_for_x).max(min_half_h_for_y);
+
+    let cam_z = (DISTANCE * (desired_half_h / base_half_h)).clamp(DISTANCE, MAX_DISTANCE);
+    let half_h = base_half_h * (cam_z / DISTANCE);
+    let half_w = half_h * ASPECT_RATIO;
+
+    let shake_dx = -s.camera.shake_x / PIXELS_PER_METER;
+    let shake_dy = -s.camera.shake_y / PIXELS_PER_METER;
+    let unshaken_x = base.x - shake_dx;
+    let unshaken_y = base.y - shake_dy;
+
+    let min_cam_x = req_right - half_w;
+    let max_cam_x = req_left + half_w;
+    let cam_x = if min_cam_x <= max_cam_x {
+        unshaken_x.clamp(min_cam_x, max_cam_x)
+    } else {
+        (req_left + req_right) * 0.5
+    };
+
+    let min_y_for_hud = max_head_y - hud_scale * half_h;
+    let max_y_for_floor = half_h - FLOOR_BOTTOM_MARGIN;
+    let cam_y = unshaken_y
+        .max(min_y_for_hud)
+        .min(max_y_for_floor.max(min_y_for_hud));
+
+    Vec3::new(cam_x + shake_dx, cam_y + shake_dy, cam_z)
+}
+
 pub(super) fn camera(mut commands: Commands) {
     commands.spawn((
         FightCamera,
@@ -63,6 +135,7 @@ pub(super) fn camera(mut commands: Commands) {
 
 pub(super) fn track(
     latest: Res<LatestRenderSnapshot>,
+    manifest: Res<MeshyManifestResource>,
     mut cameras: Query<(&mut Transform, &mut Camera, &mut DistanceFog), With<FightCamera>>,
     mut backdrops: Query<(&mut Transform, &StageBackdrop), Without<FightCamera>>,
 ) {
@@ -75,7 +148,7 @@ pub(super) fn track(
         "stage4" => Color::srgb(0.32, 0.20, 0.11),
         _ => Color::srgb(0.14, 0.20, 0.28),
     };
-    let cam_pos = camera_position(s.camera);
+    let cam_pos = framed_camera_position(s, &manifest.0);
     for (mut t, mut camera, mut fog) in &mut cameras {
         t.translation = cam_pos;
         camera.clear_color = horizon.into();

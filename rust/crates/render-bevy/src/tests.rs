@@ -385,3 +385,65 @@ fn tripo_z_up_hips_strip_horizontal_xy_and_preserve_rest_z() {
     assert_eq!(t.y, 0.0);
     assert!((t.z - 0.55).abs() < 1e-5);
 }
+
+#[test]
+fn framed_camera_keeps_apex_jumps_below_hud_for_all_fighters() {
+    let manifest = MeshyManifest::placeholder_default();
+    let mut s = snapshot();
+    // Maximum jump apex in fight-core (v0=-14, g=1 -> 105 px above floor y=32).
+    s.fighters[0].fighter_id = "bruno".into();
+    s.fighters[0].scene_x = 140;
+    s.fighters[0].scene_y = 137;
+    s.fighters[1].fighter_id = "vance".into();
+    s.fighters[1].scene_x = 240;
+    s.fighters[1].scene_y = 32;
+
+    let cam = arena::framed_camera_position(&s, &manifest);
+    let half_h = (216. / PIXELS_PER_METER * 0.5) * (cam.z / 7.0);
+    let hud_bottom_y = cam.y + (1.0 - 2.0 * arena::HUD_TOP_FRACTION) * half_h;
+    let bruno_head_y = world(140, 137).y + 1.90;
+    assert!(
+        bruno_head_y <= hud_bottom_y,
+        "apex head {bruno_head_y} clipped above HUD bottom {hud_bottom_y} (cam={cam:?})"
+    );
+    // Grounded opponent feet (y=0) must remain inside the bottom of the viewport.
+    let floor_bottom_y = cam.y - half_h;
+    assert!(
+        floor_bottom_y <= -0.35,
+        "grounded feet lost at bottom edge (floor_bottom_y={floor_bottom_y}, cam={cam:?})"
+    );
+}
+
+#[test]
+fn framed_camera_keeps_cornered_and_wide_stage4_fighters_in_viewport() {
+    let manifest = MeshyManifest::placeholder_default();
+    let mut s = snapshot();
+    s.stage_id = "stage4".into();
+
+    // Case 1: Sister Ilse cornered at stage4 far-left wall (scene_x = -4).
+    s.fighters[0].fighter_id = "ilse".into();
+    s.fighters[0].scene_x = -4;
+    s.fighters[0].scene_y = 32;
+    s.fighters[1].fighter_id = "rook".into();
+    s.fighters[1].scene_x = 70;
+    s.fighters[1].scene_y = 32;
+
+    let cam = arena::framed_camera_position(&s, &manifest);
+    let half_h = (216. / PIXELS_PER_METER * 0.5) * (cam.z / 7.0);
+    let half_w = half_h * (384. / 216.);
+    let ilse_x = world(-4, 32).x;
+    assert!(
+        ilse_x - arena::HORIZONTAL_EDGE_MARGIN >= cam.x - half_w - 1e-4,
+        "ilse clipped left edge: ilse_x={ilse_x}, left_edge={}, cam={cam:?}",
+        cam.x - half_w
+    );
+
+    // Case 2: Both fighters at extreme opposite corners of stage4 (-4 and 388).
+    s.fighters[1].scene_x = 388;
+    let cam_wide = arena::framed_camera_position(&s, &manifest);
+    let half_h_w = (216. / PIXELS_PER_METER * 0.5) * (cam_wide.z / 7.0);
+    let half_w_w = half_h_w * (384. / 216.);
+    let rook_x = world(388, 32).x;
+    assert!(ilse_x - arena::HORIZONTAL_EDGE_MARGIN >= cam_wide.x - half_w_w - 1e-4);
+    assert!(rook_x + arena::HORIZONTAL_EDGE_MARGIN <= cam_wide.x + half_w_w + 1e-4);
+}

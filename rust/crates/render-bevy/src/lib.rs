@@ -72,7 +72,6 @@ impl Plugin for ArcadeRenderPlugin {
 }
 
 const PIXELS_PER_METER: f32 = 48.;
-const VIEW_WIDTH: f32 = 384. / PIXELS_PER_METER;
 
 fn world(x: i32, y: i32) -> Vec3 {
     Vec3::new(x as f32 - 192., y as f32 - 32., 0.) / PIXELS_PER_METER

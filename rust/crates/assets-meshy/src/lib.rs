@@ -711,7 +711,9 @@ fn build_tripo_clip_map(
     insert_slot(&mut map, "idle", &["idle", "idle_0", "idle_1", "win", "win_0"], true, 1.0, 0.0);
     insert_slot(&mut map, "walk", &["walk", "walk_0", "walk_back"], true, 1.15, 0.0);
     insert_slot(&mut map, "idle", &["crouch", "crouch_0", "block", "block_0", "block_1"], true, 0.75, 0.0);
-    insert_slot(&mut map, "jump", &["jump", "jump_0", "jump_1", "jump_2", "jump_3"], false, 1.1, 0.0);
+    // Tripo3D `preset:biped:jump` (2.23s) has a near-straight standing frame near t=0.30s;
+    // its dynamic tucked jump arc spans t=1.00..1.45s (45%..65%), peaking with 56-82deg knee tuck at 55%.
+    insert_slot(&mut map, "jump", &["jump", "jump_0", "jump_1", "jump_2", "jump_3"], false, 1.0, 0.45);
     insert_slot(&mut map, "jump", &["land_0"], false, 1.0, 0.72);
     insert_slot(&mut map, "hit", &["hit", "hit_0", "hit_1", "thrown_0"], false, 1.25, 0.0);
     insert_slot(&mut map, "ko", &["down_0", "down_1"], false, 1.15, 0.0);
