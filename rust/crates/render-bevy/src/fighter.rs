@@ -157,12 +157,12 @@ pub(super) fn bind(
     manifest: Res<MeshyManifestResource>,
     gltfs: Res<Assets<Gltf>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
-    rigs: Query<(Entity, &Fighter, &Bundles)>,
+    mut rigs: Query<(Entity, &Fighter, &mut Bundles)>,
     children: Query<&Children>,
     bones: Query<(&Name, &Transform)>,
-    players: Query<(), With<AnimationPlayer>>,
+    mut players: Query<(Option<&mut Playback>, Option<&AnimationGraphHandle>), With<AnimationPlayer>>,
 ) {
-    for (entity, rig, bundles) in &rigs {
+    for (entity, rig, mut bundles) in &mut rigs {
         let Some(player) = children
             .iter_descendants(entity)
             .find(|id| players.contains(*id))
@@ -172,49 +172,89 @@ pub(super) fn bind(
         let Some(entry) = manifest.0.fighter(&rig.id) else {
             continue;
         };
-        // Don't publish a partial graph while the second bundle is still loading.
-        if bundles.0.iter().any(|(_, h)| !gltfs.contains(h)) {
+        // Bind each animation bundle as soon as it loads so fighters animate immediately
+        // from anim_bundle1 (idle/walk/jump/light/heavy) instead of freezing in bind pose
+        // while secondary bundles finish downloading.
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        for item in bundles.0.drain(..) {
+            if gltfs.contains(&item.1) {
+                ready.push(item);
+            } else {
+                pending.push(item);
+            }
+        }
+        bundles.0 = pending;
+        if ready.is_empty() {
             continue;
         }
-        // Capture the local bind pose before the animation graph writes to it.
-        let hips = children.iter_descendants(entity).find_map(|id| {
-            let (name, transform) = bones.get(id).ok()?;
-            if name.as_str() != entry.root_motion.root_bone {
-                return None;
+
+        let Ok((existing_playback, existing_graph)) = players.get_mut(player) else {
+            continue;
+        };
+
+        if let (Some(mut playback), Some(graph_handle)) = (existing_playback, existing_graph) {
+            if let Some(mut graph) = graphs.get_mut(&graph_handle.0) {
+                let root = graph.root;
+                for (path, handle) in &ready {
+                    let Some(gltf) = gltfs.get(handle) else {
+                        continue;
+                    };
+                    for (name, clip) in &gltf.named_animations {
+                        let node = graph.add_clip(clip.clone(), 1., root);
+                        playback.clips.push(Clip {
+                            source: path.clone(),
+                            name: name.to_string(),
+                            handle: clip.clone(),
+                            node,
+                        });
+                    }
+                }
             }
-            let z_up = transform.translation.z.abs() > transform.translation.y.abs();
-            let rest_up = if z_up {
-                transform.translation.z
-            } else {
-                transform.translation.y
-            };
-            Some((id, rest_up, z_up))
-        });
-        let mut graph = AnimationGraph::new();
-        let mut clips = Vec::new();
-        for (path, handle) in &bundles.0 {
-            let Some(gltf) = gltfs.get(handle) else {
-                continue;
-            };
-            for (name, clip) in &gltf.named_animations {
-                let node = graph.add_clip(clip.clone(), 1., graph.root);
-                clips.push(Clip {
-                    source: path.clone(),
-                    name: name.to_string(),
-                    handle: clip.clone(),
-                    node,
-                });
+        } else {
+            // Capture the local bind pose before the animation graph writes to it.
+            let hips = children.iter_descendants(entity).find_map(|id| {
+                let (name, transform) = bones.get(id).ok()?;
+                if name.as_str() != entry.root_motion.root_bone {
+                    return None;
+                }
+                let z_up = transform.translation.z.abs() > transform.translation.y.abs();
+                let rest_up = if z_up {
+                    transform.translation.z
+                } else {
+                    transform.translation.y
+                };
+                Some((id, rest_up, z_up))
+            });
+            let mut graph = AnimationGraph::new();
+            let mut clips = Vec::new();
+            for (path, handle) in &ready {
+                let Some(gltf) = gltfs.get(handle) else {
+                    continue;
+                };
+                for (name, clip) in &gltf.named_animations {
+                    let node = graph.add_clip(clip.clone(), 1., graph.root);
+                    clips.push(Clip {
+                        source: path.clone(),
+                        name: name.to_string(),
+                        handle: clip.clone(),
+                        node,
+                    });
+                }
             }
+            commands.entity(player).insert((
+                AnimationGraphHandle(graphs.add(graph)),
+                Playback {
+                    slot: rig.slot,
+                    clips,
+                    hips,
+                },
+            ));
         }
-        commands.entity(player).insert((
-            AnimationGraphHandle(graphs.add(graph)),
-            Playback {
-                slot: rig.slot,
-                clips,
-                hips,
-            },
-        ));
-        commands.entity(entity).remove::<Bundles>();
+
+        if bundles.0.is_empty() {
+            commands.entity(entity).remove::<Bundles>();
+        }
     }
 }
 
@@ -241,6 +281,12 @@ pub(super) fn sample(
             .iter()
             .filter(|c| c.name == mapping.clip_name)
             .max_by_key(|c| Some(&c.source) == mapping.source_glb.as_ref())
+            .or_else(|| {
+                // While secondary bundles (hit/special/ko) are still loading, fall back to a
+                // loaded base pose (jump when airborne, otherwise idle) rather than bind pose.
+                let fallback_name = if f.scene_y > 32 { "jump" } else { "idle" };
+                playback.clips.iter().find(|c| c.name == fallback_name)
+            })
         else {
             continue;
         };
