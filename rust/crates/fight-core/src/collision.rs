@@ -291,7 +291,7 @@ impl CollisionResolver {
         };
         match move_def.guard_level {
             GuardLevel::High => stance == GuardStance::Standing,
-            GuardLevel::Mid => true,
+            GuardLevel::Mid => !move_def.overhead || stance == GuardStance::Standing,
             GuardLevel::Low => stance == GuardStance::Crouching,
             GuardLevel::ThrowAttack => false,
         }

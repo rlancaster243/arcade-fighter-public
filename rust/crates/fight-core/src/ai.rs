@@ -10,7 +10,7 @@ use crate::contracts::{
     InputFrame, MatchRules, PlayerSlot, SeededRNG,
 };
 use crate::data::{ContentPaths, FighterLoader, MoveJSON, StageBoundsLoader};
-use crate::fighter::FighterStepper;
+use crate::fighter::{FighterStateMachine, FighterStepper};
 use crate::input::{MotionParser, MotionPattern, MoveCommand, MoveCommandTable};
 use crate::match_rules::{MatchDirector, MatchMoveMetadataResolver};
 use crate::simulation::{Simulation, SimulationBootstrap};
@@ -441,6 +441,8 @@ pub enum RosterMatchError {
     LoadFailed(String),
     #[error("{0}")]
     CommandFailed(String),
+    #[error("invalid state at seed {seed}: {detail}")]
+    InvariantViolated { seed: u64, detail: String },
 }
 
 pub struct RosterCommandTable;
@@ -658,12 +660,84 @@ struct LoadedStack {
     play_right_px: i32,
 }
 
+/// Per-tick sanity checks for a roster match. Read-only: running them never changes a simulation.
+pub struct SnapshotInvariants;
+
+impl SnapshotInvariants {
+    /// Pushbox separation and pushback run after the stage clamp, so a fighter's anchor may sit
+    /// past a wall for one tick. Anything further out than this is a runaway position.
+    pub const STAGE_SLACK_PX: i32 = 160;
+    pub const MAX_ALTITUDE_PX: i32 = 400;
+
+    pub fn check(
+        snapshot: &GameSnapshot,
+        defs: [&FighterDef; 2],
+        play_left_px: i32,
+        play_right_px: i32,
+    ) -> Result<(), String> {
+        let tick = snapshot.tick;
+        if snapshot.fighters.len() != 2 {
+            return Err(format!("tick {tick}: {} fighters", snapshot.fighters.len()));
+        }
+        let min_x = (play_left_px - Self::STAGE_SLACK_PX) * Fixed::SCALE;
+        let max_x = (play_right_px + Self::STAGE_SLACK_PX) * Fixed::SCALE;
+        for (f, def) in snapshot.fighters.iter().zip(defs) {
+            let fail = |what: String| Err(format!("tick {tick}: {} {what}", def.id));
+            if !(min_x..=max_x).contains(&f.position.x.raw) {
+                return fail(format!("x out of bounds: {}", f.position.x.raw));
+            }
+            if !(-Self::MAX_ALTITUDE_PX * Fixed::SCALE..=0).contains(&f.position.y.raw) {
+                return fail(format!("y out of bounds: {}", f.position.y.raw));
+            }
+            if f.health > def.health {
+                return fail(format!("health {} above cap {}", f.health, def.health));
+            }
+            if !(0..=MatchRules::METER_CAP).contains(&f.meter) {
+                return fail(format!("meter out of range: {}", f.meter));
+            }
+            if f.armor_remaining < 0 || f.state_tick < 0 {
+                return fail("negative armor or state tick".to_string());
+            }
+            if FighterStateMachine::is_attack_state(f.kind)
+                && !def.moves.iter().any(|m| m.id == f.active_move_id)
+            {
+                return fail(format!("attacking with unknown move '{}'", f.active_move_id));
+            }
+        }
+        if let Some(p) = snapshot
+            .projectiles
+            .iter()
+            .find(|p| p.active && p.lifetime_ticks <= 0)
+        {
+            return Err(format!("tick {tick}: expired projectile {} still active", p.id));
+        }
+        Ok(())
+    }
+}
+
 pub struct RosterMatchDriver;
 
 impl RosterMatchDriver {
     pub fn run(
         config: &RosterMatchConfig,
         repo_root: &Path,
+    ) -> Result<RosterSimReport, RosterMatchError> {
+        Self::run_inner(config, repo_root, false)
+    }
+
+    /// Same matches and report as [`Self::run`], but fails on the first tick that breaks a
+    /// [`SnapshotInvariants`] rule.
+    pub fn run_checked(
+        config: &RosterMatchConfig,
+        repo_root: &Path,
+    ) -> Result<RosterSimReport, RosterMatchError> {
+        Self::run_inner(config, repo_root, true)
+    }
+
+    fn run_inner(
+        config: &RosterMatchConfig,
+        repo_root: &Path,
+        checked: bool,
     ) -> Result<RosterSimReport, RosterMatchError> {
         if config.seed_end < config.seed_start {
             return Err(RosterMatchError::SeedRange(
@@ -679,7 +753,7 @@ impl RosterMatchDriver {
         let mut matches = Vec::with_capacity(count);
         let mut seed = config.seed_start;
         while seed <= config.seed_end {
-            matches.push(Self::run_one(seed, config, &loaded));
+            matches.push(Self::run_one(seed, config, &loaded, checked)?);
             if seed == u64::MAX {
                 break;
             }
@@ -745,7 +819,12 @@ impl RosterMatchDriver {
         snap
     }
 
-    fn run_one(seed: u64, config: &RosterMatchConfig, loaded: &LoadedStack) -> RosterSimMatch {
+    fn run_one(
+        seed: u64,
+        config: &RosterMatchConfig,
+        loaded: &LoadedStack,
+        checked: bool,
+    ) -> Result<RosterSimMatch, RosterMatchError> {
         let profile1 = DifficultyProfile::seeded(config.p1_difficulty, seed ^ 0x1111);
         let profile2 = DifficultyProfile::seeded(config.p2_difficulty, seed ^ 0x2222);
         let ai1 = CPUAIController::new(profile1);
@@ -767,6 +846,15 @@ impl RosterMatchDriver {
             ];
             snap.rng = rng;
             sim.step(&frames, &mut snap);
+            if checked {
+                SnapshotInvariants::check(
+                    &snap,
+                    [&loaded.p1, &loaded.p2],
+                    loaded.play_left_px,
+                    loaded.play_right_px,
+                )
+                .map_err(|detail| RosterMatchError::InvariantViolated { seed, detail })?;
+            }
             for event in &snap.events {
                 if event.kind == GameEventKind::ThrowHit {
                     match event.attacker {
@@ -782,7 +870,7 @@ impl RosterMatchDriver {
             PlayerSlot::P1 => "p1".to_string(),
             PlayerSlot::P2 => "p2".to_string(),
         });
-        RosterSimMatch {
+        Ok(RosterSimMatch {
             seed,
             ticks_simulated: ticks,
             final_state_hash: snap.state_hash(),
@@ -796,7 +884,7 @@ impl RosterMatchDriver {
             p2_throws,
             engagement_distance_raw_sum: distance_raw_sum,
             engagement_samples: distance_samples,
-        }
+        })
     }
 
     fn sample_distance(snap: &GameSnapshot, raw_sum: &mut i64, samples: &mut i32) {

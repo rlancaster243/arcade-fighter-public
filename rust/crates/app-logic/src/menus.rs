@@ -3,7 +3,7 @@ use std::path::Path;
 
 use fight_core::{
     Difficulty, FighterDef, GameEvent, GameSnapshot, MatchMoveMetadata, MatchMoveMetadataResolver,
-    MoveInputKind, MoveMetadataKey, PlayerSlot,
+    MoveInputKind, MoveMetadataKey, PlayerSlot, SHIPPED_FIGHTER_IDS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use crate::match_factory::MatchSimulationFactory;
 pub struct FighterRoster;
 
 impl FighterRoster {
-    pub const ENTRIES: [&'static str; 4] = ["kestrel", "bruno", "ilse", "rook"];
+    pub const ENTRIES: [&'static str; 8] = SHIPPED_FIGHTER_IDS;
     pub const NON_SELECTABLE_CONTENT_IDS: [&'static str; 1] = ["greybox"];
 
     pub const fn count() -> usize {

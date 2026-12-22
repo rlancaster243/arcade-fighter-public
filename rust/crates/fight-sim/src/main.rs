@@ -1,3 +1,5 @@
+mod matrix;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -5,8 +7,9 @@ use std::process;
 
 use fight_core::{
     AIMatchDriver, ContentPaths, Difficulty, FightSimBatchConfig, MatchRules, RosterMatchConfig,
-    RosterMatchDriver,
+    RosterMatchDriver, SHIPPED_FIGHTER_IDS,
 };
+use matrix::MatrixConfig;
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +25,11 @@ pub enum SimOptions {
     },
     Roster {
         config: RosterMatchConfig,
+        json_out: Option<PathBuf>,
+        quiet: bool,
+    },
+    Matrix {
+        config: MatrixConfig,
         json_out: Option<PathBuf>,
         quiet: bool,
     },
@@ -49,6 +57,8 @@ pub fn parse_arguments(args: &[String]) -> Option<SimOptions> {
     let mut tick_limit: i32 = RosterMatchConfig::DEFAULT_TICK_LIMIT;
     let mut json_out: Option<PathBuf> = None;
     let mut quiet = false;
+    let mut roster_matrix = false;
+    let mut fighters: Option<Vec<String>> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -101,6 +111,13 @@ pub fn parse_arguments(args: &[String]) -> Option<SimOptions> {
                 i += 1;
                 json_out = Some(PathBuf::from(args.get(i)?));
             }
+            "--roster-matrix" => {
+                roster_matrix = true;
+            }
+            "--fighters" => {
+                i += 1;
+                fighters = Some(args.get(i)?.split(',').map(str::to_string).collect());
+            }
             "--quiet" => {
                 quiet = true;
             }
@@ -108,6 +125,29 @@ pub fn parse_arguments(args: &[String]) -> Option<SimOptions> {
             _ => return None,
         }
         i += 1;
+    }
+
+    if roster_matrix {
+        if p1_fighter.is_some() || p2_fighter.is_some() {
+            return None;
+        }
+        return Some(SimOptions::Matrix {
+            config: MatrixConfig {
+                fighters: fighters
+                    .unwrap_or_else(|| SHIPPED_FIGHTER_IDS.map(str::to_string).to_vec()),
+                stage_id: stage,
+                seed_start,
+                seed_end,
+                p1_difficulty: p1,
+                p2_difficulty: p2,
+                tick_limit,
+            },
+            json_out,
+            quiet,
+        });
+    }
+    if fighters.is_some() {
+        return None;
     }
 
     if p1_fighter.is_some() || p2_fighter.is_some() {
@@ -169,7 +209,7 @@ fn sort_value(val: serde_json::Value) -> serde_json::Value {
 
 fn print_usage() {
     eprintln!(
-        "fight-sim — headless seeded CPU-vs-CPU batch harness (sorted-key JSON report).\n\n         Greybox batch:\n           fight-sim [--seed N|0xN] [--batch N] [--ticks N] [--p1 easy|normal|hard] [--p2 easy|normal|hard] [--json-out path] [--quiet]\n\n         Shipped roster:\n           fight-sim --p1-fighter kestrel --p2-fighter bruno --seed-start 1 --seed-end 100 --p1 hard --p2 hard --stage stage1 [--tick-limit N] [--json-out path] [--quiet]"
+        "fight-sim — headless seeded CPU-vs-CPU batch harness (sorted-key JSON report).\n\n         Greybox batch:\n           fight-sim [--seed N|0xN] [--batch N] [--ticks N] [--p1 easy|normal|hard] [--p2 easy|normal|hard] [--json-out path] [--quiet]\n\n         Shipped roster:\n           fight-sim --p1-fighter kestrel --p2-fighter bruno --seed-start 1 --seed-end 100 --p1 hard --p2 hard --stage stage1 [--tick-limit N] [--json-out path] [--quiet]\n\n         Full roster matrix (every pair, both sides, win-rate table on stderr):\n           fight-sim --roster-matrix [--fighters a,b,c] --seed-start 1 --seed-end 20 --p1 hard --p2 hard [--stage stage1] [--tick-limit N] [--json-out path] [--quiet]"
     );
 }
 
@@ -216,6 +256,22 @@ fn main() {
                     process::exit(1);
                 }
             };
+            let json = to_sorted_json_pretty(&report).expect("serialize report");
+            (json, json_out, quiet)
+        }
+        SimOptions::Matrix {
+            config,
+            json_out,
+            quiet,
+        } => {
+            let report = match matrix::run(&config, &ContentPaths::repo_root()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("FightSim error: {e}");
+                    process::exit(1);
+                }
+            };
+            eprint!("{}", matrix::format_table(&report));
             let json = to_sorted_json_pretty(&report).expect("serialize report");
             (json, json_out, quiet)
         }
@@ -295,5 +351,63 @@ mod tests {
         let draws_pos = json.find("\"draws\"").unwrap();
         let schema_pos = json.find("\"schemaVersion\"").unwrap();
         assert!(config_pos < draws_pos && draws_pos < schema_pos);
+    }
+
+    fn parse(line: &str) -> Option<SimOptions> {
+        let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        parse_arguments(&args)
+    }
+
+    #[test]
+    fn roster_matrix_defaults_to_all_shipped_fighters() {
+        let Some(SimOptions::Matrix {
+            config,
+            json_out,
+            quiet,
+        }) = parse("--roster-matrix")
+        else {
+            panic!("expected matrix options");
+        };
+        assert_eq!(config.fighters, SHIPPED_FIGHTER_IDS);
+        assert_eq!(config.stage_id, "stage1");
+        assert_eq!(config.tick_limit, RosterMatchConfig::DEFAULT_TICK_LIMIT);
+        assert_eq!(json_out, None);
+        assert!(!quiet);
+    }
+
+    #[test]
+    fn roster_matrix_parses_every_option() {
+        assert_eq!(
+            parse(
+                "--roster-matrix --fighters solis,kuroi --seed-start 3 --seed-end 9 --p1 hard \
+                 --p2 easy --stage stage2 --tick-limit 500 --json-out out.json --quiet"
+            ),
+            Some(SimOptions::Matrix {
+                config: MatrixConfig {
+                    fighters: vec!["solis".into(), "kuroi".into()],
+                    stage_id: "stage2".into(),
+                    seed_start: 3,
+                    seed_end: 9,
+                    p1_difficulty: Difficulty::Hard,
+                    p2_difficulty: Difficulty::Easy,
+                    tick_limit: 500,
+                },
+                json_out: Some(PathBuf::from("out.json")),
+                quiet: true,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_matrix_flag_combinations() {
+        for line in [
+            "--fighters solis,kuroi",
+            "--roster-matrix --fighters",
+            "--roster-matrix --p1-fighter solis",
+            "--roster-matrix --p2-fighter solis",
+            "--p1-fighter solis --p2-fighter kuroi --fighters solis",
+        ] {
+            assert_eq!(parse(line), None, "{line}");
+        }
     }
 }

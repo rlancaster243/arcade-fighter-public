@@ -1,0 +1,375 @@
+//! Overhead guard rule and the class traits promised by the new fighters' `gamePlan` text.
+
+use fight_core::{
+    CollisionMatchContext, CollisionResolver, CollisionResolving, ContentPaths, FighterDef,
+    FighterLoadError, FighterLoader, FighterStateKind, Fixed, GameEventKind, GameSnapshot,
+    GuardLevel, MoveDef, MoveHit, MoveInputKind, SHIPPED_FIGHTER_IDS, SimulationBootstrap,
+};
+use serde_json::{Value, json};
+
+const NEW_FIGHTERS: [&str; 4] = ["solis", "vance", "vesper", "kuroi"];
+const CROUCH_GUARDS: [FighterStateKind; 2] =
+    [FighterStateKind::Crouch, FighterStateKind::BlockstunCrouch];
+const STAND_GUARDS: [FighterStateKind; 2] =
+    [FighterStateKind::WalkBack, FighterStateKind::BlockstunStand];
+
+fn load(id: &str) -> FighterDef {
+    FighterLoader::load_embedded_fighter(id).unwrap_or_else(|e| panic!("failed to load {id}: {e}"))
+}
+
+fn find<'a>(def: &'a FighterDef, id: &str) -> &'a MoveDef {
+    def.moves.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("{} has no {id}", def.id))
+}
+
+/// Active frame indices on which the move can connect.
+fn connecting_frames(m: &MoveDef) -> Vec<i32> {
+    if m.hits.is_empty() {
+        (0..m.active).collect()
+    } else {
+        m.hits.iter().map(|h| h.active_frame).collect()
+    }
+}
+
+/// P1 (`attacker`) is on active frame `frame` of `m`, 40 px from P2 (Kestrel) in state `kind`.
+fn attack_snapshot(
+    attacker: &FighterDef,
+    m: &MoveDef,
+    frame: i32,
+    kind: FighterStateKind,
+) -> (CollisionResolver, GameSnapshot) {
+    let defender = load("kestrel");
+    let mut snap = SimulationBootstrap::greybox_match(1);
+    snap.fighter_ids = vec![attacker.id.clone(), defender.id.clone()];
+    snap.fighters[0].position.x = Fixed::from_pixels(-20);
+    snap.fighters[1].position.x = Fixed::from_pixels(20);
+    snap.fighters[0].kind = FighterStateKind::AttackActive;
+    snap.fighters[0].active_move_id = m.id.clone();
+    snap.fighters[0].state_tick = m.startup + frame;
+    snap.fighters[1].kind = kind;
+    let context = CollisionMatchContext {
+        fighter_defs: vec![attacker.clone(), defender],
+        ..Default::default()
+    };
+    (CollisionResolver::new(context), snap)
+}
+
+/// What `m` does to a defender in `kind`: the event (None = whiff) and the defender's new state.
+fn strike(
+    attacker: &FighterDef,
+    m: &MoveDef,
+    frame: i32,
+    kind: FighterStateKind,
+) -> (Option<GameEventKind>, FighterStateKind) {
+    let (mut resolver, mut snap) = attack_snapshot(attacker, m, frame, kind);
+    resolver.resolve_hits(&mut snap);
+    (snap.events.first().map(|e| e.kind), snap.fighters[1].kind)
+}
+
+fn assert_overhead_behaviour(def: &FighterDef, m: &MoveDef) {
+    for frame in connecting_frames(m) {
+        for kind in CROUCH_GUARDS.into_iter().chain([FighterStateKind::Idle]) {
+            assert_eq!(
+                strike(def, m, frame, kind),
+                (Some(GameEventKind::Hit), FighterStateKind::Hitstun),
+                "{} frame {frame} vs {kind:?}",
+                m.id
+            );
+        }
+        for kind in STAND_GUARDS {
+            let (event, state) = strike(def, m, frame, kind);
+            assert!(
+                matches!(event, Some(GameEventKind::Block | GameEventKind::Chip)),
+                "{} frame {frame} vs {kind:?}: {event:?}",
+                m.id
+            );
+            assert_eq!(state, FighterStateKind::BlockstunStand);
+        }
+    }
+}
+
+/// `Crouch` is both "crouching" and "crouch blocking" here: holding down guards mids and lows.
+#[test]
+fn gloamfall_hits_crouchers_and_is_only_blocked_standing() {
+    let vesper = load("vesper");
+    for id in ["sp_gloamfall_lp", "sp_gloamfall_hp"] {
+        let m = find(&vesper, id);
+        assert_eq!((m.guard_level, m.overhead), (GuardLevel::Mid, true), "{id}");
+        assert_overhead_behaviour(&vesper, m);
+    }
+}
+
+#[test]
+fn every_hit_of_a_multi_hit_overhead_follows_the_overhead_rule() {
+    let mut vesper = load("vesper");
+    let index = vesper.moves.iter().position(|m| m.id == "sp_gloamfall_lp").unwrap();
+    vesper.moves[index].hits = [0, 2]
+        .map(|active_frame| MoveHit {
+            active_frame,
+            damage: 40,
+            hitstun: 12,
+            blockstun: 8,
+            hitstop: 4,
+        })
+        .to_vec();
+    let m = vesper.moves[index].clone();
+    assert_overhead_behaviour(&vesper, &m);
+}
+
+#[test]
+fn only_gloamfall_is_an_overhead() {
+    for id in SHIPPED_FIGHTER_IDS.into_iter().chain(["greybox"]) {
+        let def = load(id);
+        let overheads: Vec<_> =
+            def.moves.iter().filter(|m| m.overhead).map(|m| m.id.as_str()).collect();
+        let expected: &[&str] =
+            if id == "vesper" { &["sp_gloamfall_lp", "sp_gloamfall_hp"] } else { &[] };
+        assert_eq!(overheads, expected, "{id}");
+    }
+}
+
+/// Pins the guard table for every non-overhead strike, so `overhead` cannot leak into it.
+#[test]
+fn high_mid_and_low_guard_rules_are_unchanged() {
+    let mut seen = [0; 3];
+    for id in SHIPPED_FIGHTER_IDS {
+        let def = load(id);
+        for m in &def.moves {
+            let strikes = m.guard_level != GuardLevel::ThrowAttack
+                && !m.overhead
+                && m.frames.hit.iter().any(|b| b.w > 0 && b.h > 0);
+            if !strikes {
+                continue;
+            }
+            let frame = connecting_frames(m)[0];
+            let blocked = |kind| {
+                matches!(
+                    strike(&def, m, frame, kind).0,
+                    Some(GameEventKind::Block | GameEventKind::Chip)
+                )
+            };
+            let result = |kind| strike(&def, m, frame, kind).0;
+            assert_eq!(result(FighterStateKind::Idle), Some(GameEventKind::Hit), "{}", m.id);
+            for kind in CROUCH_GUARDS {
+                match m.guard_level {
+                    GuardLevel::High => assert_eq!(result(kind), None, "{} {kind:?}", m.id),
+                    _ => assert!(blocked(kind), "{} {kind:?}", m.id),
+                }
+            }
+            for kind in STAND_GUARDS {
+                match m.guard_level {
+                    GuardLevel::Low => {
+                        assert_eq!(result(kind), Some(GameEventKind::Hit), "{} {kind:?}", m.id)
+                    }
+                    _ => assert!(blocked(kind), "{} {kind:?}", m.id),
+                }
+            }
+            seen[m.guard_level as usize] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 0), "high/mid/low coverage: {seen:?}");
+}
+
+fn fighter_json(id: &str) -> (Value, Vec<u8>) {
+    let dir = ContentPaths::fighter_directory(id, &ContentPaths::repo_root());
+    let fighter = std::fs::read(dir.join("fighter.json")).expect("fighter.json");
+    let sheet = std::fs::read(dir.join("sheet.json")).expect("sheet.json");
+    (serde_json::from_slice(&fighter).expect("json"), sheet)
+}
+
+#[test]
+fn loader_accepts_overhead_only_on_non_projectile_mids() {
+    let load_edited = |fighter: &str, move_id: &str, fields: Value| {
+        let (mut json, sheet) = fighter_json(fighter);
+        let moves = json["moves"].as_array_mut().unwrap();
+        let m = moves.iter_mut().find(|m| m["id"] == move_id).unwrap();
+        for (k, v) in fields.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        FighterLoader::load_fighter_from_slices(&serde_json::to_vec(&json).unwrap(), &sheet, None)
+    };
+    let id = "sp_gloamfall_lp";
+    for guard in ["high", "low", "throw"] {
+        assert_eq!(
+            load_edited("vesper", id, json!({ "guard": guard })),
+            Err(FighterLoadError::OverheadNonMid(id.to_string())),
+            "{guard}"
+        );
+        // `false` is the same as leaving the field out, so it is fine with any guard.
+        if guard != "throw" {
+            let ok = load_edited("vesper", id, json!({ "guard": guard, "overhead": false }));
+            assert!(!find(&ok.expect(guard), id).overhead);
+        }
+    }
+    assert_eq!(
+        load_edited("solis", "sp_sunflare_lp", json!({ "overhead": true })),
+        Err(FighterLoadError::OverheadProjectile("sp_sunflare_lp".to_string()))
+    );
+    assert!(matches!(
+        load_edited("vesper", id, json!({ "overhead": "yes" })),
+        Err(FighterLoadError::DecodeFailed(_))
+    ));
+}
+
+/// Altitude in Q8 (negative = up) on each tick of a move.
+fn altitudes(m: &MoveDef) -> Vec<i32> {
+    m.velocities
+        .iter()
+        .scan(0, |y, v| {
+            *y = (*y + v.y).min(0);
+            Some(*y)
+        })
+        .collect()
+}
+
+#[test]
+fn hopping_specials_clear_every_low_in_the_roster() {
+    let defs = SHIPPED_FIGHTER_IDS.map(load);
+    for (fighter, id) in [
+        ("vesper", "sp_gloamfall_lp"),
+        ("vesper", "sp_gloamfall_hp"),
+        ("vance", "sp_vault_lk"),
+        ("vance", "sp_vault_hk"),
+    ] {
+        let hopper = load(fighter);
+        let hop = find(&hopper, id);
+        let mut lows = 0;
+        for attacker in &defs {
+            for low in attacker.moves.iter().filter(|m| m.guard_level == GuardLevel::Low) {
+                lows += 1;
+                let frame = connecting_frames(low)[0];
+                let cleared = |tick: usize, y: i32| {
+                    let (mut resolver, mut snap) =
+                        attack_snapshot(attacker, low, frame, FighterStateKind::AttackStartup);
+                    resolver.context.fighter_defs[1] = hopper.clone();
+                    snap.fighter_ids[1] = hopper.id.clone();
+                    snap.fighters[1].active_move_id = hop.id.clone();
+                    snap.fighters[1].state_tick = tick as i32;
+                    snap.fighters[1].position.y = Fixed::new(y);
+                    resolver.resolve_hits(&mut snap);
+                    snap.events.is_empty()
+                };
+                assert!(!cleared(0, 0), "{} must hit {id} on the ground", low.id);
+                let ticks = altitudes(hop)
+                    .into_iter()
+                    .take(hop.startup as usize)
+                    .enumerate()
+                    .filter(|&(t, y)| cleared(t, y))
+                    .count();
+                assert!(ticks >= 3, "{id} clears {} for only {ticks} ticks", low.id);
+            }
+        }
+        assert!(lows >= 4, "expected Kestrel's and Vesper's lows, saw {lows}");
+    }
+}
+
+/// Average speed in Q8 px/tick over the whole move; positive is forward.
+fn average_speed(m: &MoveDef) -> i32 {
+    m.velocities.iter().map(|v| v.x).sum::<i32>() / (m.startup + m.active + m.recovery).max(1)
+}
+
+#[test]
+fn kuroi_is_the_fastest_and_frailest_fighter() {
+    let kuroi = load("kuroi");
+    let fwd = average_speed(find(&kuroi, "sp_ghostwire_lk"));
+    let back = average_speed(find(&kuroi, "sp_ghostwire_hk"));
+    for id in SHIPPED_FIGHTER_IDS.into_iter().filter(|id| *id != "kuroi") {
+        let other = load(id);
+        assert!(kuroi.walk_forward > other.walk_forward, "{id} walk forward");
+        assert!(kuroi.walk_back > other.walk_back, "{id} walk back");
+        assert!(kuroi.health < other.health, "{id} health");
+        // There is no universal dash command, so compare against every travelling move.
+        for m in &other.moves {
+            assert!(fwd > average_speed(m), "{id} {} outruns Ghostwire Dash", m.id);
+            assert!(back < average_speed(m), "{id} {} out-retreats Ghostwire Dash", m.id);
+        }
+    }
+}
+
+fn normal<'a>(def: &'a FighterDef, button: &str) -> &'a MoveDef {
+    let m = find(def, &def.moves.iter().find(|m| m.id.ends_with(&format!("norm_{button}"))).unwrap().id);
+    assert_eq!(m.input_kind, MoveInputKind::Normal);
+    m
+}
+
+/// Farthest hitbox edge from the fighter's own anchor, in px.
+fn hitbox_reach(m: &MoveDef) -> i32 {
+    m.frames.hit.iter().map(|b| b.x + b.w).max().unwrap_or(0)
+}
+
+/// Farthest point the move can hit, in Q8 px from where the attacker stood when it started.
+fn strike_range(m: &MoveDef) -> i32 {
+    connecting_frames(m)
+        .into_iter()
+        .map(|i| {
+            let travelled: i32 =
+                m.velocities.iter().take((m.startup + i + 1) as usize).map(|v| v.x).sum();
+            let b = m.frames.hit[i as usize];
+            travelled + (b.x + b.w) * Fixed::SCALE
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn vance_out_reaches_the_new_fighters_but_starts_slower_than_solis() {
+    let (vance, solis) = (load("vance"), load("solis"));
+    for id in ["solis", "vesper", "kuroi"] {
+        let other = load(id);
+        for button in ["lp", "hp", "hk"] {
+            let (v, o) = (normal(&vance, button), normal(&other, button));
+            assert!(hitbox_reach(v) > hitbox_reach(o), "{button} hitbox vs {id}");
+        }
+        assert!(hitbox_reach(normal(&vance, "lk")) >= hitbox_reach(normal(&other, "lk")), "{id}");
+    }
+    for button in ["lp", "hp", "lk", "hk"] {
+        assert!(normal(&vance, button).startup > normal(&solis, button).startup, "{button}");
+    }
+}
+
+/// The gamePlan claim: LP, HP and HK each strike from farther away than any other fighter's
+/// version of that button, and the two heavies beat every normal in the game.
+#[test]
+fn vance_punches_and_heavy_kick_out_range_the_roster() {
+    let vance = load("vance");
+    for id in SHIPPED_FIGHTER_IDS.into_iter().filter(|id| *id != "vance") {
+        let other = load(id);
+        for button in ["lp", "hp", "hk"] {
+            let (v, o) = (
+                strike_range(normal(&vance, button)),
+                strike_range(normal(&other, button)),
+            );
+            assert!(v > o, "{button}: vance {v} vs {id} {o}");
+            if button != "lp" {
+                for any in ["lp", "hp", "lk", "hk"] {
+                    assert!(v > strike_range(normal(&other, any)), "{button} vs {id} {any}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn new_fighters_have_their_designed_health() {
+    assert_eq!(NEW_FIGHTERS.map(|id| load(id).health), [1000, 1020, 920, 860]);
+}
+
+/// Header-level check (no image dependency): both costumes are RGBA PNGs covering every frame.
+#[test]
+fn shipped_sprite_sheets_are_rgba_pngs_that_cover_every_frame() {
+    for id in SHIPPED_FIGHTER_IDS {
+        let dir = ContentPaths::fighter_directory(id, &ContentPaths::repo_root());
+        let sheet: Value = serde_json::from_slice(&fighter_json(id).1).expect("sheet json");
+        let extent = |pos: &str, len: &str| {
+            let frames = sheet["frames"].as_array().unwrap();
+            frames.iter().map(|f| f[pos].as_u64().unwrap() + f[len].as_u64().unwrap()).max()
+        };
+        for name in [format!("{id}.png"), format!("{id}_alt.png")] {
+            let png = std::fs::read(dir.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(png.len() > 10_000, "{name} is only {} bytes", png.len());
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{name}");
+            let be = |at: usize| u64::from(u32::from_be_bytes(png[at..at + 4].try_into().unwrap()));
+            assert_eq!((png[24], png[25]), (8, 6), "{name} must be 8-bit RGBA");
+            assert!(Some(be(16)) >= extent("x", "w") && Some(be(20)) >= extent("y", "h"), "{name}");
+        }
+    }
+}
