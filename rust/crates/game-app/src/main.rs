@@ -6,8 +6,8 @@ mod ui;
 include!(concat!(env!("OUT_DIR"), "/embedded_meshy_manifest.rs"));
 
 use app_logic::{
-    ArcadeRunState, FXEventInbox, FighterDefinitionMap, FighterPick, MatchMode, MatchSetup,
-    MatchSimulationFactory, MenuReducer, MenuScreen, MenuShellState, MoveMetadataTable,
+    ArcadeRunState, FXEventInbox, FighterDefinitionMap, FighterPick, FighterRoster, MatchMode,
+    MatchSetup, MatchSimulationFactory, MenuReducer, MenuScreen, MenuShellState, MoveMetadataTable,
     RenderSnapshotBuilder,
 };
 use assets_meshy::MeshyManifest;
@@ -111,11 +111,22 @@ fn init_app_state(
     commands.insert_resource(bank);
 
     // Build an initial attract/background match so the 3D arena is immediately visible.
+    let p1_idx = config
+        .initial_p1
+        .as_deref()
+        .map(FighterRoster::index_of)
+        .unwrap_or(0);
+    let p2_idx = config
+        .initial_p2
+        .as_deref()
+        .map(FighterRoster::index_of)
+        .unwrap_or(1);
+    let stage_index = config.initial_stage.unwrap_or(0) % STAGE_IDS.len();
     let initial_setup = MatchSetup {
         mode: MatchMode::Arcade,
-        p1: FighterPick::from_index(0), // kestrel
-        p2: FighterPick::from_index(1), // bruno
-        stage_index: 0,
+        p1: FighterPick::from_index(p1_idx as isize),
+        p2: FighterPick::from_index(p2_idx as isize),
+        stage_index,
         arcade_run: Some(ArcadeRunState::new()),
         difficulty: Difficulty::Normal,
     };

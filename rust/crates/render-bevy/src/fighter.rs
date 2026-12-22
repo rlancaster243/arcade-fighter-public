@@ -138,7 +138,9 @@ struct Clip {
 pub(super) struct Playback {
     slot: u8,
     clips: Vec<Clip>,
-    hips: Option<(Entity, f32)>,
+    /// `(hips_entity, rest_up_coord, z_is_up)`: Meshy Hips are Y-up in local space;
+    /// Tripo3D Mixamo Hips live under a rotated Root node so local +Z is world +Y.
+    hips: Option<(Entity, f32, bool)>,
 }
 
 #[derive(Component)]
@@ -147,6 +149,7 @@ pub(super) struct StripMotion {
     pub(super) rest_y: f32,
     pub(super) strip_xz: bool,
     pub(super) jump_clip: bool,
+    pub(super) z_up: bool,
 }
 
 pub(super) fn bind(
@@ -176,7 +179,16 @@ pub(super) fn bind(
         // Capture the local bind pose before the animation graph writes to it.
         let hips = children.iter_descendants(entity).find_map(|id| {
             let (name, transform) = bones.get(id).ok()?;
-            (name.as_str() == entry.root_motion.root_bone).then_some((id, transform.translation.y))
+            if name.as_str() != entry.root_motion.root_bone {
+                return None;
+            }
+            let z_up = transform.translation.z.abs() > transform.translation.y.abs();
+            let rest_up = if z_up {
+                transform.translation.z
+            } else {
+                transform.translation.y
+            };
+            Some((id, rest_up, z_up))
         });
         let mut graph = AnimationGraph::new();
         let mut clips = Vec::new();
@@ -240,7 +252,7 @@ pub(super) fn sample(
         let time = sample_clip_time_secs(tick, mapping, asset.duration());
         if !player.is_playing_animation(clip.node) {
             player.stop_all();
-            if let Some((hips, rest_y)) = playback.hips {
+            if let Some((hips, rest_y, z_up)) = playback.hips {
                 let strip_xz = mapping.strip_hips_xz
                     && manifest
                         .0
@@ -250,7 +262,8 @@ pub(super) fn sample(
                     slot: playback.slot,
                     rest_y,
                     strip_xz,
-                    jump_clip: clip.name == "Regular_Jump",
+                    jump_clip: clip.name == "Regular_Jump" || clip.name == "jump",
+                    z_up,
                 });
             }
         }
@@ -265,15 +278,24 @@ pub(super) fn strip_motion(
     let Some(s) = &latest.0 else { return };
     for (motion, mut t) in &mut hips {
         if motion.strip_xz {
-            t.translation.x = 0.;
-            t.translation.z = 0.;
+            if motion.z_up {
+                t.translation.x = 0.;
+                t.translation.y = 0.;
+            } else {
+                t.translation.x = 0.;
+                t.translation.z = 0.;
+            }
         }
         let Some(f) = s.fighters.iter().find(|f| f.slot == motion.slot) else {
             continue;
         };
         // Placement already supplies elevation. Landing can reuse the jump clip's tail.
         if f.scene_y > 32 || (motion.jump_clip && !f.pose_key.starts_with("land")) {
-            t.translation.y = motion.rest_y;
+            if motion.z_up {
+                t.translation.z = motion.rest_y;
+            } else {
+                t.translation.y = motion.rest_y;
+            }
         }
     }
 }

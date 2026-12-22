@@ -51,8 +51,8 @@ pub(super) fn track(
         camera.clear_color = sky.into();
         fog.color = sky;
         fog.falloff = FogFalloff::Linear {
-            start: 9.,
-            end: 36.,
+            start: 18.,
+            end: 56.,
         };
     }
 }
@@ -166,13 +166,16 @@ pub(super) fn stage(
                 MeshMaterial3d(stone.clone()),
                 Transform::from_xyz(center, 0., -8.),
             ));
-            // Keep the front edge of the deep diorama behind all three prop layers.
+            // Keep the front edge of the deep diorama behind the 2D fighting plane.
+            let mut has_hd_backdrop = false;
             if let Some((e, model)) = entry.and_then(|e| Some((e, scene(&e.glb_path)?))) {
+                has_hd_backdrop = true;
                 let [w, h, d] = e.backdrop_bbox_m;
-                let scale = if w > 0. { 30. / w } else { 1. } * e.scale;
+                let scale = if w > 0. { 26. / w } else { 1. } * e.scale;
+                let front_z = if e.prop_glbs.is_empty() { -2.5 } else { -6. };
                 p.spawn((
                     model,
-                    Transform::from_xyz(center, h * scale * 0.5, -6. - d * scale * 0.5)
+                    Transform::from_xyz(center, h * scale * 0.5, front_z - d * scale * 0.5)
                         .with_scale(Vec3::splat(scale)),
                 ));
             } else {
@@ -233,7 +236,7 @@ pub(super) fn stage(
                             .with_scale(Vec3::splat(scale))
                             .with_rotation(Quat::from_rotation_y(prop.rotation_y_rad)),
                     ));
-                } else {
+                } else if !has_hd_backdrop {
                     for (y, size, mat) in [
                         (0.16, Vec3::new(0.85, 0.32, 0.85), &stone),
                         (height / 2., Vec3::new(0.35, height, 0.35), &stone),

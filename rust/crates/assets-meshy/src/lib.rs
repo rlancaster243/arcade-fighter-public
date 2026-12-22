@@ -11,6 +11,9 @@ pub const SIM_TICK_HZ: f32 = 60.0;
 /// Default Meshy asset root on the development box when no override is supplied.
 pub const DEFAULT_MESHY_ASSETS_DIR: &str = "/workspace/arcade-fighter-assets/meshy";
 
+/// Default Tripo3D asset root on the development box when no override is supplied.
+pub const DEFAULT_TRIPO3D_ASSETS_DIR: &str = "/workspace/arcade-fighter-assets/tripo3d/models";
+
 /// Environment variable overriding the Meshy asset directory.
 pub const ASSETS_DIR_ENV_VAR: &str = "ARCADE_FIGHTER_ASSETS_DIR";
 
@@ -595,6 +598,249 @@ pub fn pilot_combat_clip_map(source_glb: Option<&str>) -> BTreeMap<String, Anima
     map
 }
 
+
+// --- Raw schema matching Tripo3D apiv3 '/workspace/arcade-fighter-assets/tripo3d/models/manifest.json' ---
+
+#[derive(Debug, Deserialize)]
+struct RawTripoManifest {
+    schema: u32,
+    fighters: BTreeMap<String, RawTripoFighterEntry>,
+    stages: BTreeMap<String, RawTripoStageEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTripoFighterEntry {
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    rig_spec: String,
+    clip_preset_map: BTreeMap<String, String>,
+    files: BTreeMap<String, RawTripoFileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTripoStageEntry {
+    #[serde(default)]
+    display_name: String,
+    files: BTreeMap<String, RawTripoFileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTripoFileEntry {
+    path: String,
+    #[serde(default)]
+    animation_names: Vec<String>,
+}
+
+fn default_tripo_fighter_height_m(id: &str) -> f32 {
+    match id {
+        "kestrel" => 1.70,
+        "bruno" => 1.90,
+        "ilse" => 1.80,
+        "rook" => 1.85,
+        "solis" => 1.78,
+        "vance" => 1.88,
+        "vesper" => 1.68,
+        "kuroi" => 1.74,
+        _ => 1.75,
+    }
+}
+
+fn default_tripo_stage_bbox_m(id: &str) -> [f32; 3] {
+    match id {
+        "stage1" => [1.0, 0.318, 0.678],
+        "stage2" => [1.0, 0.476, 0.734],
+        _ => [1.0, 0.40, 0.70],
+    }
+}
+
+fn tripo_relative_path(raw_path: &str) -> String {
+    let normalized = raw_path.replace('\\', "/");
+    normalized
+        .strip_prefix(DEFAULT_TRIPO3D_ASSETS_DIR)
+        .unwrap_or(&normalized)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn build_tripo_clip_map(
+    clip_preset_map: &BTreeMap<String, String>,
+    clip_sources: &BTreeMap<String, String>,
+) -> BTreeMap<String, AnimationClipMapping> {
+    let mut map = BTreeMap::new();
+
+    let clip_for_slot = |slot: &str| -> Option<(String, Option<String>)> {
+        let preset = clip_preset_map.get(slot)?;
+        let clip_name = preset
+            .rsplit(':')
+            .next()
+            .unwrap_or(preset.as_str())
+            .to_string();
+        let src = clip_sources.get(&clip_name).cloned();
+        Some((clip_name, src))
+    };
+
+    let insert_slot = |map: &mut BTreeMap<String, AnimationClipMapping>,
+                       slot: &str,
+                       keys: &[&str],
+                       looping: bool,
+                       speed: f32,
+                       start_fraction: f32| {
+        if let Some((clip_name, src)) = clip_for_slot(slot) {
+            for &key in keys {
+                map.insert(
+                    key.to_string(),
+                    clip(
+                        &clip_name,
+                        src.as_deref(),
+                        looping,
+                        speed,
+                        None,
+                        start_fraction,
+                        true,
+                    ),
+                );
+            }
+        }
+    };
+
+    insert_slot(&mut map, "idle", &["idle", "idle_0", "idle_1", "win", "win_0"], true, 1.0, 0.0);
+    insert_slot(&mut map, "walk", &["walk", "walk_0", "walk_back"], true, 1.15, 0.0);
+    insert_slot(&mut map, "idle", &["crouch", "crouch_0", "block", "block_0", "block_1"], true, 0.75, 0.0);
+    insert_slot(&mut map, "jump", &["jump", "jump_0", "jump_1", "jump_2", "jump_3"], false, 1.1, 0.0);
+    insert_slot(&mut map, "jump", &["land_0"], false, 1.0, 0.72);
+    insert_slot(&mut map, "hit", &["hit", "hit_0", "hit_1", "thrown_0"], false, 1.25, 0.0);
+    insert_slot(&mut map, "ko", &["down_0", "down_1"], false, 1.15, 0.0);
+    insert_slot(&mut map, "ko", &["ko_0"], false, 1.0, 0.99);
+    insert_slot(&mut map, "idle", &["getup_0"], false, 1.2, 0.0);
+    insert_slot(&mut map, "light", &["attack_light_punch", "attack_light_kick"], false, 1.6, 0.0);
+    insert_slot(&mut map, "heavy", &["attack_heavy_punch", "attack_heavy_kick", "throw_0"], false, 1.35, 0.0);
+    insert_slot(&mut map, "special", &["attack_special", "attack_super"], false, 1.45, 0.0);
+
+    map
+}
+
+impl From<RawTripoManifest> for MeshyManifest {
+    fn from(raw: RawTripoManifest) -> Self {
+        let mut fighters: Vec<FighterAssetEntry> = raw
+            .fighters
+            .into_iter()
+            .map(|(id, rf)| {
+                let (color, alt_tint) = default_fighter_colors(&id);
+                let height_m = default_tripo_fighter_height_m(&id);
+                // Use anim_bundle1.glb as the primary scene GLB: it carries the identical
+                // rigged mesh + PBR materials + Mixamo skeleton AND animations so Bevy's
+                // glTF loader spawns an AnimationPlayer automatically without a redundant download.
+                let glb_path = rf
+                    .files
+                    .get("anim_bundle1.glb")
+                    .or_else(|| rf.files.get("rigged.glb"))
+                    .map(|f| tripo_relative_path(&f.path))
+                    .unwrap_or_else(|| format!("fighters/{id}/anim_bundle1.glb"));
+
+                let mut anim_glb_paths = Vec::new();
+                let mut clip_sources = BTreeMap::new();
+                for (_fname, file_entry) in &rf.files {
+                    if !file_entry.animation_names.is_empty() {
+                        let rel = tripo_relative_path(&file_entry.path);
+                        for anim_name in &file_entry.animation_names {
+                            clip_sources.insert(anim_name.clone(), rel.clone());
+                        }
+                        anim_glb_paths.push(rel);
+                    }
+                }
+                anim_glb_paths.sort();
+
+                let root_bone = if rf.rig_spec.eq_ignore_ascii_case("mixamo") {
+                    "mixamorig:Hips".to_string()
+                } else {
+                    "Hips".to_string()
+                };
+
+                FighterAssetEntry {
+                    fighter_id: id,
+                    display_name: rf.display_name,
+                    glb_path,
+                    anim_glb_paths,
+                    p1_textures: None,
+                    p2_textures: None,
+                    alt_material_tint: Some(alt_tint),
+                    // Tripo3D rigged.glb meshes are normalized to 1.0m height with feet at y = 0.0.
+                    scale: height_m,
+                    // Tripo3D rigged.glb characters already face +X in bind pose.
+                    facing_yaw_rad: 0.0,
+                    model_height_m: height_m,
+                    feet_offset_y: 0.0,
+                    root_motion: RootMotionConfig {
+                        strip_hips_xz: true,
+                        root_bone,
+                    },
+                    clip_map: build_tripo_clip_map(&rf.clip_preset_map, &clip_sources),
+                    placeholder: PlaceholderMeshDescriptor {
+                        half_extents: [0.42, (height_m * 0.5).max(0.5), 0.32],
+                        color_rgba: color,
+                    },
+                }
+            })
+            .collect();
+
+        if !fighters.iter().any(|f| f.fighter_id == "greybox") {
+            let (color, alt_tint) = default_fighter_colors("greybox");
+            fighters.push(FighterAssetEntry {
+                fighter_id: "greybox".to_string(),
+                display_name: "Greybox".to_string(),
+                glb_path: "greybox/greybox_rigged.glb".to_string(),
+                anim_glb_paths: Vec::new(),
+                p1_textures: None,
+                p2_textures: None,
+                alt_material_tint: Some(alt_tint),
+                scale: 1.0,
+                facing_yaw_rad: std::f32::consts::FRAC_PI_2,
+                model_height_m: 1.75,
+                feet_offset_y: 0.0,
+                root_motion: RootMotionConfig::default(),
+                clip_map: pilot_combat_clip_map(None),
+                placeholder: PlaceholderMeshDescriptor {
+                    half_extents: [0.42, 0.875, 0.32],
+                    color_rgba: color,
+                },
+            });
+        }
+
+        let stages: Vec<StageAssetEntry> = raw
+            .stages
+            .into_iter()
+            .map(|(id, rs)| {
+                let raw_rel = rs
+                    .files
+                    .get("model.glb")
+                    .map(|f| tripo_relative_path(&f.path))
+                    .unwrap_or_else(|| format!("stages/{id}/model.glb"));
+                let glb_path = raw_rel.replace("/model.glb", "/model_bevy.glb");
+                StageAssetEntry {
+                    backdrop_bbox_m: default_tripo_stage_bbox_m(&id),
+                    stage_id: id.clone(),
+                    display_name: rs.display_name,
+                    glb_path,
+                    prop_glbs: Vec::new(),
+                    scale: 1.0,
+                    floor_y: 0.0,
+                    placeholder: PlaceholderMeshDescriptor {
+                        half_extents: [10.0, 0.25, 4.5],
+                        color_rgba: default_stage_color(&id),
+                    },
+                }
+            })
+            .collect();
+
+        Self {
+            schema_version: raw.schema,
+            fighters,
+            stages,
+        }
+    }
+}
+
 impl MeshyManifest {
     pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
@@ -610,6 +856,9 @@ impl MeshyManifest {
     }
 
     pub fn from_json_bytes(data: &[u8]) -> Result<Self, ManifestError> {
+        if let Ok(raw) = serde_json::from_slice::<RawTripoManifest>(data) {
+            return Ok(Self::from(raw).with_procedural_fighters());
+        }
         if let Ok(raw) = serde_json::from_slice::<RawMeshyManifest>(data) {
             return Ok(Self::from(raw).with_procedural_fighters());
         }
@@ -636,6 +885,10 @@ impl MeshyManifest {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os(ASSETS_DIR_ENV_VAR).map(PathBuf::from))
             .or_else(|| {
+                let tripo_path = PathBuf::from(DEFAULT_TRIPO3D_ASSETS_DIR);
+                if tripo_path.join("manifest.json").is_file() {
+                    return Some(tripo_path);
+                }
                 let default_path = PathBuf::from(DEFAULT_MESHY_ASSETS_DIR);
                 default_path.exists().then_some(default_path)
             });
@@ -967,10 +1220,16 @@ pub fn sample_clip_time_secs(
     }
 }
 
-/// Returns the Y-axis yaw (radians) to orient a `+Z`-facing Meshy rig onto `+X` (right) or `-X` (left).
+/// Returns the Y-axis yaw (radians) to orient a rig onto `+X` (right) or `-X` (left).
+/// Supports both `+Z`-facing Meshy rigs (`facing_yaw_rad = +FRAC_PI_2`) and `+X`-facing Tripo3D rigs (`facing_yaw_rad = 0.0`).
 pub fn facing_yaw_rad(entry: &FighterAssetEntry, facing_right: bool) -> f32 {
-    let base = entry.facing_yaw_rad.abs();
-    if facing_right { base } else { -base }
+    if facing_right {
+        entry.facing_yaw_rad
+    } else if (entry.facing_yaw_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-4 {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        entry.facing_yaw_rad + std::f32::consts::PI
+    }
 }
 
 /// Resolves an asset path (absolute or relative) against `asset_root`, returning `Some(path)` only if it exists on disk.
@@ -984,7 +1243,11 @@ pub fn resolve_existing_asset(asset_root: Option<&Path>, raw_path: &str) -> Opti
         let candidate = root.join(p);
         return candidate.is_file().then_some(candidate);
     }
-    // If manifest recorded an absolute path under `DEFAULT_MESHY_ASSETS_DIR`, allow remapping to `asset_root`.
+    // If manifest recorded an absolute path under the default Tripo3D or Meshy root, allow remapping to `asset_root`.
+    if let Ok(rel) = p.strip_prefix(DEFAULT_TRIPO3D_ASSETS_DIR) {
+        let candidate = root.join(rel);
+        return candidate.is_file().then_some(candidate);
+    }
     if let Ok(rel) = p.strip_prefix(DEFAULT_MESHY_ASSETS_DIR) {
         let candidate = root.join(rel);
         return candidate.is_file().then_some(candidate);
@@ -1009,7 +1272,8 @@ pub fn is_valid_glb_file(path: &Path) -> bool {
 pub fn normalize_meshy_uri(raw_path: &str) -> Option<String> {
     let normalized = raw_path.replace('\\', "/");
     let stripped = normalized
-        .strip_prefix(DEFAULT_MESHY_ASSETS_DIR)
+        .strip_prefix(DEFAULT_TRIPO3D_ASSETS_DIR)
+        .or_else(|| normalized.strip_prefix(DEFAULT_MESHY_ASSETS_DIR))
         .unwrap_or(&normalized)
         .trim_start_matches('/');
     if stripped.is_empty() {
@@ -1337,5 +1601,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn production_tripo3d_manifest_validates_all_8_fighters_and_both_stages_when_present() {
+        let root = Path::new(DEFAULT_TRIPO3D_ASSETS_DIR);
+        let manifest_path = root.join("manifest.json");
+        if !manifest_path.is_file() {
+            return;
+        }
+
+        let manifest = MeshyManifest::load_from_path(&manifest_path)
+            .expect("Tripo3D manifest.json must parse cleanly");
+        assert_eq!(manifest.validate(Some(root)), Ok(()));
+
+        let expected = [
+            ("kestrel", 1.70_f32, "slash"),
+            ("bruno", 1.90_f32, "chop"),
+            ("ilse", 1.80_f32, "cast_a_spell"),
+            ("rook", 1.85_f32, "slash"),
+            ("solis", 1.78_f32, "cast_a_spell"),
+            ("vance", 1.88_f32, "shoot"),
+            ("vesper", 1.68_f32, "cast_a_spell"),
+            ("kuroi", 1.74_f32, "slash"),
+        ];
+
+        for (id, height, expected_special) in expected {
+            let entry = manifest.fighter(id).expect("fighter entry must exist");
+            assert!(!entry.is_procedural(), "{id} must use Tripo3D rigged GLB");
+            assert_eq!(entry.root_motion.root_bone, "mixamorig:Hips");
+            assert!((entry.scale - height).abs() < 1e-5);
+            assert!((facing_yaw_rad(entry, true) - 0.0).abs() < 1e-5);
+            assert!((facing_yaw_rad(entry, false) - std::f32::consts::PI).abs() < 1e-5);
+            assert_eq!(
+                manifest
+                    .resolve_clip(id, "idle_0", &[])
+                    .map(|c| c.clip_name.as_str()),
+                Some("idle")
+            );
+            assert_eq!(
+                manifest
+                    .resolve_clip(id, "jump_0", &[])
+                    .map(|c| c.clip_name.as_str()),
+                Some("jump")
+            );
+            assert_eq!(
+                manifest
+                    .resolve_clip(id, "sp_move_0", &[])
+                    .map(|c| c.clip_name.as_str()),
+                Some(expected_special)
+            );
+        }
+
+        assert!(manifest.stage("stage1").is_some());
+        assert!(manifest.stage("stage2").is_some());
     }
 }

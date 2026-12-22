@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 #[cfg(not(target_arch = "wasm32"))]
-use assets_meshy::{ASSETS_DIR_ENV_VAR, DEFAULT_MESHY_ASSETS_DIR};
+use assets_meshy::{ASSETS_DIR_ENV_VAR, DEFAULT_MESHY_ASSETS_DIR, DEFAULT_TRIPO3D_ASSETS_DIR};
 use bevy::prelude::Resource;
 #[cfg(not(target_arch = "wasm32"))]
 use fight_core::ContentPaths;
@@ -14,37 +14,55 @@ pub struct AppConfig {
     pub content_dir: PathBuf,
     pub repo_root: PathBuf,
     pub quick_match: bool,
+    pub initial_p1: Option<String>,
+    pub initial_p2: Option<String>,
+    pub initial_stage: Option<usize>,
 }
 
 #[cfg(target_arch = "wasm32")]
-fn query_flag_enabled(search: &str) -> bool {
+fn query_param(search: &str, keys: &[&str]) -> Option<String> {
     let trimmed = search.trim_start_matches('?');
     for pair in trimmed.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("");
         let val = parts.next().unwrap_or("");
-        if matches!(key, "quick" | "quick_match" | "quick-match")
-            && matches!(val, "" | "1" | "true" | "yes")
-        {
-            return true;
+        if keys.contains(&key) {
+            return Some(val.to_string());
         }
     }
-    false
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn query_flag_enabled(search: &str) -> bool {
+    query_param(search, &["quick", "quick_match", "quick-match"])
+        .is_some_and(|val| matches!(val.as_str(), "" | "1" | "true" | "yes"))
 }
 
 impl AppConfig {
     pub fn parse_from_env_and_args() -> Self {
         #[cfg(target_arch = "wasm32")]
         {
-            let quick_match = web_sys::window()
+            let search = web_sys::window()
                 .and_then(|w| w.location().search().ok())
-                .is_some_and(|s| query_flag_enabled(&s));
+                .unwrap_or_default();
+            let quick_match = query_flag_enabled(&search);
+            let initial_p1 = query_param(&search, &["p1"]).filter(|v| !v.is_empty());
+            let initial_p2 = query_param(&search, &["p2"]).filter(|v| !v.is_empty());
+            let initial_stage = query_param(&search, &["stage"]).and_then(|v| match v.as_str() {
+                "stage1" | "0" => Some(0),
+                "stage2" | "1" => Some(1),
+                _ => v.parse::<usize>().ok(),
+            });
 
             Self {
-                assets_dir: Some(PathBuf::from("assets/meshy")),
+                assets_dir: Some(PathBuf::from("assets/tripo3d")),
                 content_dir: PathBuf::from("assets/content"),
                 repo_root: PathBuf::from("."),
                 quick_match,
+                initial_p1,
+                initial_p2,
+                initial_stage,
             }
         }
 
@@ -53,6 +71,9 @@ impl AppConfig {
             let mut assets_dir: Option<PathBuf> = None;
             let mut content_dir: Option<PathBuf> = None;
             let mut quick_match = false;
+            let mut initial_p1: Option<String> = None;
+            let mut initial_p2: Option<String> = None;
+            let mut initial_stage: Option<usize> = None;
 
             let mut args = std::env::args().skip(1);
             while let Some(arg) = args.next() {
@@ -70,6 +91,15 @@ impl AppConfig {
                     "--quick-match" => {
                         quick_match = true;
                     }
+                    "--p1" => {
+                        initial_p1 = args.next();
+                    }
+                    "--p2" => {
+                        initial_p2 = args.next();
+                    }
+                    "--stage" => {
+                        initial_stage = args.next().and_then(|v| v.parse::<usize>().ok());
+                    }
                     _ if arg.starts_with("--assets-dir=") => {
                         assets_dir =
                             Some(PathBuf::from(arg.trim_start_matches("--assets-dir=")));
@@ -85,6 +115,10 @@ impl AppConfig {
             let assets_dir = assets_dir
                 .or_else(|| std::env::var_os(ASSETS_DIR_ENV_VAR).map(PathBuf::from))
                 .or_else(|| {
+                    let tripo = PathBuf::from(DEFAULT_TRIPO3D_ASSETS_DIR);
+                    if tripo.join("manifest.json").is_file() {
+                        return Some(tripo);
+                    }
                     let p = PathBuf::from(DEFAULT_MESHY_ASSETS_DIR);
                     p.exists().then_some(p)
                 });
@@ -109,6 +143,9 @@ impl AppConfig {
                 content_dir,
                 repo_root,
                 quick_match,
+                initial_p1,
+                initial_p2,
+                initial_stage,
             }
         }
     }

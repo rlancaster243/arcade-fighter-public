@@ -127,6 +127,7 @@ fn airborne_hips_use_rest_height_until_landing() {
                 rest_y: 0.9,
                 strip_xz: false,
                 jump_clip: true,
+                z_up: false,
             },
         ))
         .id();
@@ -340,4 +341,35 @@ fn mounted_meshy_assets() {
     assert_eq!(fractions.len(), 2);
     assert!((fractions[0] - 0.72).abs() < 1e-5);
     assert!((fractions[1] - 0.99).abs() < 1e-5);
+}
+
+#[test]
+fn tripo_z_up_hips_strip_horizontal_xy_and_preserve_rest_z() {
+    let mut app = App::new();
+    app.insert_resource(LatestRenderSnapshot(Some(snapshot())))
+        .add_systems(PostUpdate, fighter::strip_motion);
+    let hips = app
+        .world_mut()
+        .spawn((
+            Transform::from_xyz(0.08, -0.05, 0.76),
+            fighter::StripMotion {
+                slot: 1,
+                rest_y: 0.55,
+                strip_xz: true,
+                jump_clip: true,
+                z_up: true,
+            },
+        ))
+        .id();
+    {
+        let mut latest = app.world_mut().resource_mut::<LatestRenderSnapshot>();
+        let f = &mut latest.0.as_mut().unwrap().fighters[1];
+        f.pose_key = "jump_1".to_string();
+        f.scene_y = 80;
+    }
+    app.update();
+    let t = app.world().get::<Transform>(hips).unwrap().translation;
+    assert_eq!(t.x, 0.0);
+    assert_eq!(t.y, 0.0);
+    assert!((t.z - 0.55).abs() < 1e-5);
 }

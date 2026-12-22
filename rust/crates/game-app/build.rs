@@ -10,7 +10,14 @@ fn main() {
 
     let candidate_dir = env::var_os("ARCADE_FIGHTER_ASSETS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/workspace/arcade-fighter-assets/meshy"));
+        .unwrap_or_else(|| {
+            let tripo = PathBuf::from("/workspace/arcade-fighter-assets/tripo3d/models");
+            if tripo.join("manifest.json").is_file() {
+                tripo
+            } else {
+                PathBuf::from("/workspace/arcade-fighter-assets/meshy")
+            }
+        });
     let manifest_path = candidate_dir.join("manifest.json");
 
     if manifest_path.is_file() {
