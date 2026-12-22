@@ -277,7 +277,7 @@ fn kuroi_is_the_fastest_and_frailest_fighter() {
         assert!(kuroi.walk_forward > other.walk_forward, "{id} walk forward");
         assert!(kuroi.walk_back > other.walk_back, "{id} walk back");
         assert!(kuroi.health < other.health, "{id} health");
-        // There is no universal dash command, so compare against every travelling move.
+        // The universal dash scales with walk speed; every travelling move is slower as well.
         for m in &other.moves {
             assert!(fwd > average_speed(m), "{id} {} outruns Ghostwire Dash", m.id);
             assert!(back < average_speed(m), "{id} {} out-retreats Ghostwire Dash", m.id);

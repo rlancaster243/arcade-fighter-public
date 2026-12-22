@@ -721,6 +721,24 @@ fn build_tripo_clip_map(
     insert_slot(&mut map, "heavy", &["attack_heavy_punch", "attack_heavy_kick", "throw_0"], false, 1.35, 0.0);
     insert_slot(&mut map, "special", &["attack_special", "attack_super"], false, 1.45, 0.0);
 
+    // The presets above cover seven actions; the rest borrow the clip that shows them best.
+    let preset = |slot: &str| clip_preset_map.get(slot).map_or("", String::as_str);
+    // Buttons should look like their limb: with one punch and one kick, punches punch and kicks kick.
+    if preset("heavy").contains("kick") {
+        insert_slot(&mut map, "light", &["attack_heavy_punch"], false, 1.35, 0.0);
+        insert_slot(&mut map, "heavy", &["attack_light_kick"], false, 1.6, 0.0);
+    }
+    // `shoot` runs, kneels and aims without ever striking, so it cannot sell a hit.
+    if preset("special").ends_with("shoot") {
+        insert_slot(&mut map, "heavy", &["attack_special", "attack_super"], false, 1.45, 0.0);
+        insert_slot(&mut map, "light", &["throw_0"], false, 1.35, 0.0);
+    } else {
+        insert_slot(&mut map, "special", &["throw_0"], false, 1.35, 0.0);
+    }
+    // `hit` opens in a high guard. `ko` passes through a squat, and getting up is it in reverse.
+    insert_slot(&mut map, "hit", &["block", "block_0"], false, 1.0, 0.0);
+    insert_slot(&mut map, "ko", &["crouch", "crouch_0", "block_1", "getup_0"], false, 1.0, 0.44);
+
     map
 }
 
@@ -1651,7 +1669,8 @@ mod tests {
             ("ilse", 1.80_f32, "cast_a_spell"),
             ("rook", 1.85_f32, "slash"),
             ("solis", 1.78_f32, "cast_a_spell"),
-            ("vance", 1.88_f32, "shoot"),
+            // The manifest offers `shoot`, which never strikes, so Vance's specials kick instead.
+            ("vance", 1.88_f32, "front_kick_01"),
             ("vesper", 1.68_f32, "cast_a_spell"),
             ("kuroi", 1.74_f32, "slash"),
         ];
@@ -1681,6 +1700,15 @@ mod tests {
                     .map(|c| c.clip_name.as_str()),
                 Some(expected_special)
             );
+            // Punches punch, and with a kick clip on hand kicks kick and throws do neither.
+            let clip = |pose: &str| manifest.resolve_clip(id, pose, &[]).map_or("", |c| &c.clip_name);
+            assert!(!clip("norm_lp_0").contains("kick") && !clip("norm_hp_0").contains("kick"), "{id}");
+            assert_eq!(clip("norm_lk_0").contains("kick"), clip("norm_hk_0").contains("kick"), "{id}");
+            assert!(!clip("throw_lp_lk_0").contains("kick"), "{id}");
+            // Reactions must not borrow the relaxed idle, where the hands hang down.
+            for pose in ["block_0", "block_1", "crouch_0", "getup_0"] {
+                assert_ne!(clip(pose), "idle", "{id} {pose}");
+            }
         }
 
         assert!(manifest.stage("stage1").is_some());

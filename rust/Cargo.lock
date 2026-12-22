@@ -4756,8 +4756,10 @@ dependencies = [
 name = "render-bevy"
 version = "0.1.0"
 dependencies = [
+ "app-logic",
  "assets-meshy",
  "bevy",
+ "fight-core",
  "render-api",
 ]
 

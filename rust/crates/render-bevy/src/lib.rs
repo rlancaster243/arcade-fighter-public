@@ -27,6 +27,7 @@ mod effects;
 mod fighter;
 mod mannequin;
 mod meshy;
+mod motion;
 
 use bevy::{app::AnimationSystems, transform::TransformSystems};
 
@@ -46,9 +47,12 @@ impl Plugin for ArcadeRenderPlugin {
                     (arena::stage, fighter::sync, effects::sync)
                         .run_if(resource_exists::<Assets<Mesh>>)
                         .run_if(resource_exists::<Assets<StandardMaterial>>),
+                    fighter::rebind,
                     fighter::bind
                         .run_if(resource_exists::<Assets<Gltf>>)
                         .run_if(resource_exists::<Assets<AnimationGraph>>),
+                    motion::body,
+                    motion::advance,
                     fighter::sample.run_if(resource_exists::<Assets<AnimationClip>>),
                     fighter::materials.run_if(resource_exists::<Assets<StandardMaterial>>),
                     mannequin::pose,
@@ -59,7 +63,8 @@ impl Plugin for ArcadeRenderPlugin {
             )
             .add_systems(
                 PostUpdate,
-                fighter::strip_motion
+                (fighter::strip_motion, motion::blend)
+                    .chain()
                     .after(AnimationSystems)
                     .before(TransformSystems::Propagate),
             );

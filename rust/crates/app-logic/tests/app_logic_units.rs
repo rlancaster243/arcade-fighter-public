@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use app_logic::{
-    DirectionComposer, FXClock, FXEventInbox, FighterPick, FighterRoster, KeyCode, StageRoster,
+    CombatPresentation, DirectionComposer, FXClock, FXEventInbox, FighterPick, FighterRoster, KeyCode, StageRoster,
     MatchSimulationFactory, MenuCommand, MenuReducer, MenuScreen, MenuShellState,
     PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, ViewScaleMath,
 };
 use fight_core::{
-    Button, ContentPaths, Direction, FighterState, FighterStateKind, GameEvent, GameEventKind,
-    InputFrame, MoveInputKind, SimulationBootstrap,
+    Button, ComboScaling, ContentPaths, Direction, FighterState, FighterStateKind, GameEvent,
+    GameEventKind, InputFrame, MoveInputKind, PlayerSlot, SimulationBootstrap,
 };
 
 #[test]
@@ -74,6 +74,40 @@ fn presentation_and_render_snapshot_builder() {
     let mut f = FighterState::default();
     f.kind = FighterStateKind::Idle;
     assert_eq!(SpriteSelection::candidates(&f, 0)[0], "idle_0");
+}
+
+#[test]
+fn heavy_hit_feedback_follows_strength_not_scaled_damage() {
+    let kestrel = MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+    let definitions = BTreeMap::from([("kestrel".to_string(), kestrel.clone())]);
+    let hit = |move_id: &str, damage: i32| {
+        let mut snap = SimulationBootstrap::greybox_match(7);
+        snap.fighter_ids = vec!["kestrel".to_string(), "kestrel".to_string()];
+        snap.events.push(GameEvent {
+            kind: GameEventKind::Hit,
+            tick: 1,
+            attacker: PlayerSlot::P1,
+            defender: PlayerSlot::P2,
+            move_id: move_id.to_string(),
+            damage,
+        });
+        let mut builder = RenderSnapshotBuilder::new().with_definitions(definitions.clone());
+        let render = builder.build(&snap, "stage1", 1.0 / 60.0);
+        let heavy = render.sparks[0].heavy;
+        assert_eq!(render.camera.shake_x != 0.0, heavy, "{move_id}");
+        assert_eq!(render.fighters[1].hit_flash_blend > 0.0, heavy, "{move_id}");
+        heavy
+    };
+    // A heavy punch as the seventh attack of a combo.
+    let authored = kestrel.moves.iter().find(|m| m.id == "norm_hp").unwrap().damage;
+    let scaled = ComboScaling::damage(authored, 7, false);
+    assert!(scaled < CombatPresentation::HEAVY_DAMAGE_THRESHOLD);
+    assert!(hit("norm_hp", scaled));
+    // Light stays light however hard it lands.
+    assert!(!hit("norm_lp", 200));
+    // Projectiles are not in the move list, so their damage decides.
+    assert!(hit("projectile_1", CombatPresentation::HEAVY_DAMAGE_THRESHOLD));
+    assert!(!hit("projectile_1", CombatPresentation::HEAVY_DAMAGE_THRESHOLD - 1));
 }
 
 #[test]

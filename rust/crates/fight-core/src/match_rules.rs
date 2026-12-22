@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::contracts::{
     FighterDef, FighterState, FighterStateKind, Fixed, GameEvent, GameEventKind, GameSnapshot,
-    MatchDirecting, MatchRules, MoveInputKind, PlayerSlot, Vec2,
+    MatchDirecting, MatchRules, MoveInputKind, PlayerSlot, StrikeStrength, Vec2,
 };
 use crate::fighter::FighterConstants;
 
@@ -96,35 +96,44 @@ impl RosterStartHealth {
     }
 }
 
+/// Freeze length per contact. The collision resolver is the only caller that starts a freeze.
 pub struct HitstopRules;
 
 impl HitstopRules {
-    pub const SUPER_HITSTOP_MINIMUM: i32 = 10;
+    pub const BLOCK_MINIMUM: i32 = 4;
+    /// A single freeze never runs longer than this, so stacked bonuses cannot stall the match.
+    pub const MAXIMUM: i32 = 20;
 
-    pub fn apply_events(snapshot: &mut GameSnapshot, metadata: &MatchMoveMetadataResolver) {
-        let mut peak = snapshot.rules.hitstop_remaining;
-        for event in &snapshot.events {
-            let meta = metadata.metadata(event.attacker, &event.move_id, snapshot);
-            if meta.hitstop <= 0 && !meta.is_super {
-                continue;
-            }
-            if matches!(
-                event.kind,
+    /// `base` is the authored hitstop. Blocked hits freeze for three quarters of it; counter-hits
+    /// add a bonus that grows with the strength of the blow.
+    pub fn ticks(base: i32, strength: StrikeStrength, blocked: bool, counter_hit: bool) -> i32 {
+        if base <= 0 {
+            return 0;
+        }
+        if blocked {
+            return (base * 3 / 4).max(Self::BLOCK_MINIMUM);
+        }
+        let bonus = match (counter_hit, strength) {
+            (false, _) => 0,
+            (true, StrikeStrength::Light) => 2,
+            (true, StrikeStrength::Medium) => 3,
+            (true, _) => 5,
+        };
+        (base + bonus).min(Self::MAXIMUM)
+    }
+
+    /// A contact event means the freeze was set this very tick, so it must not start counting yet.
+    pub fn contact_this_tick(snapshot: &GameSnapshot) -> bool {
+        snapshot.events.iter().any(|e| {
+            matches!(
+                e.kind,
                 GameEventKind::Hit
                     | GameEventKind::Block
                     | GameEventKind::Chip
                     | GameEventKind::ThrowHit
-            ) {
-                let mut stop = meta.hitstop;
-                if meta.is_super && stop < Self::SUPER_HITSTOP_MINIMUM {
-                    stop = Self::SUPER_HITSTOP_MINIMUM;
-                }
-                if stop > peak {
-                    peak = stop;
-                }
-            }
-        }
-        snapshot.rules.hitstop_remaining = peak;
+                    | GameEventKind::ArmorAbsorb
+            )
+        })
     }
 }
 
@@ -260,19 +269,10 @@ impl RoundRules {
     fn spawn_fighter(slot: PlayerSlot, start_health: i32) -> FighterState {
         let x_pixels = if slot == PlayerSlot::P1 { -80 } else { 80 };
         FighterState {
-            kind: FighterStateKind::Idle,
-            timer: 0,
             position: Vec2::new(Fixed::from_pixels(x_pixels), Fixed::ZERO),
-            velocity: Vec2::ZERO,
             facing_right: slot == PlayerSlot::P1,
             health: start_health,
-            meter: 0,
-            active_move_id: String::new(),
-            executing_move_id: String::new(),
-            state_tick: 0,
-            attack_contact: false,
-            strike_spent: false,
-            armor_remaining: 0,
+            ..Default::default()
         }
     }
 
@@ -472,14 +472,13 @@ impl MatchDirecting for MatchDirector {
         }
 
         let frozen_at_start = snapshot.rules.hitstop_remaining > 0;
-        if snapshot.rules.hitstop_remaining > 0 {
+        if frozen_at_start && !HitstopRules::contact_this_tick(snapshot) {
             snapshot.rules.hitstop_remaining = snapshot.rules.hitstop_remaining.wrapping_sub(1);
         }
 
         if !snapshot.rules.match_over {
             MeterRules::spend_super_on_startup(snapshot, &self.metadata);
             MeterRules::apply_events(snapshot, &self.metadata);
-            HitstopRules::apply_events(snapshot, &self.metadata);
             RoundRules::mark_ko_states(snapshot);
         }
 

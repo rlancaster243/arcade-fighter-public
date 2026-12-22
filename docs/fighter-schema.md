@@ -39,8 +39,11 @@ Integer rectangle from bottom-centre anchor, facing right: `x`, `y`, `w`, `h`.
 | `startup` / `active` / `recovery` | integer | Frame counts ≥ 0 |
 | `frames` | object | Per-phase box arrays length must match phase frame counts |
 | `damage`, `chip`, `hitstun`, `blockstun` | integer | Combat data |
-| `pushbackHit`, `pushbackBlock` | integer | |
-| `meterGain`, `hitstop` | integer | |
+| `pushbackHit`, `pushbackBlock` | integer | Total slide in px, eased out over about 13–18 ticks whatever the stun (slides under 12 px finish sooner). In the corner the attacker takes what the wall leaves over. Early hits of a multi-hit move use a quarter |
+| `meterGain` | integer | Per hit; half on block |
+| `hitstop` | integer | Freeze on a clean hit. Blocks use three quarters, counter-hits add 2–5 ticks |
+| `strength` | string | `light`, `medium`, `heavy`, `special`, `super`. Omitted means by input: LP light, LK medium, HP/HK heavy. Sets chain order and hitstop bonuses |
+| `knockdown` | boolean | The last hit knocks down. Omitted means false. Throws always knock down |
 | `guard` | string | `high`, `mid`, `low`, `throw` |
 | `unblockable` | boolean | Only allowed when `guard` is `throw`. Omitted means false |
 | `armorHits` | integer | Omitted means `0`. Hits absorbed before this attack takes hitstun. Must be ≥ 0 |
@@ -65,11 +68,13 @@ Required keys when the object is present:
 | `spawnCount` | integer | How many projectiles this activation spawns. Must be ≥ 1 and ≤ `active` |
 | `hitsAirborne` | boolean | `false` skips defenders in `airborne` (ground-only shockwaves) |
 
+A projectile hits with its move's `hitstun`, `blockstun`, `pushbackHit`, `pushbackBlock`, `hitstop`, `meterGain` and `strength`; only `damage` comes from this object.
+
 Spawn rule: on each active frame index `i` with `0 ≤ i < spawnCount` (`stateTick == startup + i`), spawn one projectile if the owner has fewer than `maxOnScreen` active projectiles. A volley sets `spawnCount` above 1 and `active` at least that large.
 
 ### velocity
 
-Each element is `{ "x": <Q8>, "y": <Q8> }`. When present, the array length must equal `startup + active + recovery`. Element `i` is applied on the settled `stateTick == i`. The tick an attack starts settles at `stateTick` 0 (velocity, invulnerability, and hitboxes for that index apply before the tick advances). Each later tick advances once, then applies that index. `x` is facing-right and is mirrored when the fighter faces left. `y` uses jump sign (negative is up). One large `x` on a single tick is a teleport; several forward samples are a dash.
+Each element is `{ "x": <Q8>, "y": <Q8> }`. When present, the array length must equal `startup + active + recovery`. Element `i` is applied on the settled `stateTick == i`. The tick an attack starts settles at `stateTick` 0 (velocity, invulnerability, and hitboxes for that index apply before the tick advances). Each later tick advances once, then applies that index. `x` is facing-right and is mirrored when the fighter faces left. `y` uses jump sign (negative is up). One large `x` on a single tick is a teleport; several forward samples are a dash. Ground momentum left over from a walk or dash is added on top and wears off within a few ticks. A normal drops its forward samples once it connects, and ignores `velocities` in the air, where it follows the jump.
 
 ### counter
 
@@ -141,6 +146,7 @@ tone, tinted outline, 3/4 face). `python3 -I scripts/art/gen_fighters.py` rewrit
 - Missing sheet or sprite references
 - Negative `walkForward` or `walkBack`
 - Negative `armorHits`
+- Unknown `strength`
 - Projectile `lifetime` ≤ 0, `spawnCount` outside `1...active`, `maxOnScreen` ≤ 0, negative `damage`, or hitbox `w`/`h` ≤ 0
 - `velocities` length other than `startup + active + recovery`
 - `invulnerableFrames` out of range or duplicated

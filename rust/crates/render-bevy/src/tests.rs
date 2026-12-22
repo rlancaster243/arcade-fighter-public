@@ -66,6 +66,7 @@ fn snapshot() -> RenderSnapshot {
                 meter: 0,
                 meter_cap: 100,
                 active_move_id: String::new(),
+                motion: default(),
             })
             .collect(),
         projectiles: vec![],

@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::Path;
 
-use app_logic::MoveMetadataTable;
+use app_logic::{CombatPresentation, MoveMetadataTable};
 use bevy::audio::{PlaybackMode, Volume};
 use bevy::prelude::*;
-use fight_core::{GameEvent, GameEventKind, GameSnapshot, MoveInputKind};
+use fight_core::{FighterDef, GameEvent, GameEventKind, GameSnapshot, MoveInputKind};
 use serde::Deserialize;
 
 #[cfg(target_arch = "wasm32")]
@@ -156,11 +156,12 @@ impl SfxBank {
 }
 
 /// Maps deduplicated `fight_core::GameEvent`s to `Content/Audio/manifest.json` clip IDs
-/// matching Swift `SFXEventPlayer`.
+/// matching Swift `SFXEventPlayer`. Normals sound heavy exactly when they look heavy.
 pub fn clip_id_for_event(
     event: &GameEvent,
     snapshot: &GameSnapshot,
     move_meta: Option<&MoveMetadataTable>,
+    definitions: &BTreeMap<String, FighterDef>,
 ) -> Option<&'static str> {
     match event.kind {
         GameEventKind::Hit => {
@@ -171,13 +172,13 @@ pub fn clip_id_for_event(
                     _ => {}
                 }
             }
-            if event.damage >= 90 {
+            if CombatPresentation::is_heavy(event, snapshot, definitions) {
                 Some("hit_heavy")
             } else {
                 Some("hit_light")
             }
         }
-        GameEventKind::Block | GameEventKind::Chip => Some("block"),
+        GameEventKind::Block | GameEventKind::Chip | GameEventKind::ArmorAbsorb => Some("block"),
         GameEventKind::ThrowHit => Some("throw"),
         GameEventKind::Knockdown => Some("hit_heavy"),
         GameEventKind::RoundStart => Some("round_start"),
@@ -234,7 +235,60 @@ pub fn sync_stage_ambient(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use app_logic::{CombatPresentation, MatchSimulationFactory, MoveMetadataTable};
     use bevy::audio::{AudioSource, Decodable, Source};
+    use fight_core::{
+        ComboScaling, ContentPaths, GameEvent, GameEventKind, GameSnapshot, PlayerSlot,
+    };
+
+    use super::clip_id_for_event;
+
+    #[test]
+    fn hit_sound_follows_strength_not_scaled_damage() {
+        let kestrel = MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+        let meta = MoveMetadataTable::from_fighter_defs(std::slice::from_ref(&kestrel));
+        let authored = |id: &str| kestrel.moves.iter().find(|m| m.id == id).unwrap().damage;
+        // The seventh attack of a combo.
+        let scaled = |id: &str| ComboScaling::damage(authored(id), 7, false);
+        let (hp, hk) = (scaled("norm_hp"), scaled("norm_hk"));
+        assert!(hp.max(hk) < CombatPresentation::HEAVY_DAMAGE_THRESHOLD);
+
+        let definitions = BTreeMap::from([("kestrel".to_string(), kestrel.clone())]);
+        let snapshot = GameSnapshot {
+            fighter_ids: vec!["kestrel".to_string(), "kestrel".to_string()],
+            ..Default::default()
+        };
+        for attacker in PlayerSlot::ALL {
+            for (move_id, damage, clip) in [
+                ("norm_hp", authored("norm_hp"), "hit_heavy"),
+                ("norm_hp", hp, "hit_heavy"),
+                ("norm_hk", hk, "hit_heavy"),
+                ("norm_lp", 200, "hit_light"),
+                ("norm_lk", 200, "hit_light"),
+                ("sp_rime_hk", 10, "special"),
+                ("super_whiteout", 10, "super"),
+                // Projectiles are not in the move list, so their damage decides.
+                ("projectile_1", CombatPresentation::HEAVY_DAMAGE_THRESHOLD, "hit_heavy"),
+                ("projectile_1", CombatPresentation::HEAVY_DAMAGE_THRESHOLD - 1, "hit_light"),
+            ] {
+                let event = GameEvent {
+                    kind: GameEventKind::Hit,
+                    tick: 1,
+                    attacker,
+                    defender: attacker.opponent(),
+                    move_id: move_id.to_string(),
+                    damage,
+                };
+                assert_eq!(
+                    clip_id_for_event(&event, &snapshot, Some(&meta), &definitions),
+                    Some(clip),
+                    "{move_id} for {damage}"
+                );
+            }
+        }
+    }
 
     /// Proves Bevy's `wav` feature is enabled so shipped 16-bit PCM WAV clips decode
     /// instead of panicking with `UnrecognizedFormat` (native and web).

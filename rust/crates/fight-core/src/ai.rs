@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::collision::{CollisionMatchContext, CollisionResolver};
 use crate::contracts::{
-    AIController, Button, Difficulty, Direction, FighterDef, Fixed, GameEventKind, GameSnapshot,
-    InputFrame, MatchRules, PlayerSlot, SeededRNG,
+    AIController, Button, Difficulty, Direction, FighterDef, FighterState, FighterStateKind,
+    Fixed, GameEventKind, GameSnapshot, InputFrame, MatchRules, PlayerSlot, SeededRNG,
 };
 use crate::data::{ContentPaths, FighterLoader, MoveJSON, StageBoundsLoader};
 use crate::fighter::{FighterStateMachine, FighterStepper};
@@ -98,15 +98,23 @@ enum Intent {
     Idle,
     WalkIn,
     WalkOut,
+    DashIn,
+    DashOut,
     Crouch,
     Jump,
-    AttackLightPunch,
-    AttackHeavyPunch,
-    AttackLightKick,
-    AttackHeavyKick,
+    Attack(Button),
+    Throw,
     Block,
     Special,
     SuperMove,
+}
+
+/// Special motions the CPU knows. One the fighter lacks comes out as the plain button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialMotion {
+    Qcf,
+    Qcb,
+    Dp,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +123,11 @@ pub struct CPUAIController {
 }
 
 impl CPUAIController {
+    /// Closer than this, jabs and throws reach.
+    const CLOSE_PX: i32 = 80;
+    /// Closer than this, a stepping heavy or an advancing special reaches.
+    const MID_PX: i32 = 135;
+
     pub const fn new(profile: DifficultyProfile) -> Self {
         Self { profile }
     }
@@ -125,109 +138,202 @@ impl CPUAIController {
         }
     }
 
-    fn pick_intent(&self, rng: &mut SeededRNG) -> Intent {
-        let weights: [(Intent, i32); 12] = [
-            (Intent::WalkIn, 280),
-            (Intent::WalkOut, 120),
-            (Intent::Crouch, 80),
-            (Intent::Jump, 90),
-            (Intent::AttackLightPunch, 220),
-            (Intent::AttackHeavyPunch, 140),
-            (Intent::AttackLightKick, 160),
-            (Intent::AttackHeavyKick, 120),
-            (Intent::Block, self.profile.block_rate_permille),
-            (Intent::Special, self.profile.special_rate_permille),
-            (Intent::SuperMove, self.profile.super_rate_permille),
-            (Intent::Idle, 100),
+    fn pick_intent(&self, distance_px: i32, rng: &mut SeededRNG) -> Intent {
+        let by_range = |close: i32, mid: i32, far: i32| {
+            if distance_px < Self::CLOSE_PX {
+                close
+            } else if distance_px < Self::MID_PX {
+                mid
+            } else {
+                far
+            }
+        };
+        let hesitation = (1000 - self.profile.input_accuracy_permille) / 2 + 40;
+        let weights: [(Intent, i32); 15] = [
+            (Intent::WalkIn, by_range(60, 340, 480)),
+            (Intent::WalkOut, by_range(110, 110, 60)),
+            (Intent::DashIn, by_range(0, 90, 170)),
+            (Intent::DashOut, by_range(40, 20, 0)),
+            (Intent::Crouch, 50),
+            (Intent::Jump, by_range(30, 90, 60)),
+            (Intent::Attack(Button::LightPunch), by_range(260, 30, 0)),
+            (Intent::Attack(Button::LightKick), by_range(190, 90, 0)),
+            (Intent::Attack(Button::HeavyPunch), by_range(130, 150, 0)),
+            (Intent::Attack(Button::HeavyKick), by_range(110, 150, 0)),
+            (Intent::Throw, by_range(110, 0, 0)),
+            (Intent::Block, self.profile.block_rate_permille / 3),
+            (Intent::Special, self.profile.special_rate_permille / by_range(3, 2, 2)),
+            (Intent::SuperMove, self.profile.super_rate_permille / by_range(3, 3, 8)),
+            (Intent::Idle, hesitation),
         ];
         let total: i32 = weights.iter().map(|(_, w)| *w).sum();
-        if total <= 0 {
-            return Intent::Idle;
-        }
-        let roll = rng.next_bounded(total as u64) as i32;
-        let mut acc: i32 = 0;
+        let mut roll = rng.next_bounded(total.max(1) as u64) as i32;
         for (intent, w) in weights {
-            acc += w;
-            if roll < acc {
+            if roll < w {
                 return intent;
             }
+            roll -= w;
         }
         Intent::Idle
     }
 
     fn frame_for_intent(
-        &self,
         intent: Intent,
         phase: i32,
-        period: i32,
+        toward: Direction,
+        rng: &mut SeededRNG,
+    ) -> InputFrame {
+        let back = Self::opposite(toward);
+        let hold = |direction: Direction| InputFrame::new(direction, 0);
+        // Tap, tap: a held button is a single press.
+        let tapping = phase % 6 == 0;
+        match intent {
+            Intent::Idle => InputFrame::default(),
+            Intent::WalkIn => hold(toward),
+            Intent::WalkOut | Intent::Block => hold(back),
+            Intent::DashIn => hold(if phase == 1 { Direction::Neutral } else { toward }),
+            Intent::DashOut => hold(if phase == 0 || phase == 2 { back } else { Direction::Neutral }),
+            Intent::Crouch => hold(Direction::Down),
+            Intent::Jump => hold(Self::jump_component(toward)),
+            Intent::Attack(button) => {
+                let mut frame = hold(toward);
+                frame.set(button, tapping);
+                frame
+            }
+            Intent::Throw => {
+                let mut frame = hold(toward);
+                frame.set(Button::LightPunch, tapping);
+                frame.set(Button::LightKick, tapping);
+                frame
+            }
+            Intent::Special => {
+                let (motion, button) = Self::pick_special(rng);
+                Self::special_frame(motion, button, phase, toward)
+            }
+            Intent::SuperMove => Self::super_frame(phase, toward),
+        }
+    }
+
+    fn pick_special(rng: &mut SeededRNG) -> (SpecialMotion, Button) {
+        let motion = match rng.next_bounded(5) {
+            0..=2 => SpecialMotion::Qcf,
+            3 => SpecialMotion::Qcb,
+            _ => SpecialMotion::Dp,
+        };
+        let button = Button::ALL[rng.next_bounded(Button::ALL.len() as u64) as usize];
+        (motion, button)
+    }
+
+    fn special_frame(
+        motion: SpecialMotion,
+        button: Button,
+        phase: i32,
+        toward: Direction,
+    ) -> InputFrame {
+        let back = Self::opposite(toward);
+        let path = match motion {
+            SpecialMotion::Qcf => [Direction::Down, Self::down_and(toward), toward],
+            SpecialMotion::Qcb => [Direction::Down, Self::down_and(back), back],
+            SpecialMotion::Dp => [toward, Direction::Down, Self::down_and(toward)],
+        };
+        let Some(&direction) = usize::try_from(phase).ok().and_then(|p| path.get(p)) else {
+            return InputFrame::default();
+        };
+        let mut frame = InputFrame::new(direction, 0);
+        frame.set(button, phase == 2);
+        frame
+    }
+
+    /// 236236 + HP+HK: whichever button the fighter's super uses is in the chord.
+    fn super_frame(phase: i32, toward: Direction) -> InputFrame {
+        let direction = match phase {
+            0 | 3 => Direction::Down,
+            1 | 4 => Self::down_and(toward),
+            2 | 5 => toward,
+            _ => Direction::Neutral,
+        };
+        let mut frame = InputFrame::new(direction, 0);
+        frame.set(Button::HeavyPunch, phase == 5);
+        frame.set(Button::HeavyKick, phase == 5);
+        frame
+    }
+
+    /// Hit-confirms: once an attack has touched the opponent, continue the chain and finish with a
+    /// special (or a super when the meter is there). Specials are kept for hits; a blocked string
+    /// usually stops at the normals.
+    fn combo_frame(
+        &self,
+        me: &FighterState,
+        opponent: &FighterState,
+        tick: i32,
+        toward: Direction,
+        rng: &mut SeededRNG,
+    ) -> Option<InputFrame> {
+        if !me.attack_contact || !FighterStateMachine::is_attack_state(me.kind) {
+            return None;
+        }
+        let skill = ((self.profile.input_accuracy_permille - 400) * 3 / 2).clamp(100, 900);
+        let confident = (rng.next_bounded(1000) as i32) < skill;
+        let on_hit = opponent.kind == FighterStateKind::Hitstun;
+        let risky = rng.next_bounded(4) == 0;
+        let heavy = if rng.next_bounded(2) == 0 { Button::HeavyPunch } else { Button::HeavyKick };
+        let (motion, button) = Self::pick_special(rng);
+        if !confident {
+            return Some(InputFrame::default());
+        }
+        let press = |button: Button| {
+            let mut frame = InputFrame::default();
+            frame.set(button, tick % 2 == 0);
+            frame
+        };
+        Some(match me.active_move_id.rsplit('_').next() {
+            Some("lp") if me.active_move_id.contains("norm") => press(Button::LightKick),
+            Some("lk") if me.active_move_id.contains("norm") => press(heavy),
+            _ if !on_hit && !risky => InputFrame::default(),
+            _ if me.meter >= MatchRules::SUPER_METER_COST => Self::super_frame(tick % 7, toward),
+            _ => Self::special_frame(motion, button, tick % 4, toward),
+        })
+    }
+
+    /// Guards when an attack or projectile is on its way and the block roll for this stretch passes.
+    fn guard_frame(
+        &self,
         slot: PlayerSlot,
         snapshot: &GameSnapshot,
-    ) -> InputFrame {
-        let mut frame = InputFrame::default();
-        let toward = Self::toward_opponent(slot, snapshot);
-        let back = Self::back_from_opponent(slot, snapshot);
-
-        match intent {
-            Intent::Idle => frame.direction = Direction::Neutral,
-            Intent::WalkIn => frame.direction = toward,
-            Intent::WalkOut => frame.direction = back,
-            Intent::Crouch => frame.direction = Direction::Down,
-            Intent::Jump => frame.direction = Self::jump_component(toward),
-            Intent::AttackLightPunch => {
-                frame.direction = toward;
-                frame.set(Button::LightPunch, true);
-            }
-            Intent::AttackHeavyPunch => {
-                frame.direction = toward;
-                frame.set(Button::HeavyPunch, true);
-            }
-            Intent::AttackLightKick => {
-                frame.direction = toward;
-                frame.set(Button::LightKick, true);
-            }
-            Intent::AttackHeavyKick => {
-                frame.direction = toward;
-                frame.set(Button::HeavyKick, true);
-            }
-            Intent::Block => frame.direction = back,
-            Intent::Special => {
-                frame = Self::motion_phase(phase, period, toward, Button::HeavyPunch);
-            }
-            Intent::SuperMove => {
-                frame = Self::super_motion_phase(phase, period, toward);
-            }
+        distance_px: i32,
+        toward: Direction,
+        rng: &mut SeededRNG,
+    ) -> Option<InputFrame> {
+        let me = &snapshot.fighters[slot.index()];
+        let opponent = &snapshot.fighters[slot.opponent().index()];
+        let roll = rng.next_bounded(1000) as i32;
+        let low = rng.next_bounded(3) == 0;
+        let in_blockstun = matches!(
+            me.kind,
+            FighterStateKind::BlockstunStand | FighterStateKind::BlockstunCrouch
+        );
+        if !in_blockstun && !FighterStateMachine::can_start_move(me.kind) {
+            return None;
         }
-        frame
-    }
-
-    fn motion_phase(phase: i32, period: i32, toward: Direction, button: Button) -> InputFrame {
-        let mut frame = InputFrame::default();
-        let steps = period.min(4);
-        match phase % steps {
-            0 => frame.direction = Direction::Down,
-            1 => frame.direction = Self::quarter_down_forward(toward),
-            2 => {
-                frame.direction = toward;
-                frame.set(button, true);
-            }
-            _ => frame.direction = toward,
+        let strike_coming = distance_px < Self::MID_PX
+            && matches!(
+                opponent.kind,
+                FighterStateKind::AttackStartup | FighterStateKind::AttackActive
+            )
+            && opponent.state_tick >= self.profile.reaction_delay_ticks / 3;
+        let projectile_coming = snapshot.projectiles.iter().any(|p| {
+            let gap = p.position.x.raw - me.position.x.raw;
+            p.active
+                && p.owner != slot
+                && gap.signum() != p.velocity.x.raw.signum()
+                && gap.abs() < 90 * Fixed::SCALE
+        });
+        let threatened = in_blockstun || strike_coming || projectile_coming;
+        if !threatened || roll >= self.profile.block_rate_permille {
+            return None;
         }
-        frame
-    }
-
-    fn super_motion_phase(phase: i32, period: i32, toward: Direction) -> InputFrame {
-        let mut frame = InputFrame::default();
-        let steps = period.min(6);
-        match phase % steps {
-            0 | 2 | 4 => frame.direction = Direction::Down,
-            1 | 3 | 5 => frame.direction = Self::quarter_down_forward(toward),
-            _ => {
-                frame.direction = toward;
-                frame.set(Button::HeavyPunch, true);
-                frame.set(Button::HeavyKick, true);
-            }
-        }
-        frame
+        let back = Self::opposite(toward);
+        Some(InputFrame::new(if low { Self::down_and(back) } else { back }, 0))
     }
 
     fn apply_input_accuracy(&self, frame: &mut InputFrame, rng: &mut SeededRNG) {
@@ -248,20 +354,15 @@ impl CPUAIController {
     }
 
     fn toward_opponent(slot: PlayerSlot, snapshot: &GameSnapshot) -> Direction {
-        let self_idx = slot.index();
-        let opp_idx = 1 - self_idx;
-        if snapshot.fighters[self_idx].position.x.raw < snapshot.fighters[opp_idx].position.x.raw {
-            Direction::Right
-        } else {
-            Direction::Left
-        }
+        let me = snapshot.fighters[slot.index()].position.x.raw;
+        let opponent = snapshot.fighters[slot.opponent().index()].position.x.raw;
+        if me < opponent { Direction::Right } else { Direction::Left }
     }
 
-    fn back_from_opponent(slot: PlayerSlot, snapshot: &GameSnapshot) -> Direction {
-        if Self::toward_opponent(slot, snapshot) == Direction::Right {
-            Direction::Left
-        } else {
-            Direction::Right
+    const fn opposite(dir: Direction) -> Direction {
+        match dir {
+            Direction::Right => Direction::Left,
+            _ => Direction::Right,
         }
     }
 
@@ -273,7 +374,7 @@ impl CPUAIController {
         }
     }
 
-    const fn quarter_down_forward(dir: Direction) -> Direction {
+    const fn down_and(dir: Direction) -> Direction {
         match dir {
             Direction::Right => Direction::DownRight,
             Direction::Left => Direction::DownLeft,
@@ -287,7 +388,8 @@ impl AIController for CPUAIController {
         if snapshot.fighters.len() < 2 {
             return InputFrame::default();
         }
-        let period = self.profile.reaction_delay_ticks.max(4);
+        // One decision per period; six ticks is the shortest that fits a super motion.
+        let period = self.profile.reaction_delay_ticks.max(6);
         let epoch = snapshot.tick / period;
         let phase = snapshot.tick % period;
         let mut epoch_rng = SeededRNG::new(
@@ -295,8 +397,32 @@ impl AIController for CPUAIController {
                 ^ ((i64::from(epoch) as u64).wrapping_mul(0x85EB_CA6B))
                 ^ (u64::from(slot as u8) << 48),
         );
-        let intent = self.pick_intent(&mut epoch_rng);
-        let mut frame = self.frame_for_intent(intent, phase, period, slot, snapshot);
+        let me = &snapshot.fighters[slot.index()];
+        let opponent = &snapshot.fighters[slot.opponent().index()];
+        let toward = Self::toward_opponent(slot, snapshot);
+        let distance_px =
+            (me.position.x.raw - opponent.position.x.raw).abs() / Fixed::SCALE;
+
+        // Draws happen in a fixed order, so every roll holds for the whole period.
+        let combo = self.combo_frame(me, opponent, snapshot.tick, toward, &mut epoch_rng.clone());
+        let guard = self.guard_frame(slot, snapshot, distance_px, toward, &mut epoch_rng.clone());
+        let falling_in = me.kind == FighterStateKind::Airborne
+            && me.velocity.y.raw > 0
+            && distance_px < Self::CLOSE_PX;
+
+        let mut frame = if let Some(frame) = combo.or(guard) {
+            frame
+        } else if falling_in {
+            Self::frame_for_intent(
+                Intent::Attack(Button::HeavyKick),
+                snapshot.tick,
+                toward,
+                &mut epoch_rng,
+            )
+        } else {
+            let intent = self.pick_intent(distance_px, &mut epoch_rng);
+            Self::frame_for_intent(intent, phase, toward, &mut epoch_rng)
+        };
         self.apply_input_accuracy(&mut frame, rng);
         frame
     }
@@ -664,9 +790,8 @@ struct LoadedStack {
 pub struct SnapshotInvariants;
 
 impl SnapshotInvariants {
-    /// Pushbox separation and pushback run after the stage clamp, so a fighter's anchor may sit
-    /// past a wall for one tick. Anything further out than this is a runaway position.
-    pub const STAGE_SLACK_PX: i32 = 160;
+    /// Bodies are kept inside the walls on every unfrozen tick, so an anchor never leaves the stage.
+    pub const STAGE_SLACK_PX: i32 = 0;
     pub const MAX_ALTITUDE_PX: i32 = 400;
 
     pub fn check(

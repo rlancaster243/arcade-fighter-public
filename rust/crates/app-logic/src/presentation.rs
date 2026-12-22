@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use fight_core::{
-    FighterConstants, FighterState, FighterStateKind, Fixed, GameEvent, GameEventKind,
-    GameSnapshot, MatchRules, Projectile, RosterStartHealth,
+    FighterConstants, FighterDef, FighterState, FighterStateKind, Fixed, GameEvent, GameEventKind,
+    GameSnapshot, GroundMotion, MatchRules, Projectile, RosterStartHealth, StrikeStrength,
 };
 use render_api::{
-    CameraSnapshot, FighterRenderState, FighterSkinId, HudRenderState, ProjectileRenderState,
-    RenderSnapshot, RoundRenderState, SparkKind, SparkRenderEvent,
+    CameraSnapshot, FighterRenderState, FighterSkinId, HudRenderState, MotionPhase,
+    MotionRenderState, ProjectileRenderState, RenderSnapshot, RoundRenderState, SparkKind,
+    SparkRenderEvent,
 };
 
 pub struct SceneConstants;
@@ -230,16 +231,36 @@ impl HitFlashTracker {
 pub struct CombatPresentation;
 
 impl CombatPresentation {
+    /// Stands in for strike strength when the move is unknown, as projectiles always are.
     pub const HEAVY_DAMAGE_THRESHOLD: i32 = 85;
 
-    pub fn is_heavy(event: &GameEvent) -> bool {
-        if event.kind != GameEventKind::Hit || event.damage < Self::HEAVY_DAMAGE_THRESHOLD {
+    /// Whether a hit gets heavy feedback. This goes by the move's strength, because combo scaling can
+    /// leave a heavy finisher with less damage than a jab.
+    pub fn is_heavy(
+        event: &GameEvent,
+        snapshot: &GameSnapshot,
+        definitions: &BTreeMap<String, FighterDef>,
+    ) -> bool {
+        if event.kind != GameEventKind::Hit {
             return false;
         }
-        !(event.move_id.ends_with("norm_lp") || event.move_id.ends_with("norm_lk"))
+        let move_def = snapshot
+            .fighter_ids
+            .get(event.attacker.index())
+            .and_then(|id| definitions.get(id))
+            .and_then(|def| def.moves.iter().find(|m| m.id == event.move_id));
+        if let Some(move_def) = move_def {
+            return move_def.strength >= StrikeStrength::Heavy;
+        }
+        event.damage >= Self::HEAVY_DAMAGE_THRESHOLD
+            && !(event.move_id.ends_with("norm_lp") || event.move_id.ends_with("norm_lk"))
     }
 
-    pub fn sparks_from_events(events: &[GameEvent], snapshot: &GameSnapshot) -> Vec<SparkRenderEvent> {
+    pub fn sparks_from_events(
+        events: &[GameEvent],
+        snapshot: &GameSnapshot,
+        definitions: &BTreeMap<String, FighterDef>,
+    ) -> Vec<SparkRenderEvent> {
         let mut out = Vec::new();
         for e in events {
             let defender_idx = e.defender.index();
@@ -250,7 +271,7 @@ impl CombatPresentation {
             let spark_y = y + 56;
             match e.kind {
                 GameEventKind::Hit => {
-                    let heavy = Self::is_heavy(e);
+                    let heavy = Self::is_heavy(e, snapshot, definitions);
                     out.push(SparkRenderEvent {
                         tick: e.tick,
                         kind: SparkKind::Hit,
@@ -333,6 +354,7 @@ pub struct SpriteSelection;
 impl SpriteSelection {
     const IDLE_RATE: i32 = 10;
     const WALK_RATE: i32 = 6;
+    const DASH_RATE: i32 = 3;
     const HIT_RATE: i32 = 6;
     const WIN_RATE: i32 = 12;
     const DOWN_FALL_TICKS: i32 = 8;
@@ -343,6 +365,12 @@ impl SpriteSelection {
             FighterStateKind::Idle => vec![format!("idle_{}", (t / Self::IDLE_RATE) % 4)],
             FighterStateKind::WalkForward => vec![format!("walk_{}", (t / Self::WALK_RATE) % 6)],
             FighterStateKind::WalkBack => vec![format!("walk_{}", 5 - (t / Self::WALK_RATE) % 6)],
+            FighterStateKind::DashForward => {
+                vec![format!("walk_{}", (fighter.state_tick / Self::DASH_RATE) % 6)]
+            }
+            FighterStateKind::DashBack => {
+                vec![format!("walk_{}", 5 - (fighter.state_tick / Self::DASH_RATE) % 6)]
+            }
             FighterStateKind::Crouch => vec!["crouch_0".to_string()],
             FighterStateKind::JumpStartup => vec!["jump_0".to_string()],
             FighterStateKind::Airborne => {
@@ -408,6 +436,126 @@ impl SpriteSelection {
     }
 }
 
+/// The motion a fighter was last seen in, so a restart of the same one can be told apart.
+#[derive(Debug, Clone, Default)]
+struct MotionTrack {
+    serial: u32,
+    phase: MotionPhase,
+    move_id: String,
+    state_tick: i32,
+    snapshot_tick: i32,
+}
+
+/// Turns simulation state into [`MotionRenderState`], looking frame data up by roster id.
+#[derive(Debug, Clone, Default)]
+struct MotionTracker {
+    definitions: BTreeMap<String, FighterDef>,
+    tracks: [MotionTrack; 2],
+}
+
+impl MotionTracker {
+    const fn phase(kind: FighterStateKind) -> MotionPhase {
+        match kind {
+            FighterStateKind::Idle => MotionPhase::Neutral,
+            FighterStateKind::WalkForward => MotionPhase::WalkForward,
+            FighterStateKind::WalkBack => MotionPhase::WalkBack,
+            FighterStateKind::DashForward => MotionPhase::DashForward,
+            FighterStateKind::DashBack => MotionPhase::DashBack,
+            FighterStateKind::Crouch => MotionPhase::Crouch,
+            FighterStateKind::JumpStartup => MotionPhase::JumpStartup,
+            FighterStateKind::Airborne => MotionPhase::Airborne,
+            FighterStateKind::Landing => MotionPhase::Landing,
+            FighterStateKind::AttackStartup
+            | FighterStateKind::AttackActive
+            | FighterStateKind::AttackRecovery
+            | FighterStateKind::ThrowStartup => MotionPhase::Strike,
+            FighterStateKind::Throwing => MotionPhase::Throwing,
+            FighterStateKind::BeingThrown => MotionPhase::Thrown,
+            FighterStateKind::Hitstun => MotionPhase::Hitstun,
+            FighterStateKind::BlockstunStand => MotionPhase::BlockStand,
+            FighterStateKind::BlockstunCrouch => MotionPhase::BlockCrouch,
+            FighterStateKind::Knockdown => MotionPhase::Knockdown,
+            FighterStateKind::Getup => MotionPhase::Getup,
+            FighterStateKind::Ko => MotionPhase::Ko,
+            FighterStateKind::Win => MotionPhase::Win,
+        }
+    }
+
+    fn remaining(fighter: &FighterState) -> i32 {
+        let left = match fighter.kind {
+            FighterStateKind::DashForward => GroundMotion::DASH_FORWARD_TICKS - fighter.state_tick,
+            FighterStateKind::DashBack => GroundMotion::DASH_BACK_TICKS - fighter.state_tick,
+            // These two count their timer up; the rest count down.
+            FighterStateKind::JumpStartup => FighterConstants::JUMP_STARTUP_TICKS - fighter.timer,
+            FighterStateKind::Landing => FighterConstants::LANDING_TICKS - fighter.timer,
+            _ => fighter.timer,
+        };
+        left.max(0)
+    }
+
+    fn serial(&mut self, slot: usize, phase: MotionPhase, snapshot: &GameSnapshot) -> u32 {
+        let fighter = &snapshot.fighters[slot];
+        let Some(track) = self.tracks.get_mut(slot) else {
+            return 0;
+        };
+        // A fresh hit restarts the reaction even if the last one had not advanced a tick yet.
+        let struck_again = phase.is_struck()
+            && snapshot.tick != track.snapshot_tick
+            && snapshot.events.iter().any(|e| {
+                e.defender.index() == slot
+                    && matches!(
+                        e.kind,
+                        GameEventKind::Hit
+                            | GameEventKind::Block
+                            | GameEventKind::Chip
+                            | GameEventKind::ThrowHit
+                    )
+            });
+        if phase != track.phase
+            || fighter.active_move_id != track.move_id
+            || fighter.state_tick < track.state_tick
+            || struck_again
+        {
+            track.serial = track.serial.wrapping_add(1);
+            track.phase = phase;
+            track.move_id.clone_from(&fighter.active_move_id);
+        }
+        track.state_tick = fighter.state_tick;
+        track.snapshot_tick = snapshot.tick;
+        track.serial
+    }
+
+    fn motion(&mut self, slot: usize, snapshot: &GameSnapshot) -> MotionRenderState {
+        let fighter = &snapshot.fighters[slot];
+        let phase = Self::phase(fighter.kind);
+        let serial = self.serial(slot, phase, snapshot);
+        let def = snapshot
+            .fighter_ids
+            .get(slot)
+            .and_then(|id| self.definitions.get(id));
+        let strike = matches!(phase, MotionPhase::Strike | MotionPhase::Throwing);
+        let current = def
+            .filter(|_| strike)
+            .and_then(|d| d.moves.iter().find(|m| m.id == fighter.active_move_id));
+        MotionRenderState {
+            phase,
+            serial,
+            tick: fighter.state_tick.max(0),
+            remaining: Self::remaining(fighter),
+            startup: current.map_or(0, |m| m.startup),
+            active: current.map_or(0, |m| m.active),
+            recovery: current.map_or(0, |m| m.recovery),
+            heavy: current.is_some_and(|m| m.strength >= StrikeStrength::Heavy),
+            walk_speed: match phase {
+                MotionPhase::WalkForward => def.map_or(0, |d| d.walk_forward),
+                MotionPhase::WalkBack => def.map_or(0, |d| d.walk_back),
+                _ => 0,
+            },
+            rise_speed: -fighter.velocity.y.raw,
+        }
+    }
+}
+
 /// Stateful presentation bridge that emits immutable `RenderSnapshot` values for `render-bevy`.
 #[derive(Debug, Clone)]
 pub struct RenderSnapshotBuilder {
@@ -415,6 +563,7 @@ pub struct RenderSnapshotBuilder {
     pub inbox: FXEventInbox,
     pub hit_flash: HitFlashTracker,
     pub damage_trail: HUDDamageTrail,
+    motion: MotionTracker,
 }
 
 impl Default for RenderSnapshotBuilder {
@@ -430,14 +579,30 @@ impl RenderSnapshotBuilder {
             inbox: FXEventInbox::new(),
             hit_flash: HitFlashTracker::default(),
             damage_trail: HUDDamageTrail::default(),
+            motion: MotionTracker::default(),
         }
+    }
+
+    /// Supplies the frame data that animation and hit feedback go by, keyed by roster id. Without it
+    /// strikes report no frame counts, renderers play their clips at a fixed speed, and only damage
+    /// tells a heavy hit from a light one.
+    #[must_use]
+    pub fn with_definitions(mut self, definitions: BTreeMap<String, FighterDef>) -> Self {
+        self.motion.definitions = definitions;
+        self
+    }
+
+    /// The frame data given to [`Self::with_definitions`], for feedback decided outside the builder.
+    pub const fn definitions(&self) -> &BTreeMap<String, FighterDef> {
+        &self.motion.definitions
     }
 
     pub fn build(&mut self, snapshot: &GameSnapshot, stage_id: &str, dt: f64) -> RenderSnapshot {
         let fx_tick = self.fx_clock.advance(snapshot.tick, dt);
         self.inbox.receive(snapshot);
         let events = self.inbox.drain();
-        let sparks = CombatPresentation::sparks_from_events(&events, snapshot);
+        let sparks =
+            CombatPresentation::sparks_from_events(&events, snapshot, &self.motion.definitions);
 
         let mut shake_x = 0.0f32;
         let mut shake_y = 0.0f32;
@@ -485,6 +650,7 @@ impl RenderSnapshotBuilder {
                     meter: f.meter,
                     meter_cap: MatchRules::METER_CAP,
                     active_move_id: f.active_move_id.clone(),
+                    motion: self.motion.motion(i, snapshot),
                 }
             })
             .collect();
