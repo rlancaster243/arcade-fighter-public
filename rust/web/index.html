@@ -2,31 +2,46 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <title>Arcade Fighter 2.5D</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23161d2b'/%3E%3Ccircle cx='16' cy='16' r='9' fill='%23ffb347'/%3E%3C/svg%3E" />
   <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
     html, body {
       margin: 0;
       padding: 0;
-      width: 100%;
-      height: 100%;
+      width: 100dvw;
+      height: 100dvh;
       overflow: hidden;
       background: #0b0e14;
       color: #e6edf3;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
     }
     #stage-wrap {
       position: relative;
-      width: 100vw;
-      height: 100vh;
+      width: 100dvw;
+      height: 100dvh;
+      overflow: hidden;
+      background: #0b0e14;
     }
     #arcade-fighter-canvas {
       display: block;
       width: 100%;
       height: 100%;
       outline: none;
+      touch-action: none;
     }
+
+    /* Loading overlay */
     #loading-overlay {
       position: absolute;
       inset: 0;
@@ -35,9 +50,10 @@
       align-items: center;
       justify-content: center;
       gap: 12px;
+      padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
       background: radial-gradient(circle at center, #161d2b 0%, #0b0e14 70%);
       transition: opacity 0.25s ease;
-      z-index: 10;
+      z-index: 30;
     }
     #loading-overlay.hidden {
       opacity: 0;
@@ -48,21 +64,245 @@
       font-weight: 700;
       letter-spacing: 0.08em;
       text-transform: uppercase;
+      color: #ffcc40;
     }
     #loading-status {
       font-size: 0.9rem;
       color: #9ba7b4;
+      text-align: center;
+      padding: 0 24px;
+    }
+
+    /* Portrait rotate-to-landscape prompt (mobile touch devices in portrait only) */
+    #rotate-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      padding: max(24px, env(safe-area-inset-top, 24px)) 24px max(24px, env(safe-area-inset-bottom, 24px));
+      background: radial-gradient(circle at center, #151d2e 0%, #070a12 75%);
+      text-align: center;
+    }
+    #rotate-overlay svg {
+      width: 68px;
+      height: 68px;
+      color: #ffcc40;
+      animation: rotate-wiggle 2.2s ease-in-out infinite;
+    }
+    #rotate-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: #f5f7ff;
+    }
+    #rotate-sub {
+      font-size: 0.9rem;
+      color: #9ba7b4;
+      max-width: 280px;
+      line-height: 1.4;
+    }
+    @keyframes rotate-wiggle {
+      0%, 100% { transform: rotate(0deg); }
+      40%, 60% { transform: rotate(-90deg); }
+    }
+    @media (orientation: portrait) and (pointer: coarse) {
+      #rotate-overlay {
+        display: flex;
+      }
+      #touch-controls {
+        display: none !important;
+      }
+    }
+
+    /* Multi-touch landscape overlay: hidden on desktop mouse/keyboard */
+    #touch-controls {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      pointer-events: none;
+      padding:
+        max(6px, env(safe-area-inset-top, 6px))
+        max(10px, env(safe-area-inset-right, 10px))
+        max(8px, env(safe-area-inset-bottom, 8px))
+        max(10px, env(safe-area-inset-left, 10px));
+    }
+    @media (pointer: coarse) {
+      #touch-controls {
+        display: block;
+      }
+    }
+
+    /* Virtual D-Pad (bottom-left) */
+    #dpad-zone {
+      position: absolute;
+      left: max(14px, env(safe-area-inset-left, 14px));
+      bottom: max(10px, env(safe-area-inset-bottom, 10px));
+      width: 122px;
+      height: 122px;
+      border-radius: 50%;
+      background: rgba(12, 18, 32, 0.42);
+      border: 2px solid rgba(64, 214, 255, 0.38);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      pointer-events: auto;
+      touch-action: none;
+    }
+    #dpad-knob {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 44px;
+      height: 44px;
+      margin-left: -22px;
+      margin-top: -22px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, rgba(64, 214, 255, 0.72), rgba(20, 48, 74, 0.78));
+      border: 2px solid rgba(255, 255, 255, 0.55);
+      transition: transform 0.04s linear;
+      pointer-events: none;
+    }
+    .dpad-arrow {
+      position: absolute;
+      font-size: 12px;
+      font-weight: 700;
+      color: rgba(230, 237, 243, 0.52);
+      pointer-events: none;
+    }
+    .dpad-up    { top: 7px;    left: 50%; transform: translateX(-50%); }
+    .dpad-down  { bottom: 7px; left: 50%; transform: translateX(-50%); }
+    .dpad-left  { left: 9px;   top: 50%;  transform: translateY(-50%); }
+    .dpad-right { right: 9px;  top: 50%;  transform: translateY(-50%); }
+    .dpad-arrow.lit { color: #ffcc40; }
+
+    /* 6-Button Fight Pad (bottom-right) */
+    #fight-pad {
+      position: absolute;
+      right: max(14px, env(safe-area-inset-right, 14px));
+      bottom: max(10px, env(safe-area-inset-bottom, 10px));
+      display: grid;
+      grid-template-columns: repeat(3, 50px);
+      grid-template-rows: repeat(2, 46px);
+      gap: 7px;
+      pointer-events: auto;
+      touch-action: none;
+    }
+    .tbtn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: #f5f7ff;
+      background: rgba(12, 18, 32, 0.52);
+      border: 2px solid rgba(255, 255, 255, 0.28);
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+      pointer-events: auto;
+      touch-action: none;
+      transition: transform 0.05s ease, background 0.05s ease, border-color 0.05s ease;
+    }
+    .tbtn.active {
+      transform: scale(0.92);
+      background: rgba(255, 204, 64, 0.45);
+      border-color: #ffcc40;
+    }
+    .tbtn-lp  { border-color: rgba(64, 214, 255, 0.65); }
+    .tbtn-hp  { border-color: rgba(255, 204, 64, 0.72); }
+    .tbtn-lk  { border-color: rgba(64, 214, 255, 0.65); }
+    .tbtn-hk  { border-color: rgba(255, 107, 66, 0.78); }
+    .tbtn-thr { border-color: rgba(196, 130, 255, 0.70); font-size: 10px; }
+    .tbtn-blk { border-color: rgba(140, 220, 160, 0.65); font-size: 11px; }
+
+    /* Bottom-center compact menu & pause pills */
+    #util-bar {
+      position: absolute;
+      left: 50%;
+      bottom: max(10px, env(safe-area-inset-bottom, 10px));
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      pointer-events: auto;
+      touch-action: none;
+    }
+    .util-pill {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: #e6edf3;
+      background: rgba(12, 18, 32, 0.56);
+      border: 1.5px solid rgba(255, 255, 255, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: auto;
+      touch-action: none;
+    }
+    .util-pill-ok {
+      border-color: rgba(255, 204, 64, 0.75);
+      color: #ffcc40;
+    }
+    .util-pill.active {
+      background: rgba(255, 204, 64, 0.35);
+      border-color: #ffcc40;
+      transform: scale(0.94);
     }
   </style>
 </head>
 <body>
   <div id="stage-wrap">
     <canvas id="arcade-fighter-canvas" tabindex="0"></canvas>
+
     <div id="loading-overlay">
       <div id="loading-title">Arcade Fighter 2.5D</div>
       <div id="loading-status">Loading WebAssembly runtime and 3D assets...</div>
     </div>
+
+    <div id="rotate-overlay" role="alert" aria-live="polite">
+      <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="19" y="8" width="26" height="48" rx="5" />
+        <line x1="28" y1="49" x2="36" y2="49" />
+        <path d="M51 22a18 18 0 0 0-8-11" />
+        <polyline points="48 11 43 11 44 16" />
+      </svg>
+      <div id="rotate-title">Rotate your device to landscape to play</div>
+      <div id="rotate-sub">Arcade Fighter is optimized for horizontal widescreen combat and multi-touch controls.</div>
+    </div>
+
+    <div id="touch-controls" aria-label="Touch Controls">
+      <div id="dpad-zone">
+        <span class="dpad-arrow dpad-up" data-dir="up">&#9650;</span>
+        <span class="dpad-arrow dpad-down" data-dir="down">&#9660;</span>
+        <span class="dpad-arrow dpad-left" data-dir="left">&#9664;</span>
+        <span class="dpad-arrow dpad-right" data-dir="right">&#9654;</span>
+        <div id="dpad-knob"></div>
+      </div>
+
+      <div id="util-bar">
+        <div class="util-pill" data-keys="Escape">BACK</div>
+        <div class="util-pill" data-keys="Tab">PAUSE</div>
+        <div class="util-pill util-pill-ok" data-keys="Enter">OK / START</div>
+      </div>
+
+      <div id="fight-pad">
+        <div class="tbtn tbtn-lp"  data-keys="KeyU">LP</div>
+        <div class="tbtn tbtn-hp"  data-keys="KeyI">HP</div>
+        <div class="tbtn tbtn-thr" data-keys="KeyU,KeyJ">THROW</div>
+        <div class="tbtn tbtn-lk"  data-keys="KeyJ">LK</div>
+        <div class="tbtn tbtn-hk"  data-keys="KeyK">HK</div>
+        <div class="tbtn tbtn-blk" data-keys="KeyA">BLK</div>
+      </div>
+    </div>
   </div>
+
   <script type="module">
     import init from "./game-app.js";
 
@@ -74,6 +314,181 @@
       overlay.classList.add("hidden");
       canvas.focus();
     }
+
+    // --- Multi-touch virtual keyboard bridge ---
+    const KEY_MAP = {
+      KeyW: { key: "w", keyCode: 87 },
+      KeyA: { key: "a", keyCode: 65 },
+      KeyS: { key: "s", keyCode: 83 },
+      KeyD: { key: "d", keyCode: 68 },
+      KeyU: { key: "u", keyCode: 85 },
+      KeyI: { key: "i", keyCode: 73 },
+      KeyJ: { key: "j", keyCode: 74 },
+      KeyK: { key: "k", keyCode: 75 },
+      Enter: { key: "Enter", keyCode: 13 },
+      Escape: { key: "Escape", keyCode: 27 },
+      Tab: { key: "Tab", keyCode: 9 },
+    };
+
+    // Reference-count each held key so overlapping multi-touch buttons (e.g. LP + THROW) never cancel early.
+    const keyCounts = new Map();
+
+    function dispatchKey(type, code) {
+      const info = KEY_MAP[code] || { key: code, keyCode: 0 };
+      const ev = new KeyboardEvent(type, {
+        code,
+        key: info.key,
+        keyCode: info.keyCode,
+        which: info.keyCode,
+        bubbles: true,
+        cancelable: true,
+      });
+      canvas.dispatchEvent(ev);
+      window.dispatchEvent(ev);
+    }
+
+    function pressKey(code) {
+      const count = keyCounts.get(code) || 0;
+      keyCounts.set(code, count + 1);
+      if (count === 0) {
+        canvas.focus({ preventScroll: true });
+        dispatchKey("keydown", code);
+      }
+    }
+
+    function releaseKey(code) {
+      const count = keyCounts.get(code) || 0;
+      if (count <= 1) {
+        keyCounts.delete(code);
+        if (count === 1) dispatchKey("keyup", code);
+      } else {
+        keyCounts.set(code, count - 1);
+      }
+    }
+
+    // Bind fight-pad and utility buttons with independent pointerId tracking
+    const activeButtonPointers = new Map();
+    document.querySelectorAll("[data-keys]").forEach((el) => {
+      const codes = el.dataset.keys.split(",");
+      const down = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeButtonPointers.has(e.pointerId)) return;
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        activeButtonPointers.set(e.pointerId, { el, codes });
+        el.classList.add("active");
+        for (const c of codes) pressKey(c);
+      };
+      const up = (e) => {
+        const entry = activeButtonPointers.get(e.pointerId);
+        if (!entry || entry.el !== el) return;
+        e.preventDefault();
+        activeButtonPointers.delete(e.pointerId);
+        el.classList.remove("active");
+        for (const c of entry.codes) releaseKey(c);
+      };
+      el.addEventListener("pointerdown", down, { passive: false });
+      el.addEventListener("pointerup", up, { passive: false });
+      el.addEventListener("pointercancel", up, { passive: false });
+    });
+
+    // Virtual 8-way D-Pad (bottom-left)
+    const dpadZone = document.getElementById("dpad-zone");
+    const dpadKnob = document.getElementById("dpad-knob");
+    const dpadArrows = {
+      up: dpadZone.querySelector('[data-dir="up"]'),
+      down: dpadZone.querySelector('[data-dir="down"]'),
+      left: dpadZone.querySelector('[data-dir="left"]'),
+      right: dpadZone.querySelector('[data-dir="right"]'),
+    };
+    let dpadPointerId = null;
+    const dpadState = { up: false, down: false, left: false, right: false };
+    const DIR_KEYS = { up: "KeyW", down: "KeyS", left: "KeyA", right: "KeyD" };
+
+    function setDpadDirs(next) {
+      for (const dir of ["up", "down", "left", "right"]) {
+        const want = Boolean(next[dir]);
+        if (want !== dpadState[dir]) {
+          dpadState[dir] = want;
+          if (want) pressKey(DIR_KEYS[dir]);
+          else releaseKey(DIR_KEYS[dir]);
+          dpadArrows[dir]?.classList.toggle("lit", want);
+        }
+      }
+    }
+
+    function updateDpadFromPoint(clientX, clientY) {
+      const rect = dpadZone.getBoundingClientRect();
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      const dx = clientX - cx;
+      const dy = clientY - cy;
+      const radius = rect.width * 0.5;
+      const dist = Math.hypot(dx, dy);
+      const maxKnob = radius * 0.48;
+      const clamped = Math.min(dist, maxKnob);
+      const angle = Math.atan2(dy, dx);
+      const kx = dist > 1 ? Math.cos(angle) * clamped : 0;
+      const ky = dist > 1 ? Math.sin(angle) * clamped : 0;
+      dpadKnob.style.transform = "translate(" + kx.toFixed(1) + "px, " + ky.toFixed(1) + "px)";
+
+      if (dist < radius * 0.18) {
+        setDpadDirs({ up: false, down: false, left: false, right: false });
+        return;
+      }
+      const nx = dx / dist;
+      const ny = dy / dist;
+      // sin(22.5 deg) ~= 0.3827 gives crisp 8-way + diagonal zones
+      const T = 0.3827;
+      setDpadDirs({
+        left: nx < -T,
+        right: nx > T,
+        up: ny < -T,
+        down: ny > T,
+      });
+    }
+
+    function resetDpad() {
+      dpadPointerId = null;
+      dpadKnob.style.transform = "translate(0px, 0px)";
+      setDpadDirs({ up: false, down: false, left: false, right: false });
+    }
+
+    dpadZone.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (dpadPointerId !== null) return;
+      dpadPointerId = e.pointerId;
+      try { dpadZone.setPointerCapture(e.pointerId); } catch (_) {}
+      updateDpadFromPoint(e.clientX, e.clientY);
+    }, { passive: false });
+
+    dpadZone.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== dpadPointerId) return;
+      e.preventDefault();
+      updateDpadFromPoint(e.clientX, e.clientY);
+    }, { passive: false });
+
+    dpadZone.addEventListener("pointerup", (e) => {
+      if (e.pointerId !== dpadPointerId) return;
+      e.preventDefault();
+      resetDpad();
+    }, { passive: false });
+
+    dpadZone.addEventListener("pointercancel", (e) => {
+      if (e.pointerId !== dpadPointerId) return;
+      resetDpad();
+    }, { passive: false });
+
+    // Release all virtual keys if the tab loses focus or rotates to portrait
+    window.addEventListener("blur", () => {
+      resetDpad();
+      for (const [pid, entry] of activeButtonPointers.entries()) {
+        entry.el.classList.remove("active");
+        for (const c of entry.codes) releaseKey(c);
+        activeButtonPointers.delete(pid);
+      }
+    });
 
     init()
       .then(() => {

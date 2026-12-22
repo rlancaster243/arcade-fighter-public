@@ -749,3 +749,27 @@ fn every_screen_renders_with_supported_glyphs() {
     }
     assert_eq!(counts[0], counts[1], "rebuilds must not leak nodes");
 }
+
+#[test]
+fn character_select_fits_mobile_landscape_viewports() {
+    for (w, h) in [(852, 393), (667, 375), (1280, 720)] {
+        let screen = MenuScreen::CharacterSelect(CharacterSelectContext::Arcade {
+            player_fighter: FighterPick::from_index(0),
+        });
+        let mut ui = Harness::new(screen, None).with_layout(w, h);
+        ui.menu().character_cursor = 0;
+        ui.frames(30);
+        let cards = ui.rects::<RosterCard>();
+        assert_eq!(cards.len(), FighterRoster::count());
+        for (idx, card) in cards.iter().enumerate() {
+            assert!(
+                card.min.x >= -1.0 && card.max.x <= w as f32 + 1.0,
+                "{w}x{h} card {idx} horizontal overflow: {card:?}"
+            );
+            assert!(
+                card.min.y >= -1.0 && card.max.y <= h as f32 + 1.0,
+                "{w}x{h} card {idx} vertical overflow: {card:?}"
+            );
+        }
+    }
+}

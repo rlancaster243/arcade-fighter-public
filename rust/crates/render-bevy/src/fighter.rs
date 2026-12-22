@@ -67,14 +67,25 @@ fn textures(
 ) -> Option<[Handle<Image>; 3]> {
     let t = e.p2_textures.as_ref()?;
     let uri = |path: &str| meshy_asset_uri(root.0.as_deref(), path);
+    let srgb = |path: String| {
+        server
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| {
+                s.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            })
+            .load(path)
+    };
     let linear = |path: String| {
         server
             .load_builder()
-            .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
+            .with_settings(|s: &mut ImageLoaderSettings| {
+                s.is_srgb = false;
+                s.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            })
             .load(path)
     };
     Some([
-        server.load(uri(&t.basecolor)?),
+        srgb(uri(&t.basecolor)?),
         linear(uri(&t.metallic_roughness)?),
         linear(uri(&t.normal)?),
     ])
@@ -145,7 +156,21 @@ pub(super) fn sync(
             let bundles: Vec<_> = e
                 .anim_glb_paths
                 .iter()
-                .filter_map(|path| Some((path.clone(), server.load(uri(path)?))))
+                .filter_map(|anim_path| {
+                    let asset_uri = uri(anim_path)?;
+                    let handle = if anim_path == &e.glb_path {
+                        server
+                            .load_builder()
+                            .with_settings(meshy::primary_glb_settings)
+                            .load(asset_uri)
+                    } else {
+                        server
+                            .load_builder()
+                            .with_settings(meshy::secondary_anim_glb_settings)
+                            .load(asset_uri)
+                    };
+                    Some((anim_path.clone(), handle))
+                })
                 .collect();
             entity.insert((
                 meshy::scene(server, path),

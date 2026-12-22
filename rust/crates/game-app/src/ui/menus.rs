@@ -476,15 +476,15 @@ fn character_select(
     });
 
     let count = FighterRoster::count();
-    let dense = count > 9;
+    let dense = count > 7;
     p.spawn(Node {
         width: pct(100.0),
         flex_wrap: FlexWrap::Wrap,
         justify_content: JustifyContent::Center,
         flex_shrink: 0.0,
-        column_gap: px(10.0),
-        row_gap: px(10.0),
-        margin: UiRect::vertical(px(10.0)),
+        column_gap: px(8.0),
+        row_gap: px(8.0),
+        margin: UiRect::vertical(px(6.0)),
         ..default()
     })
     .with_children(|grid| {
@@ -528,7 +528,7 @@ fn roster_card(
     asset_server: Option<&AssetServer>,
 ) {
     let f = fighter_profile(id);
-    let (width, crest) = if dense { (108.0, 48.0) } else { (128.0, 74.0) };
+    let (width, crest) = if dense { (108.0, 56.0) } else { (128.0, 74.0) };
     let edge = match (locked, focus) {
         // Both players on one card: split the frame between their colors.
         (Some(lock), Some(cursor)) => BorderColor {
@@ -599,16 +599,16 @@ fn fighter_panel(
         .spawn((
             FighterPanel,
             Node {
-                width: px(330.0),
+                width: px(320.0),
                 max_width: pct(42.0),
-                padding: UiRect::axes(px(16.0), px(13.0)),
+                padding: UiRect::axes(px(14.0), px(10.0)),
                 border: if s.side == 0 {
                     UiRect::left(px(6.0))
                 } else {
                     UiRect::right(px(6.0))
                 },
                 border_radius: BorderRadius::all(px(8.0)),
-                ..column(9.0)
+                ..column(6.0)
             },
             BackgroundColor(PANEL),
             BorderColor::all(if s.active { color } else { color.with_alpha(0.5) }),
@@ -632,7 +632,7 @@ fn fighter_panel(
             };
             let f = fighter_profile(id);
             panel.spawn(row(12.0)).with_children(|r| {
-                portrait_box(r, id, &f.monogram(), f.accent, 80.0, asset_server);
+                portrait_box(r, id, &f.monogram(), f.accent, 68.0, asset_server);
                 r.spawn(Node {
                     flex_shrink: 1.0,
                     min_width: px(0.0),

@@ -56,7 +56,17 @@ fn camera_position(c: CameraSnapshot) -> Vec3 {
 /// Computes the framed 3D camera position from the snapshot so:
 /// 1. High jumps for all fighters stay cleanly below the top HUD bar, while keeping the floor visible.
 /// 2. Cornered or widely separated fighters on all 4 stages (including wider stage4) never clip off-screen.
+#[cfg(test)]
 pub(super) fn framed_camera_position(s: &RenderSnapshot, manifest: &MeshyManifest) -> Vec3 {
+    framed_camera_position_for_aspect(s, manifest, ASPECT_RATIO)
+}
+
+pub(super) fn framed_camera_position_for_aspect(
+    s: &RenderSnapshot,
+    manifest: &MeshyManifest,
+    aspect_ratio: f32,
+) -> Vec3 {
+    let aspect = aspect_ratio.clamp(1.2, 2.4);
     let base = camera_position(s.camera);
     if s.fighters.is_empty() {
         return base;
@@ -83,13 +93,13 @@ pub(super) fn framed_camera_position(s: &RenderSnapshot, manifest: &MeshyManifes
     let base_half_h = HEIGHT * 0.5;
     let hud_scale = 1.0 - 2.0 * HUD_TOP_FRACTION; // top safe Y = cam_y + hud_scale * half_h
 
-    let min_half_h_for_x = req_half_w / ASPECT_RATIO;
+    let min_half_h_for_x = req_half_w / aspect;
     let min_half_h_for_y = (max_head_y + FLOOR_BOTTOM_MARGIN) / (1.0 + hud_scale);
     let desired_half_h = base_half_h.max(min_half_h_for_x).max(min_half_h_for_y);
 
     let cam_z = (DISTANCE * (desired_half_h / base_half_h)).clamp(DISTANCE, MAX_DISTANCE);
     let half_h = base_half_h * (cam_z / DISTANCE);
-    let half_w = half_h * ASPECT_RATIO;
+    let half_w = half_h * aspect;
 
     let shake_dx = -s.camera.shake_x / PIXELS_PER_METER;
     let shake_dy = -s.camera.shake_y / PIXELS_PER_METER;
@@ -148,8 +158,14 @@ pub(super) fn track(
         "stage4" => Color::srgb(0.32, 0.20, 0.11),
         _ => Color::srgb(0.14, 0.20, 0.28),
     };
-    let cam_pos = framed_camera_position(s, &manifest.0);
+    let mut tracked_cam_x = ARENA_CENTER_X;
     for (mut t, mut camera, mut fog) in &mut cameras {
+        let aspect = camera
+            .logical_viewport_size()
+            .filter(|sz| sz.x > 0.0 && sz.y > 0.0)
+            .map_or(ASPECT_RATIO, |sz| sz.x / sz.y);
+        let cam_pos = framed_camera_position_for_aspect(s, &manifest.0, aspect);
+        tracked_cam_x = cam_pos.x;
         t.translation = cam_pos;
         camera.clear_color = horizon.into();
         fog.color = horizon;
@@ -158,7 +174,7 @@ pub(super) fn track(
             end: 21.0,
         };
     }
-    let parallax_dx = (cam_pos.x - ARENA_CENTER_X) * BACKDROP_PARALLAX;
+    let parallax_dx = (tracked_cam_x - ARENA_CENTER_X) * BACKDROP_PARALLAX;
     for (mut t, bd) in &mut backdrops {
         t.translation.x = bd.base_x + parallax_dx;
     }

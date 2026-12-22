@@ -334,13 +334,35 @@ fn load_meshy_assets(config: &AppConfig) -> (MeshyManifest, Option<std::path::Pa
 fn primary_window() -> Window {
     #[cfg(target_arch = "wasm32")]
     {
-        Window {
+        let scale_factor_override = web_sys::window().and_then(|win| {
+            let dpr = win.device_pixel_ratio() as f32;
+            if !dpr.is_finite() || dpr <= 0.0 {
+                return None;
+            }
+            let coarse = win
+                .match_media("(pointer: coarse)")
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.matches());
+            let narrow = win
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .is_some_and(|w| w <= 1024.0);
+            let cap = if coarse || narrow { 1.5 } else { 2.0 };
+            (dpr > cap).then_some(cap)
+        });
+        let mut window = Window {
             title: "Arcade Fighter 2.5D".into(),
             canvas: Some("#arcade-fighter-canvas".into()),
             fit_canvas_to_parent: true,
             prevent_default_event_handling: true,
             ..default()
+        };
+        if let Some(scale) = scale_factor_override {
+            window.resolution.set_scale_factor_override(Some(scale));
         }
+        window
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -371,6 +393,9 @@ fn main() {
         "content",
         AssetSourceBuilder::platform_default(&content_dir_str, None),
     );
+
+    #[cfg(target_arch = "wasm32")]
+    app.insert_resource(bevy::light::DirectionalLightShadowMap { size: 1024 });
 
     app.add_plugins(
         DefaultPlugins
