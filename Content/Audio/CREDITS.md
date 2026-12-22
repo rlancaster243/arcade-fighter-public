@@ -26,3 +26,14 @@ peak-normalised to 0.9. Playback level is set by `gainQ8` in `manifest.json`.
 
 The remaining clips (`special`, `super`, `round_start`, `whiff`, `time_over`, `ambient_bells`)
 are synthesized by `FightCore/Tests/ContentTests/L10/helpers/gen_l10_assets.sh`.
+
+
+## Itch.io combat SFX upgrade (2026-12-22)
+
+`hit_light.wav`, `hit_heavy.wav`, `block.wav`, `special.wav`, `super.wav`, `throw.wav`, `ko.wav` and `whiff.wav`
+now come from "Combat & Impacts SFX — 34 Free Sound Effects" by synthforge-sfx
+(https://synthforge-sfx.itch.io/combat-impacts-sfx-free), under its royalty-free commercial license;
+no attribution is required, and credit is given here anyway. `whiff.wav` (`swing_whoosh_01`) has its
+leading ~45 ms of near-silence trimmed. `round_start.wav`, `time_over.wav` and `ambient_bells.wav`
+are unchanged synthesized cues. The earlier CC0 and synthesized versions of the 8 replaced clips are
+kept outside the repo in the original backup; the notes above describe those earlier versions.
