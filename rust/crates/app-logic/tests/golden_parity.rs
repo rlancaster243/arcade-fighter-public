@@ -404,7 +404,7 @@ fn run_scenario(scenario: &Scenario, repo_root: &Path) -> Vec<u64> {
 fn golden_expected_hashes_all_2557_ticks_match_exact() {
     let repo_root = ContentPaths::repo_root();
     let catalog_path =
-        repo_root.join("FightCore/Tests/FightCoreTests/Contracts/expected-hashes.json");
+        repo_root.join("rust/crates/fight-core/tests/contracts/expected-hashes.json");
     let data = fs::read(&catalog_path).expect("read expected-hashes.json");
     let catalog: ExpectedHashesCatalog =
         serde_json::from_slice(&data).expect("decode expected-hashes.json");

@@ -138,11 +138,16 @@ struct Clip {
 pub(super) struct Playback {
     slot: u8,
     clips: Vec<Clip>,
-    hips: Option<Entity>,
+    hips: Option<(Entity, f32)>,
 }
 
 #[derive(Component)]
-pub(super) struct StripMotion;
+pub(super) struct StripMotion {
+    pub(super) slot: u8,
+    pub(super) rest_y: f32,
+    pub(super) strip_xz: bool,
+    pub(super) jump_clip: bool,
+}
 
 pub(super) fn bind(
     mut commands: Commands,
@@ -151,7 +156,7 @@ pub(super) fn bind(
     mut graphs: ResMut<Assets<AnimationGraph>>,
     rigs: Query<(Entity, &Fighter, &Bundles)>,
     children: Query<&Children>,
-    names: Query<&Name>,
+    bones: Query<(&Name, &Transform)>,
     players: Query<(), With<AnimationPlayer>>,
 ) {
     for (entity, rig, bundles) in &rigs {
@@ -164,15 +169,15 @@ pub(super) fn bind(
         let Some(entry) = manifest.0.fighter(&rig.id) else {
             continue;
         };
-        let hips = children.iter_descendants(entity).find(|id| {
-            names
-                .get(*id)
-                .is_ok_and(|n| n.as_str() == entry.root_motion.root_bone)
-        });
         // Don't publish a partial graph while the second bundle is still loading.
         if bundles.0.iter().any(|(_, h)| !gltfs.contains(h)) {
             continue;
         }
+        // Capture the local bind pose before the animation graph writes to it.
+        let hips = children.iter_descendants(entity).find_map(|id| {
+            let (name, transform) = bones.get(id).ok()?;
+            (name.as_str() == entry.root_motion.root_bone).then_some((id, transform.translation.y))
+        });
         let mut graph = AnimationGraph::new();
         let mut clips = Vec::new();
         for (path, handle) in &bundles.0 {
@@ -235,27 +240,41 @@ pub(super) fn sample(
         let time = sample_clip_time_secs(tick, mapping, asset.duration());
         if !player.is_playing_animation(clip.node) {
             player.stop_all();
-            if let Some(hips) = playback.hips {
-                if mapping.strip_hips_xz
+            if let Some((hips, rest_y)) = playback.hips {
+                let strip_xz = mapping.strip_hips_xz
                     && manifest
                         .0
                         .fighter(&f.fighter_id)
-                        .is_some_and(|e| e.root_motion.strip_hips_xz)
-                {
-                    commands.entity(hips).insert(StripMotion);
-                } else {
-                    commands.entity(hips).remove::<StripMotion>();
-                }
+                        .is_some_and(|e| e.root_motion.strip_hips_xz);
+                commands.entity(hips).insert(StripMotion {
+                    slot: playback.slot,
+                    rest_y,
+                    strip_xz,
+                    jump_clip: clip.name == "Regular_Jump",
+                });
             }
         }
         player.play(clip.node).pause().set_seek_time(time);
     }
 }
 
-pub(super) fn strip_motion(mut hips: Query<&mut Transform, With<StripMotion>>) {
-    for mut t in &mut hips {
-        t.translation.x = 0.;
-        t.translation.z = 0.;
+pub(super) fn strip_motion(
+    latest: Res<LatestRenderSnapshot>,
+    mut hips: Query<(&StripMotion, &mut Transform)>,
+) {
+    let Some(s) = &latest.0 else { return };
+    for (motion, mut t) in &mut hips {
+        if motion.strip_xz {
+            t.translation.x = 0.;
+            t.translation.z = 0.;
+        }
+        let Some(f) = s.fighters.iter().find(|f| f.slot == motion.slot) else {
+            continue;
+        };
+        // Placement already supplies elevation. Landing can reuse the jump clip's tail.
+        if f.scene_y > 32 || (motion.jump_clip && !f.pose_key.starts_with("land")) {
+            t.translation.y = motion.rest_y;
+        }
     }
 }
 

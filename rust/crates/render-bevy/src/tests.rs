@@ -113,6 +113,52 @@ fn offline_scene_switch_and_fx_lifetime() {
     assert_eq!(count::<effects::Burst>(&mut app), 0);
 }
 
+#[test]
+fn airborne_hips_use_rest_height_until_landing() {
+    let mut app = App::new();
+    app.insert_resource(LatestRenderSnapshot(Some(snapshot())))
+        .add_systems(PostUpdate, fighter::strip_motion);
+    let hips = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            fighter::StripMotion {
+                slot: 1,
+                rest_y: 0.9,
+                strip_xz: false,
+                jump_clip: true,
+            },
+        ))
+        .id();
+
+    for (pose, scene_y, jump_clip, sampled_y, expected_y) in [
+        ("jump_0", 32, true, 1.2, 0.9),
+        ("jump_1", 80, true, 2.4, 0.9),
+        ("air_hk", 76, false, 1.6, 0.9),
+        ("hit_0", 48, false, 0.7, 0.9),
+        ("hit_0", 32, false, 0.7, 0.7),
+        ("land_0", 32, true, 0.6, 0.6),
+        ("crouch_0", 32, false, 0.5, 0.5),
+    ] {
+        let world = app.world_mut();
+        let mut latest = world.resource_mut::<LatestRenderSnapshot>();
+        let f = &mut latest.0.as_mut().unwrap().fighters[1];
+        f.pose_key = pose.into();
+        f.scene_y = scene_y;
+        world
+            .get_mut::<fighter::StripMotion>(hips)
+            .unwrap()
+            .jump_clip = jump_clip;
+        world.get_mut::<Transform>(hips).unwrap().translation.y = sampled_y;
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(hips).unwrap().translation.y,
+            expected_y,
+            "{pose}"
+        );
+    }
+}
+
 fn scenes_loaded(app: &mut App) -> bool {
     let world = app.world_mut();
     let mut roots = world.query::<&WorldAssetRoot>();
