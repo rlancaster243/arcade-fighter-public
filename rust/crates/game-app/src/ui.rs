@@ -70,6 +70,7 @@ pub struct MenuBodyText;
 
 pub fn setup_ui_overlay(mut commands: Commands, mut schedules: ResMut<Schedules>) {
     commands.init_resource::<ArcadeUiState>();
+    detect_touch_controls(commands.reborrow());
     commands
         .spawn((UiOverlayRoot, theme::cover()))
         .with_children(|root| {
@@ -89,6 +90,7 @@ pub fn setup_ui_overlay(mut commands: Commands, mut schedules: ResMut<Schedules>
             hud::sync_combos,
             hud::sync_banner,
             menus::sync_menu,
+            hide_hint_bars_under_touch_controls,
             theme::animate_pulses,
         )
             .chain()
@@ -177,3 +179,36 @@ pub fn update_ui_overlay(
 
 #[cfg(test)]
 mod tests;
+
+/// True when the page shows the on-screen touch controls (`(pointer: coarse)`, as in
+/// `web/index.html`). Those controls cover the bottom-center keyboard hint bar, so the bar is
+/// hidden there. Always false on native builds.
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct TouchControlsShown(pub bool);
+
+fn detect_touch_controls(mut commands: Commands) {
+    #[cfg(target_arch = "wasm32")]
+    let shown = web_sys::window()
+        .and_then(|win| win.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|m| m.matches());
+    #[cfg(not(target_arch = "wasm32"))]
+    let shown = false;
+    commands.insert_resource(TouchControlsShown(shown));
+}
+
+/// Hides the keyboard hint bars while the touch controls are on screen (they overlap them).
+/// Hiding with Visibility keeps the bar's layout space, so the screens above it do not shift
+/// down into the touch buttons.
+fn hide_hint_bars_under_touch_controls(
+    touch: Option<Res<TouchControlsShown>>,
+    mut bars: Query<&mut Visibility, With<menus::HintBar>>,
+) {
+    if !touch.is_some_and(|t| t.0) {
+        return;
+    }
+    for mut vis in &mut bars {
+        if *vis != Visibility::Hidden {
+            *vis = Visibility::Hidden;
+        }
+    }
+}

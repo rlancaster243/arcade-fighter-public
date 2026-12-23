@@ -773,3 +773,132 @@ fn character_select_fits_mobile_landscape_viewports() {
         }
     }
 }
+
+/// The corner HUD portraits must follow the HUD container: hidden on every non-match screen
+/// (the attract snapshot is present there) and shown, with the locked-in fighters, in a match.
+#[test]
+fn crest_portraits_stay_hidden_outside_matches() {
+    // `with_layout` adds the asset plugins, so the portrait images exist as in the real game.
+    let mut h = Harness::new(MenuScreen::Title, Some(snapshot())).with_layout(1280, 720);
+    let portraits = |h: &mut Harness| {
+        let world = h.app.world_mut();
+        let mut found: Vec<(usize, Visibility, String)> = world
+            .query::<(&HudPart, &Visibility, &ImageNode)>()
+            .iter(world)
+            .filter_map(|(part, vis, img)| match part {
+                HudPart::CrestPortrait(s) => Some((
+                    *s,
+                    *vis,
+                    img.image
+                        .path()
+                        .map(|p| p.path().to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )),
+                _ => None,
+            })
+            .collect();
+        found.sort_by_key(|p| p.0);
+        found
+    };
+    let menus = [
+        MenuScreen::Title,
+        MenuScreen::MainMenu,
+        MenuScreen::ArcadeLadder,
+        MenuScreen::VersusSetup,
+        MenuScreen::CharacterSelect(CharacterSelectContext::Versus {
+            selecting: PlayerSlot::P1,
+            p1: None,
+            p2: None,
+        }),
+        MenuScreen::Settings(SettingsPane::Display),
+    ];
+    for screen in menus {
+        h.menu().screen = screen.clone();
+        h.frames(3);
+        assert_eq!(h.visibility::<HudContainer>(), Visibility::Hidden, "{screen:?}");
+        for (side, vis, _) in portraits(&mut h) {
+            assert_ne!(
+                vis,
+                Visibility::Visible,
+                "P{} portrait ignores the hidden HUD on {screen:?}",
+                side + 1
+            );
+        }
+        assert_eq!(portraits(&mut h).len(), 2);
+    }
+
+    // Match: both portraits shown through the visible HUD, loaded for the match fighters.
+    h.menu().screen = MenuScreen::InMatch(arcade_setup());
+    h.frames(3);
+    assert_eq!(h.visibility::<HudContainer>(), Visibility::Visible);
+    let shown = portraits(&mut h);
+    assert!(shown.iter().all(|(_, v, _)| *v == Visibility::Inherited), "{shown:?}");
+    assert!(shown[0].2.ends_with("portraits/kestrel.png"), "{shown:?}");
+    assert!(shown[1].2.ends_with("portraits/bruno.png"), "{shown:?}");
+
+    // Pause keeps the HUD and its portraits.
+    h.menu().screen = MenuScreen::MatchPaused(arcade_setup());
+    h.frames(2);
+    assert!(portraits(&mut h).iter().all(|(_, v, _)| *v != Visibility::Visible));
+    assert_eq!(h.visibility::<HudContainer>(), Visibility::Visible);
+
+    // Leaving the match for character select and starting a new one with other fighters.
+    h.menu().screen = MenuScreen::MainMenu;
+    h.frames(2);
+    assert!(portraits(&mut h).iter().all(|(_, v, _)| *v != Visibility::Visible));
+    {
+        let s = h.snap();
+        s.fighters[0].fighter_id = "bruno".into();
+        s.fighters[1].fighter_id = "kestrel".into();
+    }
+    h.menu().screen = MenuScreen::InMatch(arcade_setup());
+    h.frames(3);
+    let swapped = portraits(&mut h);
+    assert!(swapped.iter().all(|(_, v, _)| *v == Visibility::Inherited), "{swapped:?}");
+    assert!(swapped[0].2.ends_with("portraits/bruno.png"), "{swapped:?}");
+    assert!(swapped[1].2.ends_with("portraits/kestrel.png"), "{swapped:?}");
+}
+
+/// On touch devices the on-screen BACK / PAUSE / OK buttons cover the bottom-center keyboard hint
+/// bar, so it is hidden there (keeping its layout space); without touch controls (desktop) it
+/// stays visible.
+#[test]
+fn key_hint_bar_hidden_while_touch_controls_are_shown() {
+    let displays = |h: &mut Harness| {
+        let world = h.app.world_mut();
+        world
+            .query_filtered::<&Visibility, With<HintBar>>()
+            .iter(world)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    for (w, hgt) in [(1280, 720), (852, 393)] {
+        let mut ui = Harness::new(MenuScreen::MainMenu, None).with_layout(w, hgt);
+        ui.frames(3);
+        let desktop = displays(&mut ui);
+        assert!(!desktop.is_empty());
+        assert!(
+            desktop.iter().all(|d| *d != Visibility::Hidden),
+            "{w}x{hgt}: {desktop:?}"
+        );
+
+        ui.app
+            .world_mut()
+            .insert_resource(super::TouchControlsShown(true));
+        for screen in [
+            MenuScreen::Title,
+            MenuScreen::MainMenu,
+            MenuScreen::Settings(SettingsPane::Display),
+            MenuScreen::MatchPaused(arcade_setup()),
+        ] {
+            ui.menu().screen = screen.clone();
+            ui.frames(3);
+            let touch = displays(&mut ui);
+            assert!(!touch.is_empty(), "{screen:?}");
+            assert!(
+                touch.iter().all(|d| *d == Visibility::Hidden),
+                "{w}x{hgt} {screen:?}: {touch:?}"
+            );
+        }
+    }
+}

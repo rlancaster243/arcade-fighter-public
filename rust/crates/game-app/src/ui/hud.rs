@@ -637,9 +637,11 @@ pub fn sync_hud(
                             loaded_portraits[s] = Some(fid.to_string());
                         }
                     }
+                    // `Inherited`, not `Visible`: `Visible` ignores the hidden HUD container and
+                    // leaked both corner portraits onto the title, menu, and select screens.
                     if let Some(mut vis) = visibility {
-                        if *vis != Visibility::Visible {
-                            *vis = Visibility::Visible;
+                        if *vis != Visibility::Inherited {
+                            *vis = Visibility::Inherited;
                         }
                     }
                 } else if let Some(mut vis) = visibility {
