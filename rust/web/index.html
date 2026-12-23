@@ -26,6 +26,14 @@
       user-select: none;
       -webkit-touch-callout: none;
     }
+    #stage-wrap,
+    #touch-controls,
+    #touch-controls * {
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
     #stage-wrap {
       position: relative;
       width: 100dvw;
@@ -310,6 +318,26 @@
     const status = document.getElementById("loading-status");
     const canvas = document.getElementById("arcade-fighter-canvas");
 
+    // --- iOS Safari zoom guards (double-tap-to-zoom + two-thumb pinch-zoom) ---
+    // iOS Safari ignores user-scalable=no / maximum-scale=1, so block its gesture events directly.
+    document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+    document.addEventListener("gesturechange", (e) => e.preventDefault(), { passive: false });
+    document.addEventListener("gestureend", (e) => e.preventDefault(), { passive: false });
+    document.addEventListener("dblclick", (e) => e.preventDefault(), { passive: false });
+    document.addEventListener("touchstart", (e) => {
+      if (e.touches.length > 1) e.preventDefault();
+    }, { passive: false });
+    document.addEventListener("touchmove", (e) => {
+      if (e.touches.length > 1 || (typeof e.scale === "number" && e.scale !== 1)) e.preventDefault();
+    }, { passive: false });
+    // Double-tap anywhere on the page within 350 ms: cancel the second tap's default (zoom).
+    let lastTouchEnd = 0;
+    document.addEventListener("touchend", (e) => {
+      const now = Date.now();
+      if (now - lastTouchEnd <= 350 && e.cancelable) e.preventDefault();
+      lastTouchEnd = now;
+    }, { passive: false });
+
     function hideOverlay() {
       overlay.classList.add("hidden");
       canvas.focus();
@@ -370,26 +398,59 @@
     const activeButtonPointers = new Map();
     document.querySelectorAll("[data-keys]").forEach((el) => {
       const codes = el.dataset.keys.split(",");
-      const down = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (activeButtonPointers.has(e.pointerId)) return;
-        try { el.setPointerCapture(e.pointerId); } catch (_) {}
-        activeButtonPointers.set(e.pointerId, { el, codes });
+      // Shared press/release keyed by a namespaced id ("p:<pointerId>" or "t:<touch.identifier>").
+      const press = (id) => {
+        if (activeButtonPointers.has(id)) return;
+        activeButtonPointers.set(id, { el, codes });
         el.classList.add("active");
         for (const c of codes) pressKey(c);
       };
-      const up = (e) => {
-        const entry = activeButtonPointers.get(e.pointerId);
+      const release = (id) => {
+        const entry = activeButtonPointers.get(id);
         if (!entry || entry.el !== el) return;
-        e.preventDefault();
-        activeButtonPointers.delete(e.pointerId);
-        el.classList.remove("active");
+        activeButtonPointers.delete(id);
+        // Keep the pressed look while another finger still holds this same button.
+        let stillHeld = false;
+        for (const other of activeButtonPointers.values()) if (other.el === el) stillHeld = true;
+        if (!stillHeld) el.classList.remove("active");
         for (const c of entry.codes) releaseKey(c);
+      };
+
+      // Pointer events: mouse / stylus only. Touch is handled by native touch events below,
+      // because iOS Safari needs preventDefault() on touchstart to stop double-tap zoom,
+      // which can suppress the matching pointerdown.
+      const down = (e) => {
+        if (e.pointerType === "touch") return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        press("p:" + e.pointerId);
+      };
+      const up = (e) => {
+        if (e.pointerType === "touch") return;
+        if (!activeButtonPointers.has("p:" + e.pointerId)) return;
+        e.preventDefault();
+        release("p:" + e.pointerId);
       };
       el.addEventListener("pointerdown", down, { passive: false });
       el.addEventListener("pointerup", up, { passive: false });
       el.addEventListener("pointercancel", up, { passive: false });
+
+      // Native touch events: each finger tracked by touch.identifier via changedTouches.
+      el.addEventListener("touchstart", (e) => {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        for (const t of e.changedTouches) press("t:" + t.identifier);
+      }, { passive: false });
+      el.addEventListener("touchmove", (e) => {
+        if (e.cancelable) e.preventDefault();
+      }, { passive: false });
+      const touchUp = (e) => {
+        if (e.cancelable) e.preventDefault();
+        for (const t of e.changedTouches) release("t:" + t.identifier);
+      };
+      el.addEventListener("touchend", touchUp, { passive: false });
+      el.addEventListener("touchcancel", touchUp, { passive: false });
     });
 
     // Virtual 8-way D-Pad (bottom-left)
@@ -454,31 +515,66 @@
       setDpadDirs({ up: false, down: false, left: false, right: false });
     }
 
+    // Pointer events: mouse / stylus only (touch handled natively below).
     dpadZone.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "touch") return;
       e.preventDefault();
       e.stopPropagation();
       if (dpadPointerId !== null) return;
-      dpadPointerId = e.pointerId;
+      dpadPointerId = "p:" + e.pointerId;
       try { dpadZone.setPointerCapture(e.pointerId); } catch (_) {}
       updateDpadFromPoint(e.clientX, e.clientY);
     }, { passive: false });
 
     dpadZone.addEventListener("pointermove", (e) => {
-      if (e.pointerId !== dpadPointerId) return;
+      if (e.pointerType === "touch") return;
+      if ("p:" + e.pointerId !== dpadPointerId) return;
       e.preventDefault();
       updateDpadFromPoint(e.clientX, e.clientY);
     }, { passive: false });
 
     dpadZone.addEventListener("pointerup", (e) => {
-      if (e.pointerId !== dpadPointerId) return;
+      if (e.pointerType === "touch") return;
+      if ("p:" + e.pointerId !== dpadPointerId) return;
       e.preventDefault();
       resetDpad();
     }, { passive: false });
 
     dpadZone.addEventListener("pointercancel", (e) => {
-      if (e.pointerId !== dpadPointerId) return;
+      if (e.pointerType === "touch") return;
+      if ("p:" + e.pointerId !== dpadPointerId) return;
       resetDpad();
     }, { passive: false });
+
+    // Native touch events: one finger owns the D-pad, tracked by touch.identifier.
+    function findTouch(list, id) {
+      for (const t of list) if ("t:" + t.identifier === id) return t;
+      return null;
+    }
+    dpadZone.addEventListener("touchstart", (e) => {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      if (dpadPointerId !== null) return;
+      const t = e.changedTouches[0];
+      if (!t) return;
+      dpadPointerId = "t:" + t.identifier;
+      updateDpadFromPoint(t.clientX, t.clientY);
+    }, { passive: false });
+
+    dpadZone.addEventListener("touchmove", (e) => {
+      if (e.cancelable) e.preventDefault();
+      if (dpadPointerId === null) return;
+      const t = findTouch(e.changedTouches, dpadPointerId) || findTouch(e.touches, dpadPointerId);
+      if (t) updateDpadFromPoint(t.clientX, t.clientY);
+    }, { passive: false });
+
+    const dpadTouchEnd = (e) => {
+      if (e.cancelable) e.preventDefault();
+      if (dpadPointerId === null) return;
+      if (findTouch(e.changedTouches, dpadPointerId)) resetDpad();
+    };
+    dpadZone.addEventListener("touchend", dpadTouchEnd, { passive: false });
+    dpadZone.addEventListener("touchcancel", dpadTouchEnd, { passive: false });
 
     // Release all virtual keys if the tab loses focus or rotates to portrait
     window.addEventListener("blur", () => {
