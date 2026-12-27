@@ -2,13 +2,13 @@
 
 mod common;
 
-use common::{load, roster_match};
+use common::{load, roster_match_with_bounds};
 use fight_core::{
-    ComboScaling, ContentPaths, Direction, FighterConstants, FighterDef, FighterState,
-    FighterStateKind as Kind, FighterStateMachine, Fixed, GameEventKind, GameSnapshot,
-    GroundMotion, HitstopRules, InputFrame, MatchRules, MoveDef, MoveHit, MoveInputKind,
-    PlayerSlot, ProjectileImpact, ProjectileLogic, SHIPPED_FIGHTER_IDS, SeededRNG, Simulation,
-    StageBoundsLoader, StateHash, StrikeStrength,
+    BoxMath, ComboScaling, ContentPaths, Direction, FighterConstants, FighterDef, FighterState,
+    FighterStateKind as Kind, FighterStateMachine, Fixed, GameEventKind, GameSnapshot, GroundMotion,
+    Hitbox, HitstopRules, InputFrame, MatchRules, MoveDef, MoveHit, MoveInputKind, PlayerSlot,
+    ProjectileImpact, ProjectileLogic, SHIPPED_FIGHTER_IDS, SeededRNG, Simulation,
+    SnapshotInvariants, StageBoundsLoader, StateHash, StrikeStrength, WorldBox,
 };
 
 const LP: u8 = 1;
@@ -31,18 +31,69 @@ const NEUTRAL: InputFrame = InputFrame { direction: Direction::Neutral, buttons:
 struct Bout {
     sim: Simulation,
     snap: GameSnapshot,
+    play_left_px: i32,
+    play_right_px: i32,
+    pushboxes: [Hitbox; 2],
     /// (kind, move id, damage) of every event so far.
     events: Vec<(GameEventKind, String, i32)>,
 }
 
+const CORNER_WALL_CLEARANCE_PX: i32 = 4;
+
+fn corner_pair_right(
+    right_bound_sim_px: i32,
+    p2_pushbox: Hitbox,
+    p2_facing_right: bool,
+    gap: i32,
+) -> (i32, i32) {
+    let local = BoxMath::mirror_x(p2_pushbox, p2_facing_right);
+    let right_extent_px = local.x + local.w;
+    let p2 = right_bound_sim_px - right_extent_px - CORNER_WALL_CLEARANCE_PX;
+    let p1 = p2 - gap;
+    (p1, p2)
+}
+
+fn corner_pair_left(
+    left_bound_sim_px: i32,
+    p1_pushbox: Hitbox,
+    p1_facing_right: bool,
+    gap: i32,
+) -> (i32, i32) {
+    let local = BoxMath::mirror_x(p1_pushbox, p1_facing_right);
+    let left_extent_px = -local.x;
+    let p1 = left_bound_sim_px + left_extent_px + CORNER_WALL_CLEARANCE_PX;
+    let p2 = p1 + gap;
+    (p1, p2)
+}
+
 impl Bout {
-    /// `p1` against `p2`, `gap` px apart around the centre, with empty meters.
+    /// `p1` against `p2`, `gap` px apart around the centre, with empty meters on stage1.
     fn new(p1: &FighterDef, p2: &FighterDef, gap: i32) -> Self {
-        let (sim, mut snap) = roster_match(p1, p2, 1);
+        let (left, right) =
+            StageBoundsLoader::play_bounds("stage1", &ContentPaths::repo_root())
+                .expect("stage1 bounds");
+        Self::with_bounds(p1, p2, gap, left, right)
+    }
+
+    fn with_bounds(
+        p1: &FighterDef,
+        p2: &FighterDef,
+        gap: i32,
+        play_left_px: i32,
+        play_right_px: i32,
+    ) -> Self {
+        let (sim, mut snap) = roster_match_with_bounds(p1, p2, 1, play_left_px, play_right_px);
         for f in &mut snap.fighters {
             f.meter = 0;
         }
-        let mut bout = Self { sim, snap, events: Vec::new() };
+        let mut bout = Self {
+            sim,
+            snap,
+            play_left_px,
+            play_right_px,
+            pushboxes: [p1.pushbox, p2.pushbox],
+            events: Vec::new(),
+        };
         bout.place(-gap / 2, gap - gap / 2);
         bout
     }
@@ -52,9 +103,71 @@ impl Bout {
         Self::new(&def, &def, gap)
     }
 
+    fn mirror_with_bounds(id: &str, gap: i32, play_left_px: i32, play_right_px: i32) -> Self {
+        let def = load(id);
+        Self::with_bounds(&def, &def, gap, play_left_px, play_right_px)
+    }
+
     fn place(&mut self, p1_px: i32, p2_px: i32) {
         self.snap.fighters[0].position.x = Fixed::from_pixels(p1_px);
         self.snap.fighters[1].position.x = Fixed::from_pixels(p2_px);
+    }
+
+    fn world_pushbox(&self, slot: usize) -> WorldBox {
+        let f = &self.snap.fighters[slot];
+        BoxMath::world_box(
+            f.position.x.raw,
+            f.position.y.raw,
+            self.pushboxes[slot],
+            f.facing_right,
+        )
+    }
+
+    /// Places P2 `CORNER_WALL_CLEARANCE_PX` (4 px) off the loaded right wall and P1 `gap` px left
+    /// of P2, asserting the resulting wall clearance and inter-fighter gap.
+    fn place_in_right_corner(&mut self, gap: i32) -> (i32, i32) {
+        let (p1_px, p2_px) = corner_pair_right(
+            self.play_right_px,
+            self.pushboxes[1],
+            self.snap.fighters[1].facing_right,
+            gap,
+        );
+        self.place(p1_px, p2_px);
+        let p2_body = self.world_pushbox(1);
+        assert_eq!(
+            self.play_right_px * PX - p2_body.right,
+            CORNER_WALL_CLEARANCE_PX * PX,
+            "right-corner clearance must be {CORNER_WALL_CLEARANCE_PX} px"
+        );
+        assert_eq!(
+            self.snap.fighters[1].position.x.raw - self.snap.fighters[0].position.x.raw,
+            gap * PX,
+            "right-corner gap must be {gap} px"
+        );
+        (p1_px, p2_px)
+    }
+
+    /// Mirrored left-corner placement: P1 4 px off the loaded left wall and P2 `gap` px right of P1.
+    fn place_in_left_corner(&mut self, gap: i32) -> (i32, i32) {
+        let (p1_px, p2_px) = corner_pair_left(
+            self.play_left_px,
+            self.pushboxes[0],
+            self.snap.fighters[0].facing_right,
+            gap,
+        );
+        self.place(p1_px, p2_px);
+        let p1_body = self.world_pushbox(0);
+        assert_eq!(
+            p1_body.left - self.play_left_px * PX,
+            CORNER_WALL_CLEARANCE_PX * PX,
+            "left-corner clearance must be {CORNER_WALL_CLEARANCE_PX} px"
+        );
+        assert_eq!(
+            self.snap.fighters[1].position.x.raw - self.snap.fighters[0].position.x.raw,
+            gap * PX,
+            "left-corner gap must be {gap} px"
+        );
+        (p1_px, p2_px)
     }
 
     fn step(&mut self, p1: InputFrame, p2: InputFrame) {
@@ -221,7 +334,7 @@ fn light_attacks_link_into_a_combo_but_never_into_an_infinite() {
             for m in normals(&def) {
                 let mut bout = Bout::mirror(id, 42);
                 if in_corner {
-                    bout.place(105, 148);
+                    bout.place_in_right_corner(43);
                 }
                 let (mut best, mut dealt) = (0, 0);
                 for tick in 0..400 {
@@ -254,7 +367,7 @@ fn no_string_of_attacks_is_a_touch_of_death() {
             let mut bout = Bout::new(&def, &def, 42);
             bout.snap.fighters[0].meter = MatchRules::METER_CAP;
             if seed % 2 == 0 {
-                bout.place(105, 148);
+                bout.place_in_right_corner(43);
             }
             let mut queue: Vec<InputFrame> = Vec::new();
             let mut dealt = 0;
@@ -1219,11 +1332,11 @@ fn holding_back_blocks_on_the_first_tick_after_getup_and_blockstun() {
         // Knock P2 down in the corner, then attack once, `delay` ticks later.
         for delay in 0..45 {
             let mut bout = Bout::mirror(id, 44);
-            bout.place(104, 148);
+            bout.place_in_right_corner(44);
             bout.step(press(LP | LK), NEUTRAL);
             bout.until(NEUTRAL, NEUTRAL, "knockdown", |s| s.fighters[1].kind == Kind::Knockdown);
             let health = bout.p2().health;
-            bout.place(104, 148);
+            bout.place_in_right_corner(44);
             for tick in 0..70 {
                 bout.step(press(if tick == delay { HP } else { 0 }), pad(6, 0));
             }
@@ -1232,7 +1345,7 @@ fn holding_back_blocks_on_the_first_tick_after_getup_and_blockstun() {
         // A blockstring with every possible gap.
         for delay in 0..40 {
             let mut bout = Bout::mirror(id, 44);
-            bout.place(104, 148);
+            bout.place_in_right_corner(44);
             for tick in 0..90 {
                 let buttons = if tick == 0 || tick == delay { LP } else { 0 };
                 bout.step(press(buttons), pad(6, 0));
@@ -1449,4 +1562,302 @@ fn heavy_anti_air_knocks_down_until_grounded() {
     falling.position.y = Fixed::ZERO;
     FighterStateMachine::advance_timer_states(&mut falling);
     assert_eq!(falling.kind, Kind::Getup);
+}
+
+// ---- Wider stages and corner fixtures (WP-7) -----------------------------------------------
+
+fn mirror_direction(d: Direction) -> Direction {
+    match d {
+        Direction::Left => Direction::Right,
+        Direction::Right => Direction::Left,
+        Direction::UpLeft => Direction::UpRight,
+        Direction::UpRight => Direction::UpLeft,
+        Direction::DownLeft => Direction::DownRight,
+        Direction::DownRight => Direction::DownLeft,
+        other => other,
+    }
+}
+
+fn mirror_frame(f: InputFrame) -> InputFrame {
+    InputFrame::new(mirror_direction(f.direction), f.buttons)
+}
+
+#[test]
+fn corner_fixtures_match_original_trial_and_mirrored_pairs() {
+    let kestrel = load("kestrel");
+
+    // Original stage1 (+-172) and trial stage1 (+-188) right-corner and mirrored left-corner pairs.
+    let mut original_bout = Bout::with_bounds(&kestrel, &kestrel, 42, -172, 172);
+    assert_eq!(original_bout.place_in_right_corner(43), (105, 148));
+    assert_eq!(original_bout.place_in_right_corner(44), (104, 148));
+    assert_eq!(original_bout.place_in_left_corner(43), (-148, -105));
+    assert_eq!(original_bout.place_in_left_corner(44), (-148, -104));
+
+    let mut trial_bout = Bout::with_bounds(&kestrel, &kestrel, 42, -188, 188);
+    assert_eq!(trial_bout.place_in_right_corner(43), (121, 164));
+    assert_eq!(trial_bout.place_in_right_corner(44), (120, 164));
+    assert_eq!(trial_bout.place_in_left_corner(43), (-164, -121));
+    assert_eq!(trial_bout.place_in_left_corner(44), (-164, -120));
+
+    // Asymmetric pushbox must use facing-adjusted right/left extents.
+    let asym = Hitbox::new(-16, -90, 40, 90); // right extent +24 facing right, +16 facing left
+    assert_eq!(corner_pair_right(188, asym, false, 44), (124, 168));
+    assert_eq!(corner_pair_right(188, asym, true, 44), (116, 160));
+    assert_eq!(corner_pair_left(-188, asym, true, 44), (-168, -124));
+    assert_eq!(corner_pair_left(-188, asym, false, 44), (-160, -116));
+
+    // Verify trial stage1 (+-188) right-corner AND mirrored left-corner getup/blockstring behavior.
+    for (left, right) in [(-172, 172), (-188, 188)] {
+        // Right corner getup reposition asserts 4 px clearance & 44 px gap both before and after.
+        let mut right_getup = Bout::mirror_with_bounds("kestrel", 44, left, right);
+        right_getup.place_in_right_corner(44);
+        right_getup.step(press(LP | LK), NEUTRAL);
+        right_getup.until(NEUTRAL, NEUTRAL, "knockdown", |s| s.fighters[1].kind == Kind::Knockdown);
+        let hp = right_getup.p2().health;
+        right_getup.place_in_right_corner(44);
+        for tick in 0..70 {
+            right_getup.step(press(if tick == 20 { HP } else { 0 }), pad(6, 0));
+        }
+        assert_eq!(right_getup.p2().health, hp, "right corner meaty on ({left}, {right})");
+
+        // Mirrored left corner: P2 throws P1 and attacks on getup while P1 holds back (Left = 4).
+        let mut left_getup = Bout::mirror_with_bounds("kestrel", 44, left, right);
+        left_getup.place_in_left_corner(44);
+        left_getup.step(NEUTRAL, press(LP | LK));
+        left_getup.until(NEUTRAL, NEUTRAL, "left knockdown", |s| {
+            s.fighters[0].kind == Kind::Knockdown
+        });
+        let hp = left_getup.p1().health;
+        left_getup.place_in_left_corner(44);
+        for tick in 0..70 {
+            left_getup.step(pad(4, 0), press(if tick == 20 { HP } else { 0 }));
+        }
+        assert_eq!(left_getup.p1().health, hp, "left corner meaty on ({left}, {right})");
+
+        // Mirrored left-corner blockstring with 44 px gap.
+        let mut left_block = Bout::mirror_with_bounds("kestrel", 44, left, right);
+        left_block.place_in_left_corner(44);
+        for tick in 0..90 {
+            let buttons = if tick == 0 || tick == 12 { LP } else { 0 };
+            left_block.step(pad(4, 0), press(buttons));
+        }
+        assert_eq!(
+            left_block.count(GameEventKind::Hit),
+            0,
+            "left corner blockstring broke guard on ({left}, {right})"
+        );
+    }
+}
+
+#[test]
+fn wider_stage_walls_exercise_extremes_dashes_swaps_air_impacts_trades_and_overlap() {
+    let kestrel = load("kestrel");
+    let kuroi = load("kuroi");
+    let rook = load("rook");
+    let solis = load("solis");
+
+    // Proposed trial wall bounds for all four stages.
+    let trial_walls = [
+        ("stage1", -188, 188),
+        ("stage2", -208, 208),
+        ("stage3", -200, 200),
+        ("stage4", -212, 212),
+    ];
+
+    let assert_body_edges_in_bounds = |bout: &Bout, defs: [&FighterDef; 2], label: &str| {
+        SnapshotInvariants::check(&bout.snap, defs, bout.play_left_px, bout.play_right_px)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        for slot in 0..2 {
+            let body = bout.world_pushbox(slot);
+            assert!(
+                body.left >= bout.play_left_px * PX,
+                "{label} slot {slot} crossed left wall: {} < {}",
+                body.left,
+                bout.play_left_px * PX
+            );
+            assert!(
+                body.right <= bout.play_right_px * PX,
+                "{label} slot {slot} crossed right wall: {} > {}",
+                body.right,
+                bout.play_right_px * PX
+            );
+        }
+    };
+
+    // 1. All walls + high-speed forward/back dashes reaching exact extreme centers (+-192 at +-212).
+    for (stage, left, right) in trial_walls {
+        let mut bout = Bout::with_bounds(&kuroi, &kuroi, 160, left, right);
+        // Backdash P1 into left wall and P2 into right wall, then walk outward to pin both walls.
+        for tick in 0..110 {
+            let (p1, p2) = match tick % 20 {
+                0 | 2 => (pad(4, 0), pad(6, 0)),
+                1 => (NEUTRAL, NEUTRAL),
+                _ => (pad(4, 0), pad(6, 0)),
+            };
+            bout.step(p1, p2);
+            assert_body_edges_in_bounds(&bout, [&kuroi, &kuroi], &format!("{stage} backdash"));
+        }
+        assert_eq!(bout.p1().position.x, Fixed::from_pixels(left + 20), "{stage} left center");
+        assert_eq!(bout.p2().position.x, Fixed::from_pixels(right - 20), "{stage} right center");
+        assert_eq!(bout.world_pushbox(0).left, left * PX, "{stage} left edge");
+        assert_eq!(bout.world_pushbox(1).right, right * PX, "{stage} right edge");
+        if stage == "stage4" {
+            assert_eq!(bout.p1().position.x, Fixed::from_pixels(-192));
+            assert_eq!(bout.p2().position.x, Fixed::from_pixels(192));
+        }
+
+        // High-speed forward dash into opposite wall after side swap.
+        let mut dash_bout = Bout::with_bounds(&kuroi, &kuroi, 120, left, right);
+        dash_bout.place(right - 70, left + 20);
+        dash_bout.wait(2);
+        // P1 is now right of P2 (facing left); P2 is at left wall (facing right).
+        // P1 backdashes right into the right wall; P2 dashes forward right.
+        for s in [6, 0, 6] {
+            dash_bout.step(pad(s, 0), pad(s, 0));
+            assert_body_edges_in_bounds(&dash_bout, [&kuroi, &kuroi], &format!("{stage} fwd dash"));
+        }
+        for _ in 0..25 {
+            dash_bout.step(pad(6, 0), pad(6, 0));
+            assert_body_edges_in_bounds(&dash_bout, [&kuroi, &kuroi], &format!("{stage} dash pin"));
+        }
+        assert_eq!(dash_bout.world_pushbox(0).right, right * PX, "{stage} pinned right edge");
+
+        // 2. Corner trades at both walls for every trial stage.
+        let push = normal(&kestrel, "_hp").pushback_hit * PX;
+        let run_trade = |p1_px: i32| -> [i32; 2] {
+            let mut tb = Bout::with_bounds(&kestrel, &kestrel, 44, left, right);
+            tb.place(p1_px, p1_px + 44);
+            tb.step(press(HP), press(HP));
+            tb.until_contact(NEUTRAL);
+            assert_eq!(tb.count(GameEventKind::Hit), 2, "{stage} not a trade");
+            let start = [tb.p1().position.x.raw, tb.p2().position.x.raw];
+            tb.until(NEUTRAL, NEUTRAL, "trade slides", |s| {
+                s.rules.hitstop_remaining == 0
+                    && s.fighters.iter().all(|f| f.pushback_remaining == 0)
+            });
+            assert_body_edges_in_bounds(&tb, [&kestrel, &kestrel], &format!("{stage} trade"));
+            [tb.p1().position.x.raw - start[0], tb.p2().position.x.raw - start[1]]
+        };
+        let [p1, p2] = run_trade(left + 20);
+        assert_eq!(p2 - p1, 2 * push, "{stage} trade total push");
+        assert!((-4 * PX..=0).contains(&p1), "{stage} P1 cornered: {p1}");
+        assert_eq!(
+            run_trade(right - 20 - 44),
+            [-p2, -p1],
+            "{stage} P2 cornered trade must mirror P1 cornered"
+        );
+    }
+
+    // 3. Side swap (jump cross-up) near wider +-212 walls.
+    let mut swap = Bout::with_bounds(&kestrel, &kestrel, 50, -212, 212);
+    swap.place(110, 160);
+    swap.step(pad(9, 0), NEUTRAL);
+    swap.until(NEUTRAL, NEUTRAL, "swap takeoff", |s| s.fighters[0].kind == Kind::Airborne);
+    swap.until(NEUTRAL, NEUTRAL, "swap landing", |s| s.fighters[0].kind == Kind::Landing);
+    assert_body_edges_in_bounds(&swap, [&kestrel, &kestrel], "side swap");
+    assert!(swap.p1().position.x.raw > swap.p2().position.x.raw, "crossed over near wall");
+    assert!(!swap.p1().facing_right && swap.p2().facing_right, "facing flipped after swap");
+
+    // 4. Air-hit launch (AIR_HIT_POP) and airborne corner wall impact on +-212 walls.
+    for (p1_x, p2_x, attacker_slot) in [(138, 184, 0usize), (-184, -138, 1usize)] {
+        let mut air = Bout::with_bounds(&rook, &rook, 44, -212, 212);
+        air.place(p1_x, p2_x);
+        let defender = 1 - attacker_slot;
+        air.snap.fighters[defender].kind = Kind::Airborne;
+        air.snap.fighters[defender].position.y = Fixed::from_pixels(-12);
+        air.snap.fighters[defender].velocity.y = Fixed::from_pixels(-4);
+        let attack = if attacker_slot == 0 { (press(HP), NEUTRAL) } else { (NEUTRAL, press(HP)) };
+        air.step(attack.0, attack.1);
+        for _ in 0..80 {
+            air.wait(1);
+            assert_body_edges_in_bounds(&air, [&rook, &rook], "air launch/wall impact");
+            assert!(air.snap.fighters[defender].position.y.raw <= 0, "floor must stay <= 0");
+        }
+        assert!(air.count(GameEventKind::Hit) >= 1, "air hit should connect");
+        assert_eq!(air.snap.fighters[defender].position.y, Fixed::ZERO, "landed cleanly on floor");
+    }
+
+    // 5. Equal anchors at midscreen, left wall, and right wall on +-212 walls.
+    for anchor_px in [0, -192, 192] {
+        let mut eq = Bout::with_bounds(&solis, &solis, 0, -212, 212);
+        eq.place(anchor_px, anchor_px);
+        for _ in 0..10 {
+            let before = [eq.p1().position.x.raw, eq.p2().position.x.raw];
+            eq.wait(1);
+            assert_body_edges_in_bounds(&eq, [&solis, &solis], "equal anchors");
+            let after = [eq.p1().position.x.raw, eq.p2().position.x.raw];
+            let sep_delta = ((after[1] - after[0]) - (before[1] - before[0])).abs();
+            assert!(
+                sep_delta <= 20 * PX,
+                "equal anchor {anchor_px} exceeded 20 px separation cap: {sep_delta}"
+            );
+        }
+        assert!(
+            (eq.p2().position.x.raw - eq.p1().position.x.raw).abs() >= 40 * PX,
+            "equal anchors at {anchor_px} did not fully separate"
+        );
+    }
+
+    // 6. Landing overlap at midscreen, left wall, and right wall on +-212 walls.
+    for (ground_px, drop_px) in [(30, 28), (-192, -190), (192, 190)] {
+        let mut land = Bout::with_bounds(&solis, &solis, 60, -212, 212);
+        land.snap.fighters[1].position = fight_core::Vec2::new(Fixed::from_pixels(ground_px), Fixed::ZERO);
+        land.snap.fighters[0].position =
+            fight_core::Vec2::new(Fixed::from_pixels(drop_px), Fixed::from_pixels(-60));
+        land.snap.fighters[0].kind = Kind::Airborne;
+        for _ in 0..45 {
+            let before = [land.p1().position.x.raw, land.p2().position.x.raw];
+            land.wait(1);
+            assert_body_edges_in_bounds(&land, [&solis, &solis], "landing overlap");
+            let after = [land.p1().position.x.raw, land.p2().position.x.raw];
+            for (now, then) in after.iter().zip(before) {
+                assert!(
+                    (now - then).abs() <= 20 * PX,
+                    "landing overlap at {ground_px} teleported {} px",
+                    (now - then) / PX
+                );
+            }
+        }
+        assert!(
+            (land.p1().position.x.raw - land.p2().position.x.raw).abs() >= 40 * PX,
+            "landing overlap at {ground_px} did not separate"
+        );
+    }
+
+    // 7. Step-by-step mirror trace comparison across +-212 walls (dash, attack, corner pushback).
+    let mut trace_a = Bout::with_bounds(&kestrel, &kestrel, 160, -212, 212);
+    let mut trace_b = Bout::with_bounds(&kestrel, &kestrel, 160, -212, 212);
+    let mut script: Vec<(InputFrame, InputFrame)> = Vec::new();
+    // P1 backdashes to left wall, walks forward, jumps forward, then dashes and strikes.
+    script.extend([
+        (pad(4, 0), NEUTRAL),
+        (NEUTRAL, NEUTRAL),
+        (pad(4, 0), NEUTRAL),
+    ]);
+    script.extend(vec![(pad(4, 0), pad(6, 0)); 25]);
+    script.extend([(pad(6, 0), NEUTRAL), (NEUTRAL, NEUTRAL), (pad(6, 0), NEUTRAL)]);
+    script.extend(vec![(pad(6, 0), pad(4, 0)); 20]);
+    script.push((pad(9, 0), NEUTRAL));
+    script.extend(vec![(NEUTRAL, NEUTRAL); 35]);
+    script.push((press(HP), NEUTRAL));
+    script.extend(vec![(NEUTRAL, NEUTRAL); 25]);
+
+    for (tick, &(a_p1, a_p2)) in script.iter().enumerate() {
+        trace_a.step(a_p1, a_p2);
+        trace_b.step(mirror_frame(a_p2), mirror_frame(a_p1));
+        assert_body_edges_in_bounds(&trace_a, [&kestrel, &kestrel], "mirror trace A");
+        assert_body_edges_in_bounds(&trace_b, [&kestrel, &kestrel], "mirror trace B");
+        let (a0, a1) = (trace_a.p1(), trace_a.p2());
+        let (b0, b1) = (trace_b.p1(), trace_b.p2());
+        assert_eq!(a0.position.x.raw, -b1.position.x.raw, "tick {tick} p1/p2 mirror x");
+        assert_eq!(a1.position.x.raw, -b0.position.x.raw, "tick {tick} p2/p1 mirror x");
+        assert_eq!(a0.position.y.raw, b1.position.y.raw, "tick {tick} p1/p2 mirror y");
+        assert_eq!(a1.position.y.raw, b0.position.y.raw, "tick {tick} p2/p1 mirror y");
+        assert_eq!(a0.velocity.x.raw, -b1.velocity.x.raw, "tick {tick} p1/p2 mirror vx");
+        assert_eq!(a1.velocity.x.raw, -b0.velocity.x.raw, "tick {tick} p2/p1 mirror vx");
+        assert_eq!(a0.facing_right, !b1.facing_right, "tick {tick} p1/p2 facing");
+        assert_eq!(a1.facing_right, !b0.facing_right, "tick {tick} p2/p1 facing");
+        assert_eq!(a0.kind, b1.kind, "tick {tick} p1/p2 kind");
+        assert_eq!(a1.kind, b0.kind, "tick {tick} p2/p1 kind");
+    }
 }

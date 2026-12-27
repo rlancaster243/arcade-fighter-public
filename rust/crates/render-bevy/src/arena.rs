@@ -6,36 +6,47 @@ use bevy::math::Affine2;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use render_api::CameraSnapshot;
 
-const DISTANCE: f32 = 7.;
+pub(super) const DISTANCE: f32 = 7.;
 const HEIGHT: f32 = 216. / PIXELS_PER_METER;
 const ASPECT_RATIO: f32 = 384. / 216.;
 const ARENA_CENTER_X: f32 = 0.;
+const RAW_SCALE: f32 = 256.0;
 
 /// Top fraction of the viewport reserved for the HUD (health/super bars, timer, stage label).
 pub(super) const HUD_TOP_FRACTION: f32 = 0.21;
 /// Minimum world-meter margin below the floor (y = 0) so grounded feet and shadows stay visible.
-const FLOOR_BOTTOM_MARGIN: f32 = 0.45;
+pub(super) const FLOOR_BOTTOM_MARGIN: f32 = 0.45;
 /// Horizontal breathing room (meters) outside each fighter's center to prevent viewport edge clipping.
 pub(super) const HORIZONTAL_EDGE_MARGIN: f32 = 0.90;
 /// Extra vertical clearance (meters) above model height for hoods, helmets, and weapons.
-const HEAD_CLEARANCE_M: f32 = 0.20;
+pub(super) const HEAD_CLEARANCE_M: f32 = 0.20;
+/// Constant horizontal shake reserve (meters) on each side for heavy-hit camera displacement (4 px).
+pub(super) const SHAKE_RESERVE_X_M: f32 = 4.0 / PIXELS_PER_METER;
+/// Constant vertical shake reserve (meters) above the head and below the floor (2 px).
+pub(super) const SHAKE_RESERVE_Y_M: f32 = 2.0 / PIXELS_PER_METER;
+/// Baseline pull-back distance before extra pullback fog compensation begins.
+pub(super) const BASE_FOG_MAX_DISTANCE: f32 = 10.5;
+pub(super) const FOG_BASE_START: f32 = 11.5;
+pub(super) const FOG_BASE_END: f32 = 21.0;
 /// Maximum camera pull-back distance when framing wide separation or high jumps.
-const MAX_DISTANCE: f32 = 10.5;
+pub(super) const MAX_DISTANCE: f32 = 13.2;
 
 // Curved HD panoramic backdrop geometry: exact 16:9 aspect ratio with gentle concave wrap.
 // y = 0 sits at ~37% up from the image bottom so painted foreground floors are occluded
 // by our real textured 3D fighting floor while architecture rises cleanly from the horizon.
-const BACKDROP_Z: f32 = -12.0;
-const BACKDROP_ARC_WIDTH: f32 = 28.8;
-const BACKDROP_HEIGHT: f32 = BACKDROP_ARC_WIDTH * 9.0 / 16.0; // 16.2 m
-const BACKDROP_RADIUS: f32 = 30.0;
-const BACKDROP_Y_BOTTOM: f32 = -6.0;
-const BACKDROP_PARALLAX: f32 = 0.55;
+pub(super) const BACKDROP_Z: f32 = -12.0;
+// Widen the panorama slightly so its side edges stay outside the 2.4 aspect view during high jumps.
+pub(super) const BACKDROP_ARC_WIDTH: f32 = 30.6;
+pub(super) const BACKDROP_HEIGHT: f32 = 28.8 * 9.0 / 16.0; // 16.2 m
+pub(super) const BACKDROP_RADIUS: f32 = 30.0;
+pub(super) const BACKDROP_Y_BOTTOM: f32 = -6.0;
+pub(super) const BACKDROP_PARALLAX: f32 = 0.55;
 
-// Textured 3D fighting floor: spans z in [-12.0, +4.0] with 2m x 2m stone tiles.
-const FLOOR_WIDTH: f32 = 40.0;
-const FLOOR_DEPTH: f32 = 16.0;
-const FLOOR_CENTER_Z: f32 = -4.0;
+// Textured 3D fighting floor: spans z in [-12.0, +10.0] with 2m x 2m stone tiles.
+// The extended foreground keeps the floor visible at the 13.2 m camera cap.
+pub(super) const FLOOR_WIDTH: f32 = 40.0;
+pub(super) const FLOOR_DEPTH: f32 = 22.0;
+pub(super) const FLOOR_CENTER_Z: f32 = -1.0;
 const FLOOR_TILE_METERS: f32 = 2.0;
 
 #[derive(Component)]
@@ -44,6 +55,44 @@ pub(super) struct FightCamera;
 #[derive(Component)]
 pub(super) struct StageBackdrop {
     base_x: f32,
+}
+
+/// Converts Q8 fixed-point simulation anchors into 3D world meters (same raw anchors as WP-5).
+pub(super) fn world_raw(sim_x_raw: i32, sim_y_raw: i32) -> Vec3 {
+    Vec3::new(sim_x_raw as f32, -(sim_y_raw as f32), 0.0) / (RAW_SCALE * PIXELS_PER_METER)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CameraFraming {
+    pub(super) position: Vec3,
+    pub(super) base_distance: f32,
+    pub(super) horizontal_distance: f32,
+    pub(super) vertical_distance: f32,
+    pub(super) uncapped_distance: f32,
+    pub(super) clamped: bool,
+}
+
+/// Reports a profile whose uncapped camera fit exceeds the rollout cap.
+#[cfg(test)]
+pub(super) fn camera_over_cap_diagnostic(
+    framing: &CameraFraming,
+    profile: &str,
+    apex_px: f32,
+) -> Option<String> {
+    (framing.uncapped_distance > MAX_DISTANCE).then(|| {
+        format!(
+            "over-cap diagnostic: profile={profile} apex={apex_px:.2}px required={:.3}m cap={:.1}m",
+            framing.uncapped_distance, MAX_DISTANCE
+        )
+    })
+}
+
+pub(super) fn fog_falloff_for_distance(cam_z: f32) -> FogFalloff {
+    let extra_pullback = (cam_z - BASE_FOG_MAX_DISTANCE).max(0.0);
+    FogFalloff::Linear {
+        start: FOG_BASE_START + extra_pullback,
+        end: FOG_BASE_END + extra_pullback,
+    }
 }
 
 fn camera_position(c: CameraSnapshot) -> Vec3 {
@@ -61,15 +110,22 @@ pub(super) fn framed_camera_position(s: &RenderSnapshot, manifest: &MeshyManifes
     framed_camera_position_for_aspect(s, manifest, ASPECT_RATIO)
 }
 
-pub(super) fn framed_camera_position_for_aspect(
+pub(super) fn evaluate_camera_framing(
     s: &RenderSnapshot,
     manifest: &MeshyManifest,
     aspect_ratio: f32,
-) -> Vec3 {
+) -> CameraFraming {
     let aspect = aspect_ratio.clamp(1.2, 2.4);
     let base = camera_position(s.camera);
     if s.fighters.is_empty() {
-        return base;
+        return CameraFraming {
+            position: base,
+            base_distance: DISTANCE,
+            horizontal_distance: DISTANCE,
+            vertical_distance: DISTANCE,
+            uncapped_distance: DISTANCE,
+            clamped: false,
+        };
     }
 
     let mut min_x = f32::INFINITY;
@@ -77,7 +133,7 @@ pub(super) fn framed_camera_position_for_aspect(
     let mut max_head_y = 0.0f32;
 
     for f in &s.fighters {
-        let p = world(f.scene_x, f.scene_y);
+        let p = world_raw(f.sim_x_raw, f.sim_y_raw);
         let entry = manifest.fighter(&f.fighter_id);
         let model_h = entry.map_or(1.85, |e| e.model_height_m);
         let feet_off = entry.map_or(0.0, |e| e.feet_offset_y);
@@ -86,18 +142,22 @@ pub(super) fn framed_camera_position_for_aspect(
         max_head_y = max_head_y.max(p.y + feet_off + model_h + HEAD_CLEARANCE_M);
     }
 
-    let req_left = min_x - HORIZONTAL_EDGE_MARGIN;
-    let req_right = max_x + HORIZONTAL_EDGE_MARGIN;
+    let req_left = min_x - HORIZONTAL_EDGE_MARGIN - SHAKE_RESERVE_X_M;
+    let req_right = max_x + HORIZONTAL_EDGE_MARGIN + SHAKE_RESERVE_X_M;
     let req_half_w = (req_right - req_left) * 0.5;
 
     let base_half_h = HEIGHT * 0.5;
     let hud_scale = 1.0 - 2.0 * HUD_TOP_FRACTION; // top safe Y = cam_y + hud_scale * half_h
 
     let min_half_h_for_x = req_half_w / aspect;
-    let min_half_h_for_y = (max_head_y + FLOOR_BOTTOM_MARGIN) / (1.0 + hud_scale);
+    let min_half_h_for_y =
+        (max_head_y + FLOOR_BOTTOM_MARGIN + 2.0 * SHAKE_RESERVE_Y_M) / (1.0 + hud_scale);
     let desired_half_h = base_half_h.max(min_half_h_for_x).max(min_half_h_for_y);
 
-    let cam_z = (DISTANCE * (desired_half_h / base_half_h)).clamp(DISTANCE, MAX_DISTANCE);
+    let horizontal_distance = DISTANCE * (min_half_h_for_x / base_half_h);
+    let vertical_distance = DISTANCE * (min_half_h_for_y / base_half_h);
+    let uncapped_distance = DISTANCE * (desired_half_h / base_half_h);
+    let cam_z = uncapped_distance.clamp(DISTANCE, MAX_DISTANCE);
     let half_h = base_half_h * (cam_z / DISTANCE);
     let half_w = half_h * aspect;
 
@@ -114,13 +174,28 @@ pub(super) fn framed_camera_position_for_aspect(
         (req_left + req_right) * 0.5
     };
 
-    let min_y_for_hud = max_head_y - hud_scale * half_h;
-    let max_y_for_floor = half_h - FLOOR_BOTTOM_MARGIN;
+    let min_y_for_hud = (max_head_y + SHAKE_RESERVE_Y_M) - hud_scale * half_h;
+    let max_y_for_floor = half_h - (FLOOR_BOTTOM_MARGIN + SHAKE_RESERVE_Y_M);
     let cam_y = unshaken_y
         .max(min_y_for_hud)
         .min(max_y_for_floor.max(min_y_for_hud));
 
-    Vec3::new(cam_x + shake_dx, cam_y + shake_dy, cam_z)
+    CameraFraming {
+        position: Vec3::new(cam_x + shake_dx, cam_y + shake_dy, cam_z),
+        base_distance: DISTANCE,
+        horizontal_distance,
+        vertical_distance,
+        uncapped_distance,
+        clamped: uncapped_distance > MAX_DISTANCE,
+    }
+}
+
+pub(super) fn framed_camera_position_for_aspect(
+    s: &RenderSnapshot,
+    manifest: &MeshyManifest,
+    aspect_ratio: f32,
+) -> Vec3 {
+    evaluate_camera_framing(s, manifest, aspect_ratio).position
 }
 
 pub(super) fn camera(mut commands: Commands) {
@@ -169,10 +244,7 @@ pub(super) fn track(
         t.translation = cam_pos;
         camera.clear_color = horizon.into();
         fog.color = horizon;
-        fog.falloff = FogFalloff::Linear {
-            start: 11.5,
-            end: 21.0,
-        };
+        fog.falloff = fog_falloff_for_distance(cam_pos.z);
     }
     let parallax_dx = (tracked_cam_x - ARENA_CENTER_X) * BACKDROP_PARALLAX;
     for (mut t, bd) in &mut backdrops {
@@ -266,7 +338,13 @@ fn stage_visuals(stage_id: &str) -> StageVisuals {
 }
 
 /// Builds a gently curved concave cylindrical arc facing +Z with upright 16:9 UVs.
-fn build_panorama_mesh(arc_width: f32, height: f32, radius: f32, y_bottom: f32, segments: u32) -> Mesh {
+fn build_panorama_mesh(
+    arc_width: f32,
+    height: f32,
+    radius: f32,
+    y_bottom: f32,
+    segments: u32,
+) -> Mesh {
     let cols = segments as usize + 1;
     let mut positions = Vec::with_capacity(cols * 2);
     let mut normals = Vec::with_capacity(cols * 2);

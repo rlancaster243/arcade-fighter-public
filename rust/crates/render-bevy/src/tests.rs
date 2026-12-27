@@ -48,25 +48,29 @@ fn snapshot() -> RenderSnapshot {
         camera: default(),
         hitstop_remaining: 3,
         fighters: (0..2)
-            .map(|slot| FighterRenderState {
-                slot,
-                fighter_id: "kestrel".into(),
-                skin: default(),
-                scene_x: 100 + 180 * slot as i32,
-                scene_y: 32,
-                sim_x_raw: 0,
-                sim_y_raw: 0,
-                facing_right: slot == 0,
-                pose_key: "idle_0".into(),
-                pose_fallbacks: vec![],
-                pose_tick: 4,
-                hit_flash_blend: slot as f32,
-                health: 100,
-                health_cap: 100,
-                meter: 0,
-                meter_cap: 100,
-                active_move_id: String::new(),
-                motion: default(),
+            .map(|slot| {
+                let scene_x = 100 + 180 * slot as i32;
+                let scene_y = 32;
+                FighterRenderState {
+                    slot,
+                    fighter_id: "kestrel".into(),
+                    skin: default(),
+                    scene_x,
+                    scene_y,
+                    sim_x_raw: (scene_x - 192) * fight_core::Fixed::SCALE,
+                    sim_y_raw: (32 - scene_y) * fight_core::Fixed::SCALE,
+                    facing_right: slot == 0,
+                    pose_key: "idle_0".into(),
+                    pose_fallbacks: vec![],
+                    pose_tick: 4,
+                    hit_flash_blend: slot as f32,
+                    health: 100,
+                    health_cap: 100,
+                    meter: 0,
+                    meter_cap: 100,
+                    active_move_id: String::new(),
+                    motion: default(),
+                }
             })
             .collect(),
         projectiles: vec![],
@@ -158,6 +162,7 @@ fn airborne_hips_use_rest_height_until_landing() {
         let f = &mut latest.0.as_mut().unwrap().fighters[1];
         f.pose_key = pose.into();
         f.scene_y = scene_y;
+        f.sim_y_raw = (32 - scene_y) * fight_core::Fixed::SCALE;
         world
             .get_mut::<fighter::StripMotion>(hips)
             .unwrap()
@@ -381,6 +386,7 @@ fn tripo_z_up_hips_strip_horizontal_xy_and_preserve_rest_z() {
         let f = &mut latest.0.as_mut().unwrap().fighters[1];
         f.pose_key = "jump_1".to_string();
         f.scene_y = 80;
+        f.sim_y_raw = (32 - 80) * fight_core::Fixed::SCALE;
     }
     app.update();
     let t = app.world().get::<Transform>(hips).unwrap().translation;
@@ -389,66 +395,482 @@ fn tripo_z_up_hips_strip_horizontal_xy_and_preserve_rest_z() {
     assert!((t.z - 0.55).abs() < 1e-5);
 }
 
+fn set_fighter_raw(f: &mut FighterRenderState, sim_x_raw: i32, sim_y_raw: i32) {
+    let (scene_x, scene_y) = app_logic::WorldToScene::point(sim_x_raw, sim_y_raw);
+    f.sim_x_raw = sim_x_raw;
+    f.sim_y_raw = sim_y_raw;
+    f.scene_x = scene_x;
+    f.scene_y = scene_y;
+}
+
+/// Gravity-before-displacement jump apex in negative Q8 raw units.
+fn jump_apex_raw(velocity_y: i32, gravity: i32) -> i32 {
+    let mut sum = 0i64;
+    let mut step_index = 1i64;
+    loop {
+        let step = -(velocity_y as i64) - step_index * (gravity as i64);
+        if step <= 0 {
+            break;
+        }
+        sum += step;
+        step_index += 1;
+    }
+    -i32::try_from(sum).expect("jump apex fits i32")
+}
+
+const TEST_ASPECTS: [f32; 3] = [1.2, 384.0 / 216.0, 2.4];
+const TEST_SHAKES: [(f32, f32); 5] = [
+    (0.0, 0.0),
+    (4.0, -2.0),
+    (-4.0, 2.0),
+    (4.0, 2.0),
+    (-4.0, -2.0),
+];
+
+fn assert_shaken_camera_fits(
+    base_snapshot: &RenderSnapshot,
+    manifest: &MeshyManifest,
+    aspect: f32,
+    label: &str,
+) -> arena::CameraFraming {
+    let mut unshaken = base_snapshot.clone();
+    unshaken.camera.shake_x = 0.0;
+    unshaken.camera.shake_y = 0.0;
+    let base_framing = arena::evaluate_camera_framing(&unshaken, manifest, aspect);
+    assert!(
+        !base_framing.clamped && base_framing.uncapped_distance <= arena::MAX_DISTANCE,
+        "{label} (aspect={aspect}): required distance {} exceeded cap {}",
+        base_framing.uncapped_distance,
+        arena::MAX_DISTANCE
+    );
+
+    let hud_scale = 1.0 - 2.0 * arena::HUD_TOP_FRACTION;
+    let clamped_aspect = aspect.clamp(1.2, 2.4);
+
+    for (shake_x, shake_y) in TEST_SHAKES {
+        let mut s = base_snapshot.clone();
+        s.camera.shake_x = shake_x;
+        s.camera.shake_y = shake_y;
+
+        let framing = arena::evaluate_camera_framing(&s, manifest, aspect);
+        assert!(
+            !framing.clamped,
+            "{label} (aspect={aspect}, shake=({shake_x},{shake_y})): cap clipped fit ({})",
+            framing.uncapped_distance
+        );
+        // Reserve stays constant across zero and nonzero shakes so there is no zoom pulse.
+        assert!(
+            (framing.position.z - base_framing.position.z).abs() < 1e-6,
+            "{label}: zoom pulse detected ({} vs {})",
+            framing.position.z,
+            base_framing.position.z
+        );
+
+        let cam = framing.position;
+        let half_h = (216. / PIXELS_PER_METER * 0.5) * (cam.z / arena::DISTANCE);
+        let half_w = half_h * clamped_aspect;
+        let hud_bottom_y = cam.y + hud_scale * half_h;
+        let floor_bottom_y = cam.y - half_h;
+
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_head_y = 0.0f32;
+        for f in &s.fighters {
+            let p = arena::world_raw(f.sim_x_raw, f.sim_y_raw);
+            let entry = manifest.fighter(&f.fighter_id);
+            let model_h = entry.map_or(1.85, |e| e.model_height_m);
+            let feet_off = entry.map_or(0.0, |e| e.feet_offset_y);
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            max_head_y = max_head_y.max(p.y + feet_off + model_h + arena::HEAD_CLEARANCE_M);
+        }
+
+        // Apply both 0.90 m horizontal assertions to the final shaken camera with 1e-4 tolerance.
+        assert!(
+            min_x - arena::HORIZONTAL_EDGE_MARGIN >= cam.x - half_w - 1e-4,
+            "{label} (aspect={aspect}, shake=({shake_x},{shake_y})): left edge clipped: min_x={min_x}, left_edge={}, cam={cam:?}",
+            cam.x - half_w
+        );
+        assert!(
+            max_x + arena::HORIZONTAL_EDGE_MARGIN <= cam.x + half_w + 1e-4,
+            "{label} (aspect={aspect}, shake=({shake_x},{shake_y})): right edge clipped: max_x={max_x}, right_edge={}, cam={cam:?}",
+            cam.x + half_w
+        );
+        // Check HUD and floor clearance on that same shaken frame.
+        assert!(
+            max_head_y <= hud_bottom_y + 1e-4,
+            "{label} (aspect={aspect}, shake=({shake_x},{shake_y})): head {max_head_y} clipped HUD bottom {hud_bottom_y} (cam={cam:?})"
+        );
+        assert!(
+            floor_bottom_y <= -arena::FLOOR_BOTTOM_MARGIN + 1e-4,
+            "{label} (aspect={aspect}, shake=({shake_x},{shake_y})): floor bottom {floor_bottom_y} exceeded -{} (cam={cam:?})",
+            arena::FLOOR_BOTTOM_MARGIN
+        );
+    }
+
+    base_framing
+}
+
 #[test]
 fn framed_camera_keeps_apex_jumps_below_hud_for_all_fighters() {
-    let manifest = MeshyManifest::placeholder_default();
-    let mut s = snapshot();
-    // Maximum jump apex in fight-core (v0=-14, g=1 -> 105 px above floor y=32).
-    s.fighters[0].fighter_id = "bruno".into();
-    s.fighters[0].scene_x = 140;
-    s.fighters[0].scene_y = 137;
-    s.fighters[1].fighter_id = "vance".into();
-    s.fighters[1].scene_x = 240;
-    s.fighters[1].scene_y = 32;
+    let placeholder = MeshyManifest::placeholder_default();
+    let loaded_assets = MeshyManifest::load_from_dir_or_default(None);
+    match &loaded_assets.source {
+        assets_meshy::ManifestSource::File(path) => {
+            println!("camera test uses rig manifest {}", path.display());
+            for fighter_id in fight_core::SHIPPED_FIGHTER_IDS {
+                let entry = loaded_assets
+                    .manifest
+                    .fighter(fighter_id)
+                    .unwrap_or_else(|| panic!("rig manifest lacks {fighter_id}"));
+                assert!(entry.model_height_m > 0.0 && entry.model_height_m.is_finite());
+                assert!(entry.feet_offset_y.is_finite());
+            }
+        }
+        assets_meshy::ManifestSource::BuiltinDefault => {
+            let external = std::path::Path::new(assets_meshy::DEFAULT_TRIPO3D_ASSETS_DIR)
+                .join("manifest.json");
+            assert!(
+                !external.is_file() || std::env::var_os(assets_meshy::ASSETS_DIR_ENV_VAR).is_some(),
+                "external rig manifest exists but did not load"
+            );
+            println!(
+                "camera test: external rig manifest unavailable; actual rig dimensions unverified"
+            );
+        }
+    }
+    let loaded = loaded_assets.manifest;
 
-    let cam = arena::framed_camera_position(&s, &manifest);
-    let half_h = (216. / PIXELS_PER_METER * 0.5) * (cam.z / 7.0);
-    let hud_bottom_y = cam.y + (1.0 - 2.0 * arena::HUD_TOP_FRACTION) * half_h;
-    let bruno_head_y = world(140, 137).y + 1.90;
-    assert!(
-        bruno_head_y <= hud_bottom_y,
-        "apex head {bruno_head_y} clipped above HUD bottom {hud_bottom_y} (cam={cam:?})"
-    );
-    // Grounded opponent feet (y=0) must remain inside the bottom of the viewport.
-    let floor_bottom_y = cam.y - half_h;
-    assert!(
-        floor_bottom_y <= -0.35,
-        "grounded feet lost at bottom edge (floor_bottom_y={floor_bottom_y}, cam={cam:?})"
-    );
+    // Cover shipped jump (-3584/256 -> 91 px), WP-8 highest ordinary jump (-3584/248 -> 94.28125 px),
+    // air-pop from WP-8 apex (~104.75 px), and the existing 105 px fixture.
+    let shipped_apex_raw = jump_apex_raw(-3584, 256);
+    assert_eq!(shipped_apex_raw, -23_296);
+    let wp8_apex_raw = jump_apex_raw(-3584, 248);
+    assert_eq!(wp8_apex_raw, -24_136);
+    let air_pop_from_wp8_raw = wp8_apex_raw + jump_apex_raw(-1280, 248);
+    let legacy_105px_raw = -105 * fight_core::Fixed::SCALE;
+
+    let heights = [
+        ("shipped_jump_91px", shipped_apex_raw),
+        ("wp8_ordinary_jump_94.28125px", wp8_apex_raw),
+        ("wp8_air_pop_104.75px", air_pop_from_wp8_raw),
+        ("legacy_105px", legacy_105px_raw),
+    ];
+
+    for (manifest_name, manifest) in [("placeholder", &placeholder), ("loaded", &loaded)] {
+        for fighter_id in fight_core::SHIPPED_FIGHTER_IDS {
+            let def = fight_core::FighterLoader::load_embedded_fighter(fighter_id)
+                .expect("embedded fighter");
+            let fighter_apex = jump_apex_raw(def.jump_velocity_y, def.gravity);
+            assert!(
+                fighter_apex >= shipped_apex_raw,
+                "{fighter_id} jump exceeds the tested shipped apex"
+            );
+            for (height_name, apex_raw) in heights
+                .into_iter()
+                .chain([("fighter_shipped_jump", fighter_apex)])
+            {
+                let mut s = snapshot();
+                s.fighters[0].fighter_id = fighter_id.into();
+                set_fighter_raw(&mut s.fighters[0], -52 * fight_core::Fixed::SCALE, apex_raw);
+                s.fighters[1].fighter_id = "vance".into();
+                set_fighter_raw(&mut s.fighters[1], 48 * fight_core::Fixed::SCALE, 0);
+
+                for aspect in TEST_ASPECTS {
+                    assert_shaken_camera_fits(
+                        &s,
+                        manifest,
+                        aspect,
+                        &format!("{manifest_name}/{fighter_id}/{height_name}"),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn framed_camera_keeps_cornered_and_wide_stage4_fighters_in_viewport() {
     let manifest = MeshyManifest::placeholder_default();
-    let mut s = snapshot();
-    s.stage_id = "stage4".into();
+    let px = fight_core::Fixed::SCALE;
 
-    // Case 1: Sister Ilse cornered at stage4 far-left wall (scene_x = -4).
-    s.fighters[0].fighter_id = "ilse".into();
-    s.fighters[0].scene_x = -4;
-    s.fighters[0].scene_y = 32;
-    s.fighters[1].fighter_id = "rook".into();
-    s.fighters[1].scene_x = 70;
-    s.fighters[1].scene_y = 32;
+    // Off-center corners (left and right) and both extreme pairs:
+    // - Playable +-192 px centers (for +-212 stage4 trial walls with 40 px pushboxes)
+    // - Existing synthetic stage4 pair +-196 px centers (scene X -4 and 388)
+    let cases = [
+        ("left_corner_synth", -196, -122),
+        ("right_corner_synth", 122, 196),
+        ("left_corner_playable", -192, -148),
+        ("right_corner_playable", 148, 192),
+        ("wide_playable_192", -192, 192),
+        ("wide_synth_196", -196, 196),
+    ];
 
-    let cam = arena::framed_camera_position(&s, &manifest);
-    let half_h = (216. / PIXELS_PER_METER * 0.5) * (cam.z / 7.0);
-    let half_w = half_h * (384. / 216.);
-    let ilse_x = world(-4, 32).x;
+    for (name, left_px, right_px) in cases {
+        let mut s = snapshot();
+        s.stage_id = "stage4".into();
+        s.fighters[0].fighter_id = "ilse".into();
+        set_fighter_raw(&mut s.fighters[0], left_px * px, 0);
+        s.fighters[1].fighter_id = "rook".into();
+        set_fighter_raw(&mut s.fighters[1], right_px * px, 0);
+
+        let default_aspect_cam = arena::framed_camera_position(&s, &manifest);
+        assert_eq!(
+            default_aspect_cam,
+            arena::framed_camera_position_for_aspect(&s, &manifest, 384.0 / 216.0)
+        );
+
+        for aspect in TEST_ASPECTS {
+            let framing = assert_shaken_camera_fits(&s, &manifest, aspect, name);
+            if (aspect - 1.2).abs() < 1e-6 && name == "wide_playable_192" {
+                let expected = 7.0 * (192.0 / 48.0 + 0.90 + 4.0 / 48.0) / (1.2 * 2.25);
+                assert!(
+                    (framing.uncapped_distance - expected).abs() < 1e-4,
+                    "playable +-192 distance: {} vs {expected}",
+                    framing.uncapped_distance
+                );
+            }
+            if (aspect - 1.2).abs() < 1e-6 && name == "wide_synth_196" {
+                let expected = 7.0 * (196.0 / 48.0 + 0.90 + 4.0 / 48.0) / (1.2 * 2.25);
+                assert!(
+                    (framing.uncapped_distance - expected).abs() < 1e-4,
+                    "synthetic +-196 distance: {} vs {expected}",
+                    framing.uncapped_distance
+                );
+            }
+        }
+
+        // Repeat every corner and wide case with each roster fighter at its maximum reachable height.
+        let loaded = MeshyManifest::load_from_dir_or_default(None).manifest;
+        for manifest in [&manifest, &loaded] {
+            for fighter_id in fight_core::SHIPPED_FIGHTER_IDS {
+                let def = fight_core::FighterLoader::load_embedded_fighter(fighter_id)
+                    .expect("embedded fighter");
+                let shipped = jump_apex_raw(def.jump_velocity_y, def.gravity);
+                let candidate = jump_apex_raw(-3584, 248);
+                let candidate_pop = candidate + jump_apex_raw(-1280, 248);
+                for apex in [shipped, candidate, candidate_pop] {
+                    for slot in 0..2 {
+                        let mut high = s.clone();
+                        high.fighters[slot].fighter_id = fighter_id.into();
+                        let x = if slot == 0 { left_px } else { right_px };
+                        set_fighter_raw(&mut high.fighters[slot], x * px, apex);
+                        assert_eq!(
+                            (high.fighters[slot].scene_x, high.fighters[slot].scene_y),
+                            app_logic::WorldToScene::point(x * px, apex)
+                        );
+                        for aspect in TEST_ASPECTS {
+                            assert_shaken_camera_fits(
+                                &high,
+                                manifest,
+                                aspect,
+                                &format!("{name}/{fighter_id}/slot{slot}/apex{apex}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn framed_camera_keeps_panorama_and_floor_covered_on_wider_stages() {
+    let manifest = MeshyManifest::placeholder_default();
+    let px = fight_core::Fixed::SCALE;
+    let cases = [
+        (-196, -122),
+        (122, 196),
+        (-192, -148),
+        (148, 192),
+        (-192, 192),
+        (-196, 196),
+    ];
+    let tan_half_v = 216.0 / PIXELS_PER_METER * 0.5 / arena::DISTANCE;
+    let radius = arena::BACKDROP_RADIUS;
+    let half_angle = arena::BACKDROP_ARC_WIDTH / radius * 0.5;
+
+    for (left_px, right_px) in cases {
+        for apex in [0, -105 * px] {
+            let mut base = snapshot();
+            base.stage_id = "stage4".into();
+            base.fighters[0].fighter_id = "bruno".into();
+            set_fighter_raw(&mut base.fighters[0], left_px * px, apex);
+            set_fighter_raw(&mut base.fighters[1], right_px * px, 0);
+            for aspect in TEST_ASPECTS {
+                for (shake_x, shake_y) in TEST_SHAKES {
+                    let mut s = base.clone();
+                    s.camera.shake_x = shake_x;
+                    s.camera.shake_y = shake_y;
+                    let cam = arena::framed_camera_position_for_aspect(&s, &manifest, aspect);
+                    let backdrop_x = cam.x * arena::BACKDROP_PARALLAX;
+                    let center_z = arena::BACKDROP_Z + radius;
+
+                    for iu in -4..=4 {
+                        for iv in -4..=4 {
+                            let u = iu as f32 / 4.0;
+                            let v = iv as f32 / 4.0;
+                            let dir = Vec3::new(u * tan_half_v * aspect, v * tan_half_v, -1.0);
+                            let ox = cam.x - backdrop_x;
+                            let oz = cam.z - center_z;
+                            let qa = dir.x * dir.x + dir.z * dir.z;
+                            let qb = 2.0 * (ox * dir.x + oz * dir.z);
+                            let qc = ox * ox + oz * oz - radius * radius;
+                            let disc = qb * qb - 4.0 * qa * qc;
+                            assert!(disc >= 0.0, "view ray misses panorama cylinder");
+                            let hit_t = (-qb + disc.sqrt()) / (2.0 * qa);
+                            assert!(hit_t > 0.0, "panorama is behind the camera");
+                            let hit = cam + dir * hit_t;
+                            let angle = (hit.x - backdrop_x).atan2(center_z - hit.z);
+                            let label = format!(
+                                "case=({left_px},{right_px}) apex={apex} aspect={aspect} shake=({shake_x},{shake_y}) uv=({u},{v}) cam={cam:?} hit={hit:?}"
+                            );
+
+                            let floor_covered = if dir.y < 0.0 {
+                                let ft = -cam.y / dir.y;
+                                let f = cam + dir * ft;
+                                ft > 0.0
+                                    && ft < hit_t
+                                    && f.x.abs() <= arena::FLOOR_WIDTH * 0.5
+                                    && (f.z - arena::FLOOR_CENTER_Z).abs()
+                                        <= arena::FLOOR_DEPTH * 0.5
+                            } else {
+                                false
+                            };
+                            if !floor_covered {
+                                assert!(
+                                    angle.abs() <= half_angle + 1e-4,
+                                    "panorama side edge exposed: {label}"
+                                );
+                                assert!(
+                                    hit.y
+                                        <= arena::BACKDROP_Y_BOTTOM + arena::BACKDROP_HEIGHT + 1e-4
+                                        && hit.y >= arena::BACKDROP_Y_BOTTOM - 1e-4,
+                                    "panorama vertical edge exposed: {label}"
+                                );
+                            }
+                        }
+                    }
+
+                    // Both trial walls and both fighters stand on the textured floor.
+                    for wall in [-212.0f32, 212.0] {
+                        assert!((wall / PIXELS_PER_METER).abs() <= arena::FLOOR_WIDTH * 0.5);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_acceptance_checks_wp8_jump_wp2_over_cap_diagnostic_and_fog_pullback() {
+    let manifest = MeshyManifest::placeholder_default();
+    let px = fight_core::Fixed::SCALE;
+
+    // 1. WP-8 highest ordinary jump (-3584 / 248 -> 24136 raw = 94.28125 px) with 1.90 m Bruno
+    // placeholder and 0 feet offset requires 9.053 m vertically.
+    let wp8_raw = jump_apex_raw(-3584, 248);
+    assert_eq!(wp8_raw, -24_136);
+    let mut s_wp8 = snapshot();
+    s_wp8.fighters[0].fighter_id = "bruno".into();
+    set_fighter_raw(&mut s_wp8.fighters[0], -40 * px, wp8_raw);
+    s_wp8.fighters[1].fighter_id = "kestrel".into();
+    set_fighter_raw(&mut s_wp8.fighters[1], 40 * px, 0);
+    let f_wp8 = arena::evaluate_camera_framing(&s_wp8, &manifest, 384.0 / 216.0);
+    let expected_wp8_dist =
+        7.0 * (94.28125 / 48.0 + 1.90 + 0.20 + 0.45 + 4.0 / 48.0) / (2.25 * (2.0 - 2.0 * 0.21));
     assert!(
-        ilse_x - arena::HORIZONTAL_EDGE_MARGIN >= cam.x - half_w - 1e-4,
-        "ilse clipped left edge: ilse_x={ilse_x}, left_edge={}, cam={cam:?}",
-        cam.x - half_w
+        (f_wp8.vertical_distance - expected_wp8_dist).abs() < 1e-4
+            && (f_wp8.vertical_distance - 9.053).abs() < 1e-3,
+        "WP-8 ordinary jump vertical distance: {} vs {expected_wp8_dist}",
+        f_wp8.vertical_distance
+    );
+    assert!(
+        !f_wp8.clamped,
+        "WP-8 ordinary jump must fit inside 13.2 m cap"
     );
 
-    // Case 2: Both fighters at extreme opposite corners of stage4 (-4 and 388).
-    s.fighters[1].scene_x = 388;
-    let cam_wide = arena::framed_camera_position(&s, &manifest);
-    let half_h_w = (216. / PIXELS_PER_METER * 0.5) * (cam_wide.z / 7.0);
-    let half_w_w = half_h_w * (384. / 216.);
-    let rook_x = world(388, 32).x;
-    assert!(ilse_x - arena::HORIZONTAL_EDGE_MARGIN >= cam_wide.x - half_w_w - 1e-4);
-    assert!(rook_x + arena::HORIZONTAL_EDGE_MARGIN <= cam_wide.x + half_w_w + 1e-4);
+    // 2. WP-2 authoring envelope (-4608 / 160 -> 64064 raw = 250.25 px) with 1.90 m Bruno
+    // placeholder requires ~15.451 m vertically -> expected over-cap diagnostic!
+    let wp2_raw = jump_apex_raw(-4608, 160);
+    assert_eq!(wp2_raw, -64_064);
+    let wp2_apex_px = (-wp2_raw) as f32 / px as f32;
+    assert!((wp2_apex_px - 250.25).abs() < 1e-6);
+    let mut s_wp2 = snapshot();
+    s_wp2.fighters[0].fighter_id = "bruno".into();
+    set_fighter_raw(&mut s_wp2.fighters[0], -40 * px, wp2_raw);
+    s_wp2.fighters[1].fighter_id = "kestrel".into();
+    set_fighter_raw(&mut s_wp2.fighters[1], 40 * px, 0);
+    let f_wp2 = arena::evaluate_camera_framing(&s_wp2, &manifest, 384.0 / 216.0);
+    let expected_wp2_dist =
+        7.0 * (250.25 / 48.0 + 1.90 + 0.20 + 0.45 + 4.0 / 48.0) / (2.25 * (2.0 - 2.0 * 0.21));
+    assert!(
+        (f_wp2.vertical_distance - expected_wp2_dist).abs() < 1e-4
+            && (f_wp2.vertical_distance - 15.451).abs() < 1e-3,
+        "WP-2 envelope vertical distance: {} vs {expected_wp2_dist}",
+        f_wp2.vertical_distance
+    );
+    assert!(
+        f_wp2.clamped && (f_wp2.position.z - arena::MAX_DISTANCE).abs() < 1e-6,
+        "WP-2 envelope must trigger over-cap diagnostic: profile=bruno(-4608/160), apex={wp2_apex_px}px, required={:.3}m > cap={}m",
+        f_wp2.uncapped_distance,
+        arena::MAX_DISTANCE
+    );
+    assert!(arena::camera_over_cap_diagnostic(&f_wp8, "bruno(-3584/248)", 94.28125).is_none());
+    let diagnostic = arena::camera_over_cap_diagnostic(&f_wp2, "bruno(-4608/160)", wp2_apex_px)
+        .expect("WP-2 envelope must produce an over-cap diagnostic");
+    assert!(diagnostic.contains("bruno(-4608/160)"));
+    assert!(diagnostic.contains("250.25px"));
+    assert!(diagnostic.contains("15.451m"));
+
+    // 3. Fog start/end shift by extra pullback above 10.5 m to keep fighters clear.
+    for z in [7.0f32, 9.5, 10.5] {
+        let FogFalloff::Linear { start, end } = arena::fog_falloff_for_distance(z) else {
+            panic!("expected linear fog");
+        };
+        assert!((start - 11.5).abs() < 1e-6);
+        assert!((end - 21.0).abs() < 1e-6);
+    }
+    for z in [11.5f32, 12.91975, 13.13580, 13.2] {
+        let extra = z - 10.5;
+        let FogFalloff::Linear { start, end } = arena::fog_falloff_for_distance(z) else {
+            panic!("expected linear fog");
+        };
+        assert!((start - (11.5 + extra)).abs() < 1e-5, "z={z} start={start}");
+        assert!((end - (21.0 + extra)).abs() < 1e-5, "z={z} end={end}");
+        // Fighters at z=0 remain 1.0 m clear in front of fog start.
+        assert!(
+            start - z >= 1.0 - 1e-5,
+            "fighters obscured at z={z}, start={start}"
+        );
+    }
+
+    // Exercise arena::track in a Bevy App at cam_z > 10.5 m (here ~12.51 m at default 16:9 aspect)
+    // to verify DistanceFog is updated live with the shifted pullback range.
+    let mut wide_snap = snapshot();
+    wide_snap.stage_id = "stage4".into();
+    set_fighter_raw(&mut wide_snap.fighters[0], -296 * px, 0);
+    set_fighter_raw(&mut wide_snap.fighters[1], 296 * px, 0);
+    let mut app = App::new();
+    app.insert_resource(LatestRenderSnapshot(Some(wide_snap)))
+        .add_plugins(ArcadeRenderPlugin);
+    app.update();
+    let world = app.world_mut();
+    let (tf, fog) = world
+        .query_filtered::<(&Transform, &DistanceFog), With<arena::FightCamera>>()
+        .single(world)
+        .expect("camera and fog");
+    assert!(
+        tf.translation.z > 12.5 && tf.translation.z <= arena::MAX_DISTANCE,
+        "expected pullback above 10.5 m, got z={}",
+        tf.translation.z
+    );
+    let FogFalloff::Linear { start, end } = fog.falloff else {
+        panic!("expected linear fog");
+    };
+    let expected_extra = tf.translation.z - arena::BASE_FOG_MAX_DISTANCE;
+    assert!((start - (arena::FOG_BASE_START + expected_extra)).abs() < 1e-4);
+    assert!((end - (arena::FOG_BASE_END + expected_extra)).abs() < 1e-4);
 }
 
 #[test]
@@ -471,8 +893,14 @@ fn hit_flash_keeps_fighter_textures_readable() {
         "textured flash emissive {} is a white blowout (old value was 5.0)",
         mat.emissive.red
     );
-    assert_eq!((mat.emissive.red, mat.emissive.green), (mat.emissive.green, mat.emissive.blue));
-    assert!(mat.base_color_texture.is_some(), "base-color texture must stay intact");
+    assert_eq!(
+        (mat.emissive.red, mat.emissive.green),
+        (mat.emissive.green, mat.emissive.blue)
+    );
+    assert!(
+        mat.base_color_texture.is_some(),
+        "base-color texture must stay intact"
+    );
     assert!(!mat.unlit, "PBR shading must stay on during the flash");
 
     // Flash ramps up monotonically with the blend and clamps out-of-range input.
