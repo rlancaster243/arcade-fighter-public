@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use app_logic::{MatchSimulationFactory, RenderSnapshotBuilder};
 use fight_core::{
     ContentPaths, Direction, FighterDef, Fixed, GameSnapshot, GroundMotion, InputFrame, Simulation,
+    StateHash,
 };
 use render_api::{MotionPhase, MotionRenderState};
 
@@ -15,6 +16,7 @@ struct Bout {
     sim: Simulation,
     snap: GameSnapshot,
     builder: RenderSnapshotBuilder,
+    headless: (Simulation, GameSnapshot),
     def: FighterDef,
 }
 
@@ -23,22 +25,69 @@ impl Bout {
     fn new(gap: i32) -> Self {
         let root = ContentPaths::repo_root();
         let def = MatchSimulationFactory::load_fighter("kestrel", &root);
+        Self::with_setup(def, [-gap / 2, gap / 2], false, None)
+    }
+
+    fn with_setup(
+        def: FighterDef,
+        positions: [i32; 2],
+        mirror: bool,
+        air_y: Option<Fixed>,
+    ) -> Self {
+        let root = ContentPaths::repo_root();
         let id = def.id.as_str();
         let (sim, _) = MatchSimulationFactory::make(id, &def, id, &def, "stage1", &root).unwrap();
         let mut snap =
             MatchSimulationFactory::match_snapshot(1, &def, &def, vec![id.into(), id.into()]);
-        snap.fighters[0].position.x = Fixed::from_pixels(-gap / 2);
-        snap.fighters[1].position.x = Fixed::from_pixels(gap / 2);
+        for (fighter, x) in snap.fighters.iter_mut().zip(positions) {
+            fighter.position.x = Fixed::from_pixels(if mirror { -x } else { x });
+            fighter.facing_right ^= mirror;
+            // roster_match starts full, but strike_mechanics::Bout clears both meters.
+            fighter.meter = if air_y.is_some() { 0 } else { fight_core::MatchRules::METER_CAP };
+        }
+        if let Some(y) = air_y {
+            snap.fighters[1].kind = fight_core::FighterStateKind::Airborne;
+            snap.fighters[1].position.y = y;
+        }
         let builder = RenderSnapshotBuilder::new()
             .with_definitions(BTreeMap::from([(id.to_string(), def.clone())]));
-        Self { sim, snap, builder, def }
+        let (headless, _) =
+            MatchSimulationFactory::make(id, &def, id, &def, "stage1", &root).unwrap();
+        let headless = (headless, snap.clone());
+        Self { sim, snap, builder, def, headless }
     }
 
     /// One tick with P1's stick and buttons; returns both motions and the hitstop left.
-    fn step(&mut self, stick: Direction, buttons: u8) -> (MotionRenderState, MotionRenderState, i32) {
+    fn step(
+        &mut self,
+        stick: Direction,
+        buttons: u8,
+    ) -> (MotionRenderState, MotionRenderState, i32) {
         let inputs = [InputFrame::new(stick, buttons), InputFrame::new(Direction::Neutral, 0)];
+        self.step_pair(inputs, "P1")
+    }
+
+    fn step_pair(
+        &mut self,
+        inputs: [InputFrame; 2],
+        case: &str,
+    ) -> (MotionRenderState, MotionRenderState, i32) {
         self.sim.step(&inputs, &mut self.snap);
+        let (sim, snap) = &mut self.headless;
+        sim.step(&inputs, snap);
+        let tick = self.snap.tick;
+        let before = StateHash::canonical_bytes(&self.snap);
         let render = self.builder.build(&self.snap, "stage1", 1.0 / 60.0);
+        assert_eq!(before, StateHash::canonical_bytes(&self.snap), "{case} build at tick {tick}");
+        let again = self.builder.build(&self.snap, "stage1", 1.0 / 60.0);
+        for slot in 0..2 {
+            assert_eq!(
+                render.fighters[slot].motion, again.fighters[slot].motion,
+                "{case} duplicate build at tick {tick}, slot {slot}"
+            );
+        }
+        assert_eq!(before, StateHash::canonical_bytes(&self.snap), "{case} rebuild at tick {tick}");
+        assert_eq!(before, StateHash::canonical_bytes(snap), "{case} headless at tick {tick}");
         (render.fighters[0].motion, render.fighters[1].motion, render.hitstop_remaining)
     }
 }
@@ -49,7 +98,10 @@ fn a_strike_reports_its_frame_data_and_holds_still_through_hitstop() {
     let jab = bout.def.moves.iter().find(|m| m.id == "norm_lp").unwrap().clone();
     let (first, before, _) = bout.step(Direction::Neutral, LP);
     assert_eq!((first.phase, first.tick), (MotionPhase::Strike, 0));
-    assert_eq!((first.startup, first.active, first.recovery), (jab.startup, jab.active, jab.recovery));
+    assert_eq!(
+        (first.startup, first.active, first.recovery),
+        (jab.startup, jab.active, jab.recovery)
+    );
     assert!(!first.heavy);
 
     let mut frozen = Vec::new();
@@ -69,6 +121,10 @@ fn a_strike_reports_its_frame_data_and_holds_still_through_hitstop() {
     assert_eq!((p2.phase, p2.tick), (MotionPhase::Hitstun, 0));
     assert_eq!(p2.remaining, jab.hitstun);
     assert_ne!(p2.serial, before.serial);
+    // Continue the byte and duplicate-build checks through recovery.
+    for _ in 0..jab.active + jab.recovery {
+        bout.step(Direction::Neutral, 0);
+    }
 }
 
 #[test]
@@ -119,5 +175,112 @@ fn building_the_same_tick_twice_does_not_restart_anything() {
             assert_eq!(again.fighters[1].motion, p2);
             break;
         }
+    }
+}
+
+#[test]
+fn jump_motion_matches_core_through_landing() {
+    for direction in [Direction::Up, Direction::UpRight] {
+        let mut bout = Bout::new(280);
+        assert_eq!(bout.step(direction, 0).0.phase, MotionPhase::JumpStartup);
+        let mut phases = Vec::new();
+        for _ in 0..120 {
+            let (motion, ..) = bout.step(Direction::Neutral, 0);
+            assert_eq!(motion.rise_speed, -bout.snap.fighters[0].velocity.y.raw);
+            if phases.last() != Some(&motion.phase) {
+                phases.push(motion.phase);
+            }
+            if motion.phase == MotionPhase::Neutral {
+                break;
+            }
+        }
+        assert!(phases.ends_with(&[
+            MotionPhase::Airborne,
+            MotionPhase::Landing,
+            MotionPhase::Neutral
+        ]));
+    }
+}
+
+#[test]
+fn presentation_preserves_mirrored_baseline_bytes() {
+    use fight_core::{Button, FacingInput, MoveHit, StageBoundsLoader, StrikeStrength};
+
+    let root = ContentPaths::repo_root();
+    let shipped = MatchSimulationFactory::load_fighter("kestrel", &root);
+    assert_eq!(shipped.id, "kestrel");
+    let (_, right) = StageBoundsLoader::play_bounds("stage1", &root).unwrap();
+    let idle = [InputFrame::default(); 2];
+    let forward = InputFrame::new(Direction::Right, 0);
+    let replay = |name: &str, def: &FighterDef, positions, air_y, inputs: &[[InputFrame; 2]]| {
+        for mirror in [false, true] {
+            let case = format!("{name} mirror={mirror}");
+            let mut bout = Bout::with_setup(def.clone(), positions, mirror, air_y);
+            let mut saw_air_hit = false;
+            for frames in inputs {
+                let frames = frames.map(|mut frame| {
+                    if mirror {
+                        let pad = FacingInput::logical_numpad(frame.direction, false);
+                        frame.direction = Direction::from_raw(pad as i8).unwrap();
+                    }
+                    frame
+                });
+                bout.step_pair(frames, &case);
+                if air_y.is_some() && !saw_air_hit && bout.snap.fighters[0].attack_contact {
+                    assert_eq!(bout.snap.fighters[1].position.y, Fixed::from_pixels(-20), "{case}");
+                    saw_air_hit = true;
+                }
+            }
+            assert_eq!(saw_air_hit, air_y.is_some(), "{case}");
+        }
+    };
+
+    let mut movement = [idle; 90];
+    for frames in &mut movement[..12] {
+        frames[0] = forward;
+    }
+    replay("ramp/release", &shipped, [-100, 100], None, &movement);
+    movement.fill(idle);
+    movement[0][0] = forward;
+    movement[2][0] = forward;
+    movement[8][0].set(Button::HeavyPunch, true);
+    replay("dash cancel", &shipped, [-140, 140], None, &movement);
+    for direction in [Direction::Up, Direction::UpRight] {
+        movement.fill(idle);
+        movement[0][0] = InputFrame::new(direction, 0);
+        replay(&format!("{direction:?} jump"), &shipped, [-140, 140], None, &movement);
+    }
+
+    let mut attacks = [idle; 60];
+    attacks[0][0].set(Button::HeavyPunch, true);
+    replay("planted heavy", &shipped, [-40, 40], None, &attacks);
+    replay("corner", &shipped, [right - 64, right - 20], None, &attacks);
+    attacks[0][1].set(Button::HeavyPunch, true);
+    replay("trade", &shipped, [-40, 40], None, &attacks);
+    for frames in &mut attacks {
+        frames[1] = forward;
+    }
+    replay("block", &shipped, [-40, 40], None, &attacks);
+
+    // Match the single-hit, non-launching anti-air fixtures in strike_mechanics.
+    for strength in [StrikeStrength::Light, StrikeStrength::Heavy] {
+        let mut def = shipped.clone();
+        def.gravity = 256;
+        let jab = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+        jab.strength = strength;
+        jab.knockdown = false;
+        jab.hitstun = 6;
+        jab.hits = vec![MoveHit {
+            active_frame: 0,
+            damage: jab.damage,
+            hitstun: jab.hitstun,
+            blockstun: jab.blockstun,
+            hitstop: jab.hitstop,
+        }];
+        let steps = jab.startup + 1;
+        let y = Fixed::new(-20 * Fixed::SCALE - def.gravity * steps * (steps + 1) / 2);
+        attacks.fill(idle);
+        attacks[0][0].set(Button::LightPunch, true);
+        replay(&format!("{strength:?} air hit"), &def, [-28, 28], Some(y), &attacks);
     }
 }

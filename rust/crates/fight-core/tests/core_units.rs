@@ -5,7 +5,7 @@ use fight_core::{
     Button, ContentPaths, Direction, FighterLoader, Fixed, InputFrame, InputRingBuffer,
     MotionMatcher, MotionPattern, MoveInputKind, PostMatchSettle, RosterCommandTable,
     SHIPPED_FIGHTER_IDS, SeededRNG, Simulation, SimulationBootstrap, SnapshotInvariants,
-    StageBoundsLoader, StateHash,
+    StageBoundsLoader, StateHash, FacingInput, FighterStateKind as Kind, GameEventKind, GameSnapshot,
 };
 
 struct Expected {
@@ -259,6 +259,187 @@ fn every_shipped_command_starts_its_move() {
     }
 }
 
+// Compare in execution order, before the aggregate hash assertion can hide the field.
+#[track_caller]
+fn compare_sample(a: &GameSnapshot, b: &GameSnapshot, case: &str, phase: &str) {
+    let tick = a.tick;
+    assert_eq!(tick, b.tick, "{case} {phase} tick");
+    assert_eq!(a.fighters.len(), b.fighters.len(), "{case} tick {tick} {phase} fighter count");
+    for (slot, (left, right)) in a.fighters.iter().zip(&b.fighters).enumerate() {
+        macro_rules! fields {
+            ($($($field:ident).+),+) => {
+                $(assert_eq!(left.$($field).+, right.$($field).+,
+                    "{} tick {} {} slot {} {}", case, tick, phase, slot, stringify!($($field).+));)+
+            };
+        }
+        fields!(
+            position.x.raw,
+            position.y.raw,
+            velocity.x.raw,
+            velocity.y.raw,
+            momentum_x,
+            pushback_remaining,
+            kind,
+            state_tick,
+            timer,
+            facing_right,
+            active_move_id,
+            attack_contact,
+            health,
+            meter,
+            executing_move_id,
+            strike_spent,
+            armor_remaining,
+            buffered_move_id,
+            buffer_ticks,
+            combo_count
+        );
+    }
+    assert_eq!(a.events, b.events, "{case} tick {tick} {phase} events");
+    assert_eq!(
+        a.rules.hitstop_remaining, b.rules.hitstop_remaining,
+        "{case} tick {tick} {phase} hitstop_remaining"
+    );
+    assert_eq!(a.rules, b.rules, "{case} tick {tick} {phase} rules");
+    assert_eq!(a.projectiles, b.projectiles, "{case} tick {tick} {phase} projectiles");
+    assert_eq!(a.rng, b.rng, "{case} tick {tick} {phase} rng");
+    assert_eq!(StateHash::hash(a), StateHash::hash(b), "{case} tick {tick} {phase} hash");
+    assert_eq!(
+        StateHash::canonical_bytes(a),
+        StateHash::canonical_bytes(b),
+        "{case} tick {tick} {phase} canonical bytes"
+    );
+}
+
+fn reflect(snap: &mut GameSnapshot) {
+    assert!(snap.projectiles.is_empty());
+    for f in &mut snap.fighters {
+        f.position.x.raw = -f.position.x.raw;
+        f.velocity.x.raw = -f.velocity.x.raw;
+        f.momentum_x = -f.momentum_x;
+        f.pushback_remaining = -f.pushback_remaining;
+        f.facing_right = !f.facing_right;
+    }
+}
+
+fn baseline(case: &str, positions: [i32; 2], inputs: &[[InputFrame; 2]]) -> Vec<GameSnapshot> {
+    let def = load("kestrel");
+    let run = |mirror: bool| {
+        let (mut sim, mut snap) = roster_match(&def, &def, 1);
+        for (f, x) in snap.fighters.iter_mut().zip(positions) {
+            f.position.x = Fixed::from_pixels(x);
+        }
+        if mirror {
+            reflect(&mut snap);
+        }
+        // Each post-step sample is the next pre-step sample, including ordered events.
+        let mut trace = vec![snap.clone()];
+        for &frames in inputs {
+            let frames = frames.map(|mut frame| {
+                if mirror {
+                    let pad = FacingInput::logical_numpad(frame.direction, false);
+                    frame.direction = Direction::from_raw(pad as i8).unwrap();
+                }
+                frame
+            });
+            sim.step(&frames, &mut snap);
+            trace.push(snap.clone());
+        }
+        trace
+    };
+    let trace = run(false);
+    let replay = run(false);
+    let mut mirrored = run(true);
+    for ((a, b), reflected) in trace.iter().zip(&replay).zip(&mut mirrored) {
+        compare_sample(a, b, case, "replay");
+        reflect(reflected);
+        compare_sample(a, reflected, case, "mirror");
+    }
+    trace
+}
+
+fn delta_x(before: &GameSnapshot, after: &GameSnapshot, slot: usize) -> i64 {
+    i64::from(after.fighters[slot].position.x.raw) - i64::from(before.fighters[slot].position.x.raw)
+}
+
+#[test]
+fn mirrored_walk_dash_cancel_and_jump_baselines() {
+    use Direction::{Right, Up, UpRight};
+    let idle = [InputFrame::default(); 2];
+    let forward = InputFrame::new(Right, 0);
+    let mut inputs = [idle; 90];
+    for frames in &mut inputs[..12] {
+        frames[0] = forward;
+    }
+    let walk = baseline("ramp/release", [-100, 100], &inputs);
+    let speed = |i: usize| walk[i].fighters[0].velocity.x.raw;
+    assert!(0 < speed(1) && speed(1) < speed(12));
+    assert_eq!(speed(12), load("kestrel").walk_forward);
+    assert!(0 < speed(13) && speed(13) < speed(12));
+    assert_eq!(speed(inputs.len()), 0);
+    assert!(delta_x(&walk[12], walk.last().unwrap(), 0) > 0);
+
+    inputs.fill(idle);
+    inputs[0][0] = forward;
+    inputs[2][0] = forward;
+    inputs[8][0].set(Button::HeavyPunch, true);
+    let dash = baseline("dash cancel", [-140, 140], &inputs);
+    assert_eq!(dash[8].fighters[0].kind, Kind::DashForward);
+    assert_eq!(dash[9].fighters[0].active_move_id, "norm_hp");
+    assert!(dash[9].fighters[0].momentum_x > 0);
+
+    for (direction, sign) in [(Up, 0), (UpRight, 1)] {
+        inputs.fill(idle);
+        inputs[0][0] = InputFrame::new(direction, 0);
+        let jump = baseline(&format!("{direction:?} jump"), [-140, 140], &inputs);
+        assert!(jump.iter().any(|s| s.fighters[0].position.y.raw < 0));
+        let landed = jump.iter().find(|s| s.fighters[0].kind == Kind::Landing).expect("landing");
+        assert_eq!(landed.fighters[0].position.y.raw, 0);
+        assert_eq!(delta_x(&jump[0], landed, 0).signum(), sign);
+    }
+}
+
+#[test]
+fn mirrored_planted_heavy_block_trade_and_corner_baselines() {
+    let (_, right) = StageBoundsLoader::play_bounds("stage1", &ContentPaths::repo_root()).unwrap();
+    let mut inputs = [[InputFrame::default(); 2]; 60];
+    inputs[0][0].set(Button::HeavyPunch, true);
+    let hit = |s: &&GameSnapshot| s.events.iter().any(|e| e.kind == GameEventKind::Hit);
+    // Leave room for the step-in. Odd pushbox overlaps give the right fighter
+    // the spare raw unit, independently of the attacker's facing.
+    let heavy = baseline("planted heavy", [-40, 40], &inputs);
+    let contact = heavy.iter().find(hit).expect("heavy hit");
+    assert!(contact.fighters[0].attack_contact);
+    for s in &heavy[contact.tick as usize..] {
+        assert_eq!(delta_x(contact, s, 0), 0, "plant at tick {}", s.tick);
+    }
+
+    // The standing pushbox extends 20 px from the fighter's origin.
+    let corner = baseline("corner", [right - 64, right - 20], &inputs);
+    let contact = corner.iter().find(hit).expect("corner hit");
+    assert!(delta_x(contact, corner.last().unwrap(), 0) < 0);
+    assert_eq!(delta_x(contact, corner.last().unwrap(), 1), 0);
+
+    inputs[0][1].set(Button::HeavyPunch, true);
+    let trade = baseline("trade", [-40, 40], &inputs);
+    let contact = trade.iter().find(hit).expect("trade");
+    for slot in 0..2 {
+        assert!(
+            contact
+                .events
+                .iter()
+                .any(|e| e.kind == GameEventKind::Hit && e.defender.index() == slot)
+        );
+    }
+
+    for frames in &mut inputs {
+        frames[1] = InputFrame::new(Direction::Right, 0);
+    }
+    let blocked = baseline("block", [-40, 40], &inputs);
+    assert!(blocked.iter().any(|s| s.fighters[1].kind == Kind::BlockstunStand));
+    assert!(!blocked.iter().any(|s| hit(&s)));
+}
+
 /// Simulation state is all integers, so NaN cannot occur. The equivalent failures are runaway
 /// positions and out-of-range values, which `SnapshotInvariants` checks on every tick.
 #[test]
@@ -273,6 +454,7 @@ fn every_shipped_pairing_is_deterministic_and_stays_in_bounds() {
             let (mut sim1, mut snap1) = roster_match(p1, p2, seed);
             let (mut sim2, mut snap2) = roster_match(p1, p2, seed);
             let mut script = SeededRNG::new(seed);
+            let case = format!("{} vs {}", p1.id, p2.id);
             let mut attacked = [false; 2];
             for _ in 0..TICKS {
                 let frames = [(); 2].map(|()| {
@@ -284,8 +466,10 @@ fn every_shipped_pairing_is_deterministic_and_stays_in_bounds() {
                     };
                     InputFrame::new(dir.unwrap_or_default(), buttons)
                 });
+                compare_sample(&snap1, &snap2, &case, "pre");
                 sim1.step(&frames, &mut snap1);
                 sim2.step(&frames, &mut snap2);
+                compare_sample(&snap1, &snap2, &case, "post");
                 assert_eq!(
                     StateHash::hash(&snap1),
                     StateHash::hash(&snap2),

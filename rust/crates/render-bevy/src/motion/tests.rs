@@ -532,6 +532,52 @@ impl Stage {
         }
     }
 
+    // Check the node actually playing, including the GLB handle. A manifest
+    // mapping alone can still leave the player sampling its idle fallback.
+    fn playing_clip(&mut self, slot: usize, id: &str, move_id: &str) -> String {
+        use bevy::animation::graph::AnimationNodeType;
+        let world = self.app.world_mut();
+        let mut players =
+            world.query::<(&fighter::Playback, &AnimationPlayer, &AnimationGraphHandle, &Motion)>();
+        let (_, player, graph, motion) = players
+            .iter(world)
+            .find(|(p, ..)| usize::from(p.slot) == slot)
+            .unwrap_or_else(|| panic!("{id} slot {slot}: rig unbound"));
+        let graph = world.resource::<Assets<AnimationGraph>>().get(&graph.0).unwrap();
+        let (node, _) = player
+            .playing_animations()
+            .next()
+            .unwrap_or_else(|| panic!("{id} {move_id}: no playing animation"));
+        let AnimationNodeType::Clip(handle) = &graph.get(*node).unwrap().node_type else {
+            panic!("{id} {move_id}: expected a clip node");
+        };
+        let render = world.resource::<LatestRenderSnapshot>().0.as_ref().unwrap();
+        let f = &render.fighters[slot];
+        assert_eq!(motion.serial, f.motion.serial);
+        assert_eq!(motion.phase, f.motion.phase);
+        assert_eq!(motion.ticks, f.motion.tick as f32);
+        assert_eq!(f.fighter_id, id);
+        assert_eq!(f.active_move_id, move_id);
+        let manifest = &world.resource::<MeshyManifestResource>().0;
+        let mapping = manifest
+            .resolve_clip(id, &f.pose_key, &f.pose_fallbacks)
+            .unwrap_or_else(|| panic!("{id} {move_id}: unresolved pose {}", f.pose_key));
+        let name = &mapping.clip_name;
+        let idle = manifest.resolve_clip(id, "idle_0", &[]).unwrap();
+        if !move_id.is_empty() || f.motion.phase == MotionPhase::Hitstun {
+            assert_ne!(name, &idle.clip_name, "{id} {move_id}: fell back to idle");
+        }
+        assert!(world.resource::<Assets<AnimationClip>>().get(handle).is_some());
+        assert!(
+            world
+                .resource::<Assets<Gltf>>()
+                .iter()
+                .any(|(_, gltf)| { gltf.named_animations.get(name.as_str()) == Some(handle) }),
+            "{id} {move_id}: player did not resolve {name}"
+        );
+        name.clone()
+    }
+
     /// World positions of P1's joints by name.
     fn joints(&mut self) -> std::collections::BTreeMap<String, Vec3> {
         let world = self.app.world_mut();
@@ -555,11 +601,24 @@ impl Stage {
 #[ignore = "loads every fighter's GLBs, which takes minutes in a debug build"]
 fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
     let root = ContentPaths::repo_root();
+    let mut unverified = 0;
+    let (mut fighters, mut moves, mut clips) = (0, 0, 0);
     for id in SHIPPED_FIGHTER_IDS {
         let def = MatchSimulationFactory::load_fighter(id, &root);
+        assert_eq!(def.id, id, "loaded the wrong fighter");
+        assert!(!def.moves.is_empty(), "{id} has no moves");
         let ids = vec![id.to_string(), id.to_string()];
         let mut snap = MatchSimulationFactory::match_snapshot(1, &def, &def, ids);
-        let Some(mut stage) = Stage::new(&def, &def) else { return };
+        let mut stage = Stage::new(&def, &def).unwrap_or_else(|| {
+            panic!(
+                "missing or unreadable rig manifest: {}/manifest.json",
+                assets_meshy::DEFAULT_TRIPO3D_ASSETS_DIR
+            )
+        });
+        let manifest = &stage.app.world().resource::<MeshyManifestResource>().0;
+        let entry = manifest.fighter(id).unwrap_or_else(|| panic!("missing rig for {id}"));
+        assert_eq!(entry.fighter_id, id);
+        let height = entry.model_height_m;
         stage.load(&snap);
         for m in &def.moves {
             let attack = |tick: i32, state: &mut fight_core::FighterState| {
@@ -573,40 +632,149 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
                 };
                 state.state_tick = tick;
             };
+            let mut resolved = None;
             let mut poses = Vec::new();
             for tick in 0..fight_core::MovePhaseMath::total_frames(m) {
                 attack(tick, &mut snap.fighters[0]);
                 snap.tick += 1;
                 stage.show(&snap);
+                if tick == m.startup {
+                    resolved = Some(stage.playing_clip(0, id, &m.id));
+                }
                 poses.push(stage.joints());
             }
-            snap.fighters[0] = fight_core::FighterState {
-                position: snap.fighters[0].position,
-                ..default()
-            };
+            snap.fighters[0] =
+                fight_core::FighterState { position: snap.fighters[0].position, ..default() };
             snap.tick += 1;
             stage.show(&snap);
 
-            let manifest = &stage.app.world().resource::<MeshyManifestResource>().0;
-            let clip = &manifest.resolve_clip(id, &format!("{}_1", m.id), &[]).unwrap().clip_name;
-            let height = manifest.fighter(id).unwrap().model_height_m;
+            let clip = resolved.expect("move never reached contact");
+            clips += 1;
             let contact = m.startup as usize;
+            let joint = |tick: usize, name: &str| {
+                *poses[tick].get(name).unwrap_or_else(|| {
+                    panic!("{id} {} tick {tick}: missing joint {name}", m.id)
+                })
+            };
+            let left = joint(contact, "LeftFoot");
+            let right = joint(contact, "RightFoot");
+            let (support, other) = if left.y <= right.y {
+                ("LeftFoot", "RightFoot")
+            } else {
+                ("RightFoot", "LeftFoot")
+            };
+            // Look two ticks either side of contact, including startup and recovery
+            // for one-frame attacks. Keep only contiguous samples of the lower foot.
+            // Allow for ankle height above the floor and small vertical motion.
+            // These bands classify support only, never pass/fail the rig.
+            let contact_y = joint(contact, support).y;
+            let grounded = |tick| {
+                let y = joint(tick, support).y;
+                y <= joint(tick, other).y
+                    && y.abs() <= height * 0.2
+                    && (y - contact_y).abs() <= height * 0.025
+            };
+            let mut start = contact;
+            let mut end = contact + 1;
+            if grounded(contact) {
+                while start > contact.saturating_sub(2) && grounded(start - 1) {
+                    start -= 1;
+                }
+                while end < poses.len().min(contact + 3) && grounded(end) {
+                    end += 1;
+                }
+            }
+            if end - start >= 2 {
+                let xs = (start..end).map(|tick| joint(tick, support).x);
+                let excursion = xs.clone().fold(f32::NEG_INFINITY, f32::max)
+                    - xs.fold(f32::INFINITY, f32::min);
+                println!(
+                    "{id} {} {clip}: {support} planted ticks {start}..{end} (end exclusive), world-X peak-to-peak {excursion:.5} m",
+                    m.id
+                );
+            } else {
+                unverified += 1;
+                println!("{id} {} {clip}: stance-foot unverified at tick {contact}", m.id);
+            }
+            println!(
+                "{id} {} contact feet L/R {left:?} {right:?}, hands L/R {:?} {:?}",
+                m.id,
+                joint(contact, "LeftHand"),
+                joint(contact, "RightHand")
+            );
             if clip.contains("kick") {
-                let foot = |p: &std::collections::BTreeMap<String, Vec3>| p["RightFoot"];
-                let (cocked, out) = (foot(&poses[0]), foot(&poses[contact]));
+                let (cocked, out) = (joint(0, "RightFoot"), right);
                 assert!(out.y > height * 0.3, "{id} {} foot at {}", m.id, out.y);
-                assert!(out.x > poses[contact]["Hips"].x, "{id} {} kicks forward", m.id);
+                assert!(out.x > joint(contact, "Hips").x, "{id} {} kicks forward", m.id);
                 assert!(out.y > cocked.y + height * 0.2, "{id} {} lifts in startup", m.id);
             } else {
-                let reach = |p: &std::collections::BTreeMap<String, Vec3>| {
-                    p["LeftHand"].x.max(p["RightHand"].x) - p["Hips"].x
+                let reach = |tick| {
+                    joint(tick, "LeftHand").x.max(joint(tick, "RightHand").x)
+                        - joint(tick, "Hips").x
                 };
-                let peak = poses.iter().map(reach).fold(0., f32::max);
-                let out = reach(&poses[contact]);
+                let peak = (0..poses.len()).map(reach).fold(0., f32::max);
+                let out = reach(contact);
                 assert!(out > peak * 0.95, "{id} {} reaches {out} of {peak}", m.id);
                 assert!(out > height * 0.25, "{id} {} reaches only {out}", m.id);
-                assert!(reach(&poses[contact - 1]) < out, "{id} {} peaks early", m.id);
+                assert!(reach(contact - 1) < out, "{id} {} peaks early", m.id);
             }
+            moves += 1;
         }
+        // Exercise the same mounted players with a real jab-to-kick cancel.
+        use fight_core::{Button, Fixed, InputFrame};
+        for facing_right in [true, false] {
+            let (mut sim, _) =
+                MatchSimulationFactory::make(id, &def, id, &def, "stage1", &root).unwrap();
+            let mut live =
+                MatchSimulationFactory::match_snapshot(1, &def, &def, vec![id.into(), id.into()]);
+            let x = if facing_right { -22 } else { 22 };
+            for (f, pos) in live.fighters.iter_mut().zip([x, -x]) {
+                f.position.x = Fixed::from_pixels(pos);
+                f.facing_right = pos < 0;
+            }
+            let mut frozen = None;
+            let mut cancelled = false;
+            for tick in 0..40 {
+                let mut inputs = [InputFrame::default(); 2];
+                inputs[0].set(Button::LightPunch, tick == 0);
+                inputs[0].set(Button::LightKick, tick % 2 == 1);
+                sim.step(&inputs, &mut live);
+                let mut present = || {
+                    let render = stage.show(&live);
+                    assert_eq!(render.fighters[0].facing_right, facing_right);
+                    let motions = [render.fighters[0].motion, render.fighters[1].motion];
+                    let playing = [0, 1].map(|slot| {
+                        stage.playing_clip(slot, id, &live.fighters[slot].active_move_id)
+                    });
+                    (motions, playing)
+                };
+                let first = present();
+                assert_eq!(first, present(), "{id} duplicate tick {tick}");
+                let (motions, _) = first;
+                if live.rules.hitstop_remaining > 0 {
+                    assert_eq!(motions[1].phase, MotionPhase::Hitstun);
+                    if let Some(previous) = frozen.replace(motions) {
+                        assert_eq!(previous, motions, "{id} hitstop tick {tick}");
+                    }
+                }
+                let attacker = &live.fighters[0];
+                if attacker.active_move_id.ends_with("norm_lk") {
+                    assert_eq!((motions[0].phase, motions[0].tick), (MotionPhase::Strike, 0));
+                    assert_ne!(motions[0].serial, frozen.expect("jab hitstop")[0].serial);
+                    cancelled = true;
+                    break;
+                }
+                assert!(
+                    attacker.active_move_id.ends_with("norm_lp"),
+                    "{id} lost jab before cancel"
+                );
+            }
+            assert!(cancelled, "{id} facing right={facing_right}: no cancel");
+        }
+        fighters += 1;
     }
+    println!("fighters checked: {fighters}, moves checked: {moves}, clips resolved: {clips}, stance-foot unverified: {unverified}");
+    assert_eq!(fighters, 8);
+    assert_eq!(moves, 83);
+    assert_eq!(clips, moves);
 }

@@ -433,6 +433,31 @@ fn regenerate_golden_hashes() {
 }
 
 #[test]
+fn golden_catalog_reports_all_divergent_scenarios() {
+    let root = ContentPaths::repo_root();
+    let mut differences = Vec::new();
+    for scenario in load_catalog(&root).scenarios {
+        let actual = run_scenario(&scenario, &root);
+        let expected = &scenario.tick_hashes;
+        // Include tick zero and report a missing or extra tail at its first sample.
+        if let Some(tick) =
+            (0..actual.len().max(expected.len())).find(|&i| actual.get(i) != expected.get(i))
+        {
+            let hash = |samples: &[u64]| {
+                samples.get(tick).map_or_else(|| "missing".into(), |h| format!("{h:#018x}"))
+            };
+            differences.push(format!(
+                "scenario {} diverged at tick {tick}: got {}, expected {}",
+                scenario.id,
+                hash(&actual),
+                hash(expected)
+            ));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
 fn golden_expected_hashes_all_2557_ticks_match_exact() {
     let repo_root = ContentPaths::repo_root();
     let catalog = load_catalog(&repo_root);
