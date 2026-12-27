@@ -4,10 +4,11 @@ mod common;
 
 use common::{load, roster_match};
 use fight_core::{
-    ComboScaling, ContentPaths, Direction, FighterConstants, FighterDef, FighterState, FighterStateKind as Kind,
-    FighterStateMachine, Fixed, GameEventKind, GameSnapshot, GroundMotion, HitstopRules,
-    InputFrame, MatchRules, MoveDef, MoveInputKind, PlayerSlot, ProjectileImpact, ProjectileLogic,
-    SHIPPED_FIGHTER_IDS, SeededRNG, Simulation, StageBoundsLoader, StrikeStrength,
+    ComboScaling, ContentPaths, Direction, FighterConstants, FighterDef, FighterState,
+    FighterStateKind as Kind, FighterStateMachine, Fixed, GameEventKind, GameSnapshot,
+    GroundMotion, HitstopRules, InputFrame, MatchRules, MoveDef, MoveHit, MoveInputKind,
+    PlayerSlot, ProjectileImpact, ProjectileLogic, SHIPPED_FIGHTER_IDS, SeededRNG, Simulation,
+    StageBoundsLoader, StateHash, StrikeStrength,
 };
 
 const LP: u8 = 1;
@@ -1277,4 +1278,175 @@ fn guard_protocol_turns_a_strike_around_and_armor_absorbs_one() {
     bout.until(NEUTRAL, NEUTRAL, "armored punch", |s| s.fighters[1].health < kestrel.health);
     assert_eq!(bout.p1().health, rook.health, "the jab must be absorbed");
     assert_eq!(bout.p1().armor_remaining, 0);
+}
+// Use the same grounded jab geometry for both strengths, changing only in-memory data.
+fn anti_air_trace(strength: StrikeStrength, mirrored: bool) -> Vec<GameSnapshot> {
+    let shipped = load("kestrel");
+    let mut def = shipped.clone();
+    def.gravity = 256;
+    let jab = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+    jab.strength = strength;
+    jab.knockdown = false;
+    jab.hitstun = 6;
+    jab.hits = vec![MoveHit {
+        active_frame: 0,
+        damage: jab.damage,
+        hitstun: jab.hitstun,
+        blockstun: jab.blockstun,
+        hitstop: jab.hitstop,
+    }];
+    assert!(jab.projectile.is_none());
+    let startup = jab.startup;
+    let mut bout = Bout::new(&def, &def, 56);
+    if mirrored {
+        reflect_air_hit(&mut bout.snap);
+    }
+    // Gravity precedes integration. Start high enough to fall to -20 on the
+    // first active frame, without intervening in the simulation during startup.
+    let steps = startup + 1;
+    let defender = &mut bout.snap.fighters[1];
+    defender.kind = Kind::Airborne;
+    defender.position.y = Fixed::new(-20 * PX - def.gravity * steps * (steps + 1) / 2);
+    let mut trace = vec![bout.snap.clone()];
+    for tick in 0..steps {
+        bout.step(if tick == 0 { press(LP) } else { NEUTRAL }, NEUTRAL);
+        trace.push(bout.snap.clone());
+    }
+    let freeze = bout.snap.rules.hitstop_remaining;
+    assert!(freeze > 0);
+    for _ in 0..freeze + 21 {
+        bout.wait(1);
+        trace.push(bout.snap.clone());
+    }
+    trace
+}
+
+fn reflect_air_hit(s: &mut GameSnapshot) {
+    for f in &mut s.fighters {
+        f.position.x.raw = -f.position.x.raw;
+        f.velocity.x.raw = -f.velocity.x.raw;
+        f.momentum_x = -f.momentum_x;
+        f.pushback_remaining = -f.pushback_remaining;
+        f.facing_right = !f.facing_right;
+    }
+}
+
+fn checked_air_hit(strength: StrikeStrength) -> Vec<GameSnapshot> {
+    let trace = anti_air_trace(strength, false);
+    for mirrored in [false, true] {
+        let mut replay = anti_air_trace(strength, mirrored);
+        let facing = if mirrored { "left" } else { "right" };
+        for (a, b) in trace.iter().zip(&mut replay) {
+            if mirrored {
+                reflect_air_hit(b);
+            }
+            let tick = a.tick;
+            assert_eq!(tick, b.tick, "{strength:?} facing {facing} tick {tick} snapshot tick");
+            for (slot, (left, right)) in a.fighters.iter().zip(&b.fighters).enumerate() {
+                macro_rules! fields {
+                    ($($($field:ident).+),+) => {
+                        $(assert_eq!(left.$($field).+, right.$($field).+,
+                            "{:?} facing {} tick {} slot {} {}", strength, facing, tick, slot, stringify!($($field).+));)+
+                    };
+                }
+                fields!(
+                    position.x.raw,
+                    position.y.raw,
+                    velocity.x.raw,
+                    velocity.y.raw,
+                    momentum_x,
+                    pushback_remaining,
+                    kind,
+                    state_tick,
+                    timer,
+                    facing_right,
+                    active_move_id,
+                    attack_contact
+                );
+            }
+            assert_eq!(a.events, b.events, "{strength:?} facing {facing} tick {tick} events");
+            assert_eq!(
+                a.rules.hitstop_remaining, b.rules.hitstop_remaining,
+                "{strength:?} facing {facing} tick {tick} hitstop_remaining"
+            );
+            assert_eq!(
+                StateHash::hash(a),
+                StateHash::hash(b),
+                "{strength:?} facing {facing} tick {tick} hash"
+            );
+            assert_eq!(
+                StateHash::canonical_bytes(a),
+                StateHash::canonical_bytes(b),
+                "{strength:?} facing {facing} tick {tick} canonical bytes"
+            );
+        }
+        if let Some(missing) = trace.get(replay.len()) {
+            panic!("{strength:?} facing {facing} tick {} missing sample", missing.tick);
+        }
+        if let Some(extra) = replay.get(trace.len()) {
+            panic!("{strength:?} facing {facing} tick {} extra sample", extra.tick);
+        }
+    }
+    let impact = trace.iter().position(|s| s.rules.hitstop_remaining > 0).expect("air hit");
+    let before = &trace[impact - 1];
+    assert_eq!(before.fighters[0].kind, Kind::AttackStartup);
+    assert_eq!(before.fighters[1].kind, Kind::Airborne);
+    assert!(before.fighters[1].active_move_id.is_empty());
+    let contact = &trace[impact];
+    assert_eq!(contact.fighters[0].position.y.raw, 0);
+    assert!(contact.fighters[0].attack_contact);
+    assert_eq!(contact.fighters[1].position.y.raw, -20 * PX);
+    assert_eq!(contact.fighters[1].velocity.y.raw, -1280);
+    let events: Vec<_> = contact.events.iter().map(|e| e.kind).collect();
+    if strength == StrikeStrength::Heavy {
+        assert_eq!(events, [GameEventKind::Hit, GameEventKind::Knockdown]);
+        assert_eq!(contact.fighters[1].kind, Kind::Knockdown);
+        assert_eq!(contact.fighters[1].timer, 21);
+    } else {
+        assert_eq!(events, [GameEventKind::Hit]);
+        assert_eq!(contact.fighters[1].kind, Kind::Hitstun);
+        assert_eq!(contact.fighters[1].timer, 6);
+    }
+    let count = |kind| trace.iter().flat_map(|s| &s.events).filter(|e| e.kind == kind).count();
+    assert_eq!(count(GameEventKind::Hit), 1);
+    assert_eq!(count(GameEventKind::Knockdown), usize::from(strength == StrikeStrength::Heavy));
+    let freeze = contact.rules.hitstop_remaining as usize;
+    for step in 1..=freeze {
+        let s = &trace[impact + step];
+        assert_eq!(s.rules.hitstop_remaining, (freeze - step) as i32);
+        assert_eq!(s.fighters[1], contact.fighters[1], "hitstop step {step}");
+    }
+    // Index zero is the last frozen sample. Each following index counts unfrozen steps.
+    trace.into_iter().skip(impact + freeze).collect()
+}
+
+#[test]
+fn light_anti_air_recovers_in_the_air_on_step_six() {
+    let trace = checked_air_hit(StrikeStrength::Light);
+    for (step, s) in trace[..6].iter().enumerate() {
+        assert_eq!(s.fighters[1].kind, Kind::Hitstun);
+        assert_eq!(s.fighters[1].timer, 6 - step as i32);
+    }
+    assert_eq!(trace[6].fighters[1].kind, Kind::Airborne);
+    assert_eq!(trace[6].fighters[1].position.y.raw, -29 * PX);
+}
+
+#[test]
+fn heavy_anti_air_knocks_down_until_grounded() {
+    let trace = checked_air_hit(StrikeStrength::Heavy);
+    assert_eq!(trace[0].fighters[1].timer, 21);
+    for s in &trace[..21] {
+        assert_eq!(s.fighters[1].kind, Kind::Knockdown);
+    }
+    assert_eq!(trace[21].fighters[1].position.y.raw, 0);
+    assert_eq!(trace[21].fighters[1].kind, Kind::Getup);
+
+    // The natural fall ends before the default timer. Probe expiry in midair too.
+    let mut falling = trace[0].fighters[1].clone();
+    falling.timer = 1;
+    FighterStateMachine::advance_timer_states(&mut falling);
+    assert_eq!((falling.kind, falling.timer), (Kind::Knockdown, 1));
+    falling.position.y = Fixed::ZERO;
+    FighterStateMachine::advance_timer_states(&mut falling);
+    assert_eq!(falling.kind, Kind::Getup);
 }
