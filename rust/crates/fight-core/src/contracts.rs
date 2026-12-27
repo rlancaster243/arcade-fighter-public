@@ -378,6 +378,59 @@ pub struct HurtboxSet {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MovementParams {
+    pub walk_accel_q8: i32,
+    pub idle_keep_q8: i32,
+    pub crouch_keep_q8: i32,
+    pub attack_keep_q8: i32,
+    pub landing_keep_q8: i32,
+    pub dash_forward_pct: Vec<i32>,
+    pub dash_back_pct: Vec<i32>,
+    pub jump_forward_x: i32,
+    pub jump_back_x: i32,
+    pub landing_ticks: i32,
+}
+
+impl MovementParams {
+    pub const LEGACY_WALK_ACCEL_Q8: i32 = 128;
+    pub const LEGACY_KEEP_Q8: i32 = 128;
+    pub const LEGACY_LANDING_TICKS: i32 = 3;
+    pub const LEGACY_DASH_FORWARD_PCT: [i32; 14] =
+        [50, 90, 100, 100, 100, 95, 90, 80, 70, 55, 40, 30, 20, 15];
+    pub const LEGACY_DASH_BACK_PCT: [i32; 16] =
+        [60, 100, 100, 95, 85, 75, 60, 50, 40, 30, 20, 10, 0, 0, 0, 0];
+
+    pub const fn legacy_jump_forward_x(walk_forward: i32) -> i32 {
+        704 + walk_forward / 4
+    }
+
+    pub const fn legacy_jump_back_x(walk_back: i32) -> i32 {
+        640 + walk_back / 4
+    }
+
+    pub fn legacy(walk_forward: i32, walk_back: i32) -> Self {
+        Self {
+            walk_accel_q8: Self::LEGACY_WALK_ACCEL_Q8,
+            idle_keep_q8: Self::LEGACY_KEEP_Q8,
+            crouch_keep_q8: Self::LEGACY_KEEP_Q8,
+            attack_keep_q8: Self::LEGACY_KEEP_Q8,
+            landing_keep_q8: Self::LEGACY_KEEP_Q8,
+            dash_forward_pct: Self::LEGACY_DASH_FORWARD_PCT.to_vec(),
+            dash_back_pct: Self::LEGACY_DASH_BACK_PCT.to_vec(),
+            jump_forward_x: Self::legacy_jump_forward_x(walk_forward),
+            jump_back_x: Self::legacy_jump_back_x(walk_back),
+            landing_ticks: Self::LEGACY_LANDING_TICKS,
+        }
+    }
+}
+
+impl Default for MovementParams {
+    fn default() -> Self {
+        Self::legacy(3 * Fixed::SCALE, 2 * Fixed::SCALE)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FighterDef {
     pub schema_version: i32,
     pub id: String,
@@ -389,6 +442,8 @@ pub struct FighterDef {
     pub walk_back: i32,
     pub jump_velocity_y: i32,
     pub gravity: i32,
+    #[serde(default)]
+    pub movement: MovementParams,
     pub pushbox: Hitbox,
     pub hurtboxes: Vec<HurtboxSet>,
     pub sprite_sheet_path: String,
@@ -397,6 +452,8 @@ pub struct FighterDef {
 
 impl FighterDef {
     pub fn fallback(id: &str) -> Self {
+        let walk_forward = 3 * Fixed::SCALE;
+        let walk_back = 2 * Fixed::SCALE;
         Self {
             schema_version: 1,
             id: id.to_string(),
@@ -404,10 +461,11 @@ impl FighterDef {
             archetype: "balanced".to_string(),
             game_plan: "fallback".to_string(),
             health: 1000,
-            walk_forward: 3 * Fixed::SCALE,
-            walk_back: 2 * Fixed::SCALE,
+            walk_forward,
+            walk_back,
             jump_velocity_y: -14 * Fixed::SCALE,
             gravity: 1,
+            movement: MovementParams::legacy(walk_forward, walk_back),
             pushbox: Hitbox::new(-20, -90, 40, 90),
             hurtboxes: Vec::new(),
             sprite_sheet_path: String::new(),

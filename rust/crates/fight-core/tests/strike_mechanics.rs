@@ -1450,3 +1450,228 @@ fn heavy_anti_air_knocks_down_until_grounded() {
     FighterStateMachine::advance_timer_states(&mut falling);
     assert_eq!(falling.kind, Kind::Getup);
 }
+
+
+#[test]
+fn custom_jump_arc_matches_integer_step_sum_and_landing_ticks() {
+    let mut def = load("solis");
+    def.jump_velocity_y = -4096;
+    def.gravity = 256;
+    def.movement.jump_forward_x = 1280;
+    def.movement.jump_back_x = 512;
+    def.movement.landing_ticks = 7;
+    def.movement.landing_keep_q8 = 192;
+
+    for (stick, expected_vx) in [(9u8, 1280i32), (7u8, -512i32), (8u8, 0i32)] {
+        let mut bout = Bout::new(&def, &def, 220);
+        // Keep P1 clear of both stage walls ([-152, +152] px) and P2 across forward/back jumps.
+        bout.place(-80, 140);
+        let start_x = bout.p1().position.x.raw;
+
+        // Expected integer step sum.
+        let mut sim_x = i64::from(start_x);
+        let mut sim_y = 0i64;
+        let mut sim_vy = i64::from(def.jump_velocity_y);
+        let mut expected_apex = 0i64;
+        let mut expected_air_ticks = 0i32;
+
+        // JumpStartup: 3 grounded lean ticks before takeoff on tick 4.
+        for _ in 0..(FighterConstants::JUMP_STARTUP_TICKS - 1) {
+            sim_x += i64::from(expected_vx / 2);
+        }
+        loop {
+            sim_vy += i64::from(def.gravity);
+            sim_x += i64::from(expected_vx);
+            sim_y += sim_vy;
+            expected_air_ticks += 1;
+            expected_apex = expected_apex.min(sim_y);
+            if sim_y >= 0 {
+                break;
+            }
+        }
+
+        // Drive the real simulation.
+        bout.step(pad(stick, 0), NEUTRAL);
+        assert_eq!(bout.p1().kind, Kind::JumpStartup);
+        let mut actual_apex = 0i64;
+        let mut actual_air_ticks = 0i32;
+        for _ in 0..80 {
+            if bout.p1().kind == Kind::Landing {
+                break;
+            }
+            bout.wait(1);
+            if bout.p1().kind == Kind::Airborne || bout.p1().kind == Kind::Landing {
+                actual_air_ticks += 1;
+                actual_apex = actual_apex.min(i64::from(bout.p1().position.y.raw));
+            }
+        }
+        assert_eq!(bout.p1().kind, Kind::Landing);
+        assert_eq!(actual_air_ticks, expected_air_ticks, "stick={stick}");
+        assert_eq!(actual_apex, expected_apex, "stick={stick}");
+        assert_eq!(i64::from(bout.p1().position.x.raw), sim_x, "stick={stick}");
+        if stick == 8 {
+            assert_eq!(bout.p1().position.x.raw, start_x, "neutral jump must stay at 0 X");
+        }
+
+        // First landing tick uses landing_keep_q8 (192).
+        bout.wait(1);
+        assert_eq!(bout.p1().kind, Kind::Landing);
+        assert_eq!(
+            bout.p1().velocity.x.raw,
+            GroundMotion::friction_with(expected_vx, 192),
+            "landing_keep_q8 mismatch for stick={stick}"
+        );
+        let rest = bout.until(NEUTRAL, NEUTRAL, "landing end", |s| s.fighters[0].kind == Kind::Idle);
+        assert_eq!(rest + 1, def.movement.landing_ticks, "landing duration mismatch for stick={stick}");
+    }
+}
+
+#[test]
+fn custom_dashes_mirrored_against_walls_and_cancel_boundary() {
+    let mut def = load("solis");
+    def.movement.dash_forward_pct = vec![60, 100, 100, 90, 80, 70, 50, 35, 20, 10];
+    def.movement.dash_back_pct =
+        vec![60, 100, 100, 95, 85, 80, 75, 65, 55, 45, 35, 25, 15, 10, 0, 0, 0, 0];
+
+    // Mirrored forward and back dashes (P1 facing right vs P2 facing left).
+    for (p1_stick, p2_stick, kind, expected_len) in [
+        (6u8, 4u8, Kind::DashForward, 10i32),
+        (4u8, 6u8, Kind::DashBack, 18i32),
+    ] {
+        let mut bout = Bout::new(&def, &def, 360);
+        let p1_start = bout.p1().position.x.raw;
+        let p2_start = bout.p2().position.x.raw;
+        for (s1, s2) in [(p1_stick, p2_stick), (0, 0), (p1_stick, p2_stick)] {
+            bout.step(pad(s1, 0), pad(s2, 0));
+        }
+        assert_eq!(bout.p1().kind, kind);
+        assert_eq!(bout.p2().kind, kind);
+        let len = bout.until(NEUTRAL, NEUTRAL, "mirrored dash end", |s| {
+            is_free(&s.fighters[0]) && is_free(&s.fighters[1])
+        });
+        assert_eq!(len, expected_len, "{kind:?}");
+        let p1_dx = bout.p1().position.x.raw - p1_start;
+        let p2_dx = bout.p2().position.x.raw - p2_start;
+        assert_eq!(p1_dx, -p2_dx, "mirrored {kind:?} displacement mismatch");
+        assert_ne!(p1_dx, 0);
+    }
+
+    // Backdash against left wall stays in bounds and finishes at exact curve length.
+    let (left, right) = StageBoundsLoader::play_bounds("stage1", &ContentPaths::repo_root()).unwrap();
+    let mut wall = Bout::new(&def, &def, 200);
+    wall.place(left + 12, right - 12);
+    for s in [4u8, 0, 4] {
+        wall.step(pad(s, 0), NEUTRAL);
+    }
+    assert_eq!(wall.p1().kind, Kind::DashBack);
+    let mut ticks = 0;
+    while !is_free(wall.p1()) {
+        assert!(wall.p1().position.x.raw >= Fixed::from_pixels(left).raw);
+        wall.wait(1);
+        ticks += 1;
+        assert!(ticks <= 24);
+    }
+    assert_eq!(ticks, 18);
+
+    // Forward dash cancel boundary at tick 4 (DASH_ATTACK_TICK).
+    let mut cancel = Bout::new(&def, &def, 240);
+    for s in [6u8, 0, 6] {
+        cancel.step(pad(s, 0), NEUTRAL);
+    }
+    assert_eq!(cancel.p1().kind, Kind::DashForward);
+    assert_eq!(cancel.p1().state_tick, 0);
+    cancel.wait(3);
+    assert_eq!(cancel.p1().state_tick, 3);
+    // Pressing LP when state_tick == 3 cannot cancel yet, but buffers until tick 4.
+    cancel.step(press(LP), NEUTRAL);
+    assert_eq!(cancel.p1().kind, Kind::DashForward, "cancelled before tick 4");
+    assert_eq!(cancel.p1().state_tick, GroundMotion::DASH_ATTACK_TICK);
+    cancel.step(NEUTRAL, NEUTRAL);
+    assert_eq!(cancel.p1().kind, Kind::AttackStartup, "must cancel at tick 4");
+}
+
+#[test]
+fn hitstop_holds_custom_dash_and_buffered_landing() {
+    let mut def = load("solis");
+    def.movement.dash_back_pct =
+        vec![60, 100, 100, 95, 85, 80, 75, 65, 55, 45, 35, 25, 15, 10, 0, 0, 0, 0];
+    def.movement.landing_ticks = 6;
+
+    // Hitstop freezes a custom backdash in place without advancing state_tick.
+    let mut bout = Bout::new(&def, &def, 300);
+    for s in [4u8, 0, 4] {
+        bout.step(pad(s, 0), NEUTRAL);
+    }
+    bout.wait(5);
+    assert_eq!(bout.p1().kind, Kind::DashBack);
+    let frozen_tick = bout.p1().state_tick;
+    let frozen_x = bout.p1().position.x.raw;
+    bout.snap.rules.hitstop_remaining = 4;
+    for _ in 0..4 {
+        bout.wait(1);
+        assert_eq!(bout.p1().state_tick, frozen_tick);
+        assert_eq!(bout.p1().position.x.raw, frozen_x);
+    }
+    let left = bout.until(NEUTRAL, NEUTRAL, "dash resume", |s| is_free(&s.fighters[0]));
+    assert_eq!(frozen_tick + left, 18);
+
+    // Hitstop holds Landing, and a button buffered on the final landing tick fires after Landing.
+    let mut jump = Bout::new(&def, &def, 300);
+    jump.step(pad(8, 0), NEUTRAL);
+    jump.until(NEUTRAL, NEUTRAL, "touchdown", |s| s.fighters[0].kind == Kind::Landing);
+    jump.wait(2);
+    assert_eq!(jump.p1().kind, Kind::Landing);
+    let frozen_timer = jump.p1().timer;
+    jump.snap.rules.hitstop_remaining = 3;
+    for _ in 0..3 {
+        jump.wait(1);
+        assert_eq!(jump.p1().kind, Kind::Landing);
+        assert_eq!(jump.p1().timer, frozen_timer);
+    }
+    // Advance to the last tick of Landing (timer == landing_ticks - 1 = 5), then buffer LP.
+    while jump.p1().timer < def.movement.landing_ticks - 1 {
+        jump.wait(1);
+        assert_eq!(jump.p1().kind, Kind::Landing);
+    }
+    jump.step(press(LP), NEUTRAL);
+    assert_eq!(jump.p1().kind, Kind::Idle, "landing finishes on timer == landing_ticks");
+    jump.step(NEUTRAL, NEUTRAL);
+    assert_eq!(jump.p1().kind, Kind::AttackStartup, "buffered LP fires right after landing");
+}
+
+#[test]
+fn per_state_keep_coefficients_apply_by_state_kind() {
+    let mut def = load("solis");
+    def.movement.idle_keep_q8 = 0;
+    def.movement.crouch_keep_q8 = 224;
+    def.movement.attack_keep_q8 = 192;
+
+    // Idle keep 0 snaps to 0 on the first neutral tick.
+    let mut idle_bout = Bout::new(&def, &def, 300);
+    for _ in 0..8 {
+        idle_bout.step(pad(6, 0), NEUTRAL);
+    }
+    let top = idle_bout.p1().velocity.x.raw;
+    assert_eq!(top, def.walk_forward);
+    idle_bout.step(NEUTRAL, NEUTRAL);
+    assert_eq!(idle_bout.p1().kind, Kind::Idle);
+    assert_eq!(idle_bout.p1().velocity.x.raw, 0);
+
+    // Crouch keep 224 retains 224/256 of momentum.
+    let mut crouch_bout = Bout::new(&def, &def, 300);
+    for _ in 0..8 {
+        crouch_bout.step(pad(6, 0), NEUTRAL);
+    }
+    crouch_bout.step(pad(2, 0), NEUTRAL);
+    assert_eq!(crouch_bout.p1().kind, Kind::Crouch);
+    assert_eq!(crouch_bout.p1().velocity.x.raw, GroundMotion::friction_with(top, 224));
+
+    // Attack keep 192 retains 192/256 of momentum on startup.
+    let mut atk_bout = Bout::new(&def, &def, 300);
+    for _ in 0..8 {
+        atk_bout.step(pad(6, 0), NEUTRAL);
+    }
+    atk_bout.step(press(LP), NEUTRAL);
+    assert_eq!(atk_bout.p1().kind, Kind::AttackStartup);
+    assert_eq!(atk_bout.p1().momentum_x, GroundMotion::friction_with(top, 192));
+}

@@ -25,6 +25,10 @@ impl Bout {
     fn new(gap: i32) -> Self {
         let root = ContentPaths::repo_root();
         let def = MatchSimulationFactory::load_fighter("kestrel", &root);
+        Self::with_def(def, gap)
+    }
+
+    fn with_def(def: FighterDef, gap: i32) -> Self {
         Self::with_setup(def, [-gap / 2, gap / 2], false, None)
     }
 
@@ -162,6 +166,97 @@ fn dashes_and_walks_are_told_apart_and_carry_their_timing() {
         last = bout.step(Direction::Neutral, 0).0;
     }
     assert_eq!(last.phase, MotionPhase::Neutral);
+
+    // Custom forward and backdash lengths are reflected in tick + remaining on every dash tick.
+    let mut custom_def = bout.def.clone();
+    custom_def.movement.dash_forward_pct = vec![70, 100, 100, 95, 85, 75, 65, 50, 35, 20];
+    custom_def.movement.dash_back_pct =
+        vec![60, 100, 100, 95, 90, 85, 80, 75, 70, 65, 60, 50, 40, 30, 20, 10, 0, 0, 0, 0];
+    let custom_fwd_len = custom_def.movement.dash_forward_pct.len() as i32;
+    let custom_back_len = custom_def.movement.dash_back_pct.len() as i32;
+    assert_ne!(custom_fwd_len, GroundMotion::DASH_FORWARD_TICKS);
+    assert_ne!(custom_back_len, GroundMotion::DASH_BACK_TICKS);
+
+    let mut custom_fwd = Bout::with_def(custom_def.clone(), 300);
+    custom_fwd.step(Direction::Right, 0);
+    custom_fwd.step(Direction::Neutral, 0);
+    let (fwd, ..) = custom_fwd.step(Direction::Right, 0);
+    assert_eq!(fwd.phase, MotionPhase::DashForward);
+    assert_eq!(fwd.walk_speed, 0);
+    let mut cur = fwd;
+    let mut fwd_ticks = 0;
+    while cur.phase == MotionPhase::DashForward {
+        assert_eq!(cur.tick, fwd_ticks);
+        assert_eq!(cur.tick + cur.remaining, custom_fwd_len);
+        assert_eq!(cur.serial, fwd.serial);
+        fwd_ticks += 1;
+        cur = custom_fwd.step(Direction::Neutral, 0).0;
+    }
+    assert_eq!(fwd_ticks, custom_fwd_len);
+    assert_eq!(cur.phase, MotionPhase::Neutral);
+
+    let mut custom_back = Bout::with_def(custom_def, 300);
+    custom_back.step(Direction::Left, 0);
+    custom_back.step(Direction::Neutral, 0);
+    let (back, ..) = custom_back.step(Direction::Left, 0);
+    assert_eq!(back.phase, MotionPhase::DashBack);
+    assert_eq!(back.walk_speed, 0);
+    let mut cur = back;
+    let mut back_ticks = 0;
+    while cur.phase == MotionPhase::DashBack {
+        assert_eq!(cur.tick, back_ticks);
+        assert_eq!(cur.tick + cur.remaining, custom_back_len);
+        assert_eq!(cur.serial, back.serial);
+        back_ticks += 1;
+        cur = custom_back.step(Direction::Neutral, 0).0;
+    }
+    assert_eq!(back_ticks, custom_back_len);
+    assert_eq!(cur.phase, MotionPhase::Neutral);
+}
+
+#[test]
+fn jump_reports_launch_speed_magnitude_and_signed_rise_speed() {
+    let mut bout = Bout::new(200);
+    let expected_launch = bout.def.jump_velocity_y.abs();
+    assert!(expected_launch > 0);
+
+    let mut saw_airborne = false;
+    let mut saw_rising = false;
+    let mut saw_falling = false;
+    let mut min_abs_rise = i32::MAX;
+
+    let (first, ..) = bout.step(Direction::Up, 0);
+    assert_eq!(first.launch_speed_raw, expected_launch);
+
+    for _ in 0..80 {
+        let (m, ..) = bout.step(Direction::Neutral, 0);
+        assert_eq!(m.launch_speed_raw, expected_launch);
+        assert_eq!(m.rise_speed, -bout.snap.fighters[0].velocity.y.raw);
+        if m.phase == MotionPhase::Airborne {
+            saw_airborne = true;
+            if m.rise_speed > 0 {
+                saw_rising = true;
+            }
+            if m.rise_speed < 0 {
+                saw_falling = true;
+            }
+            min_abs_rise = min_abs_rise.min(m.rise_speed.abs());
+        } else if saw_airborne && m.phase == MotionPhase::Landing {
+            break;
+        }
+    }
+
+    assert!(saw_airborne, "jump must enter Airborne");
+    assert!(saw_rising, "rising portion of jump must have positive rise_speed");
+    assert!(saw_falling, "falling portion of jump must have negative rise_speed");
+    assert!(min_abs_rise < expected_launch / 4, "jump must pass near zero rise_speed at apex");
+
+    // A custom jump velocity Y reports its own magnitude through launch_speed_raw.
+    let mut tall_def = bout.def.clone();
+    tall_def.jump_velocity_y = -4800;
+    let mut tall = Bout::with_def(tall_def, 200);
+    let (m, ..) = tall.step(Direction::Up, 0);
+    assert_eq!(m.launch_speed_raw, 4800);
 }
 
 #[test]

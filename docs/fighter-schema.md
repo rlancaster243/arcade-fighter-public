@@ -18,12 +18,41 @@ One bundle per fighter (e.g. `Content/Fighters/greybox/greybox.contentbundle/`) 
 | `health` | integer | yes | Round start health |
 | `walkForward` | integer | yes | Q8 px/tick (`256` = 1 px). Must be ≥ 0 |
 | `walkBack` | integer | yes | Q8 px/tick (`256` = 1 px). Must be ≥ 0 |
-| `jump` | object | yes | `velocityY`, `gravity` integers |
+| `jump` | object | yes | `velocityY`, `gravity` integers; optional `forwardX`, `backX`, `landingTicks`. See jump |
+| `movement` | object | no | Optional traction and dash curves. See movement. |
 | `pushbox` | box | yes | Standing pushbox |
 | `hurtboxes` | array | yes | `{ "state": "<FighterStateKind>", "boxes": [box] }` per state |
 | `spriteSheet` | string | yes | Path to PNG relative to fighter folder |
 | `sheetMeta` | string | yes | Path to `sheet.json` relative to fighter folder |
 | `moves` | array | yes | Move definitions |
+
+### movement
+
+Optional object overriding ground traction and dash curves. Missing or `null` (for the object or any member) uses the legacy default. Fractional numbers and unknown members inside `movement` are rejected.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `walkAccelQ8` | integer | `1`–`256`, default `128`. Fraction (`walkAccelQ8 / 256`) of the remaining velocity gap closed each walk tick |
+| `idleKeepQ8` | integer | `0`–`255`, default `128`. Fraction (`idleKeepQ8 / 256`) of speed retained each tick in neutral |
+| `crouchKeepQ8` | integer | `0`–`255`, default `128`. Fraction (`crouchKeepQ8 / 256`) of speed retained each tick while crouching |
+| `attackKeepQ8` | integer | `0`–`255`, default `128`. Fraction (`attackKeepQ8 / 256`) of speed retained each tick during grounded attacks |
+| `landingKeepQ8` | integer | `0`–`255`, default `128`. Fraction (`landingKeepQ8 / 256`) of speed retained each tick during jump landing |
+| `dashForwardPct` | array of integer | Length `7`–`32`, each sample `0`–`100`, at least one `100`. Array length is the forward dash duration. Default `[50, 90, 100, 100, 100, 95, 90, 80, 70, 55, 40, 30, 20, 15]` |
+| `dashBackPct` | array of integer | Length `11`–`32`, each sample `0`–`100`, at least one `100`, must end in exactly four zeros immediately preceded by a positive sample. Array length is the backdash duration. Default `[60, 100, 100, 95, 85, 75, 60, 50, 40, 30, 20, 10, 0, 0, 0, 0]` |
+
+### jump
+
+Missing or `null` optional fields use the legacy defaults. Fractional numbers are rejected.
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `velocityY` | integer | yes | Initial vertical jump velocity. Tuned profiles use `-4608` to `-2048` |
+| `gravity` | integer | yes | Vertical gravity per tick. Tuned profiles use `160` to `384` |
+| `forwardX` | integer | no | Nonnegative horizontal jump magnitude, `0`–`2048` raw. Default `704 + walkForward / 4` |
+| `backX` | integer | no | Nonnegative horizontal jump magnitude, `0`–`2048` raw. Default `640 + walkBack / 4` (negated once for backward travel) |
+| `landingTicks` | integer | no | Landing recovery duration in ticks, `1`–`12`. Default `3` |
+
+The tuned-profile limits are authoring limits, not load errors. A fighter joins the roster only after the camera check for its jump.
 
 ### box
 
@@ -145,6 +174,9 @@ tone, tinted outline, 3/4 face). `python3 -I scripts/art/gen_fighters.py` rewrit
 - Empty `gamePlan`
 - Missing sheet or sprite references
 - Negative `walkForward` or `walkBack`
+- `movement` values out of range, dash arrays with invalid length or samples, no `100` peak, or a backdash that does not end in exactly four zeros preceded by a positive sample
+- `jump.forwardX` or `jump.backX` outside `0`–`2048`, or `jump.landingTicks` outside `1`–`12`
+- Unknown member inside `movement`
 - Negative `armorHits`
 - Unknown `strength`
 - Projectile `lifetime` ≤ 0, `spawnCount` outside `1...active`, `maxOnScreen` ≤ 0, negative `damage`, or hitbox `w`/`h` ≤ 0

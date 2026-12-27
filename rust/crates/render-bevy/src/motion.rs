@@ -153,11 +153,19 @@ pub(super) fn clip_fraction(clip: &str, m: &MotionRenderState, ticks: f32) -> Op
         // One long stride from the rear leg to the front leg, and the same stride undone. The
         // backdash plants early because its last ticks stand still.
         (P::DashForward, "walk") => lerp(0.11, 0.37, ease_out(ratio(ticks, total(m)))),
-        (P::DashBack, "walk") => lerp(0.37, 0.11, ease_out(ratio(ticks, total(m) * 3 / 4))),
+        (P::DashBack, "walk") => {
+            let p = backdash_progress(ticks, m);
+            if p >= 1. { 0.11 } else { lerp(0.37, 0.11, ease_out(p)) }
+        }
         // Sink, then follow the jump's arc: legs trail on the way up, tuck at the top, reach down.
         (P::JumpStartup, "jump") => lerp(0.435, 0.46, ratio(ticks, total(m))),
         (P::Airborne, "jump") => {
-            0.55 - 0.07 * (m.rise_speed as f32 / LAUNCH_SPEED).clamp(-1., 1.)
+            let launch = if m.launch_speed_raw != 0 {
+                m.launch_speed_raw.abs() as f32
+            } else {
+                LAUNCH_SPEED
+            };
+            0.55 - 0.07 * (m.rise_speed as f32 / launch).clamp(-1., 1.)
         }
         (P::Landing, "jump") => lerp(0.625, 0.655, ratio(ticks, total(m))),
         // The fall clip passes through a guarded squat on its way down.
@@ -335,12 +343,23 @@ pub(super) fn lean(m: &MotionRenderState) -> f32 {
     }
 }
 
+/// Progress through the moving part of a backdash: `L = (tick + remaining) - 5`.
+fn backdash_progress(ticks: f32, m: &MotionRenderState) -> f32 {
+    let l = (m.tick + m.remaining) - 5;
+    if l <= 0 || ticks >= l as f32 {
+        1.
+    } else {
+        (ticks / l as f32).clamp(0., 1.)
+    }
+}
+
 /// Meters a backdash lifts off the floor.
 pub(super) fn hop(m: &MotionRenderState) -> f32 {
     if m.phase != MotionPhase::DashBack {
         return 0.;
     }
-    0.06 * (ratio(m.tick as f32, total(m) * 3 / 4) * std::f32::consts::PI).sin()
+    let p = backdash_progress(m.tick as f32, m);
+    if p >= 1. { 0. } else { 0.06 * (p * std::f32::consts::PI).sin() }
 }
 
 /// Sideways jitter in meters for the fighter who was hit. It dies down as hitstop runs out; the

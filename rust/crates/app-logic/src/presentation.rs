@@ -481,13 +481,27 @@ impl MotionTracker {
         }
     }
 
-    fn remaining(fighter: &FighterState) -> i32 {
+    fn remaining(fighter: &FighterState, def: Option<&FighterDef>) -> i32 {
         let left = match fighter.kind {
-            FighterStateKind::DashForward => GroundMotion::DASH_FORWARD_TICKS - fighter.state_tick,
-            FighterStateKind::DashBack => GroundMotion::DASH_BACK_TICKS - fighter.state_tick,
+            FighterStateKind::DashForward => {
+                let total = def.map_or(GroundMotion::DASH_FORWARD_TICKS, |d| {
+                    GroundMotion::dash_ticks(fighter.kind, d)
+                });
+                total - fighter.state_tick
+            }
+            FighterStateKind::DashBack => {
+                let total = def.map_or(GroundMotion::DASH_BACK_TICKS, |d| {
+                    GroundMotion::dash_ticks(fighter.kind, d)
+                });
+                total - fighter.state_tick
+            }
             // These two count their timer up; the rest count down.
             FighterStateKind::JumpStartup => FighterConstants::JUMP_STARTUP_TICKS - fighter.timer,
-            FighterStateKind::Landing => FighterConstants::LANDING_TICKS - fighter.timer,
+            FighterStateKind::Landing => {
+                let total =
+                    def.map_or(FighterConstants::LANDING_TICKS, |d| d.movement.landing_ticks);
+                total - fighter.timer
+            }
             _ => fighter.timer,
         };
         left.max(0)
@@ -541,7 +555,7 @@ impl MotionTracker {
             phase,
             serial,
             tick: fighter.state_tick.max(0),
-            remaining: Self::remaining(fighter),
+            remaining: Self::remaining(fighter, def),
             startup: current.map_or(0, |m| m.startup),
             active: current.map_or(0, |m| m.active),
             recovery: current.map_or(0, |m| m.recovery),
@@ -552,6 +566,9 @@ impl MotionTracker {
                 _ => 0,
             },
             rise_speed: -fighter.velocity.y.raw,
+            launch_speed_raw: def.map_or(0, |d| {
+                i64::from(d.jump_velocity_y).abs().min(i64::from(i32::MAX)) as i32
+            }),
         }
     }
 }

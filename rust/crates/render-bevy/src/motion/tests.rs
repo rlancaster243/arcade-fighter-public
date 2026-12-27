@@ -778,3 +778,244 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
     assert_eq!(moves, 83);
     assert_eq!(clips, moves);
 }
+
+#[test]
+fn backdash_stride_and_hop_end_at_the_last_moving_sample_from_real_builder_output() {
+    use fight_core::{Direction, Fixed, GameSnapshot, InputFrame, Simulation};
+
+    let setup = || {
+        let root = ContentPaths::repo_root();
+        let def = MatchSimulationFactory::load_fighter("kestrel", &root);
+        let id = def.id.as_str();
+        let (sim, _) = MatchSimulationFactory::make(id, &def, id, &def, "stage1", &root).unwrap();
+        let mut snap = MatchSimulationFactory::match_snapshot(
+            1,
+            &def,
+            &def,
+            vec![id.to_string(), id.to_string()],
+        );
+        snap.fighters[0].position.x = Fixed::from_pixels(40);
+        snap.fighters[1].position.x = Fixed::from_pixels(140);
+        let builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+            app_logic::FighterDefinitionMap::keyed_by_roster_pick(id, &def, id, &def),
+        );
+        (sim, snap, builder)
+    };
+
+    let step_p1 = |sim: &mut Simulation,
+                   snap: &mut GameSnapshot,
+                   builder: &mut app_logic::RenderSnapshotBuilder,
+                   stick: Direction| {
+        let inputs = [InputFrame::new(stick, 0), InputFrame::new(Direction::Neutral, 0)];
+        sim.step(&inputs, snap);
+        builder.build(snap, "stage1", 1. / 60.)
+    };
+
+    // Run 1: full backdash in open space from real MatchSimulationFactory + RenderSnapshotBuilder output.
+    let (mut sim, mut snap, mut builder) = setup();
+    step_p1(&mut sim, &mut snap, &mut builder, Direction::Left);
+    step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+    let mut render = step_p1(&mut sim, &mut snap, &mut builder, Direction::Left);
+    assert_eq!(render.fighters[0].motion.phase, MotionPhase::DashBack);
+
+    let mut samples = Vec::new();
+    let mut after_dash = None;
+    for _ in 0..64 {
+        let p1 = &render.fighters[0];
+        if p1.motion.phase != MotionPhase::DashBack {
+            after_dash = Some(p1.motion);
+            break;
+        }
+        samples.push((p1.motion, p1.sim_x_raw, fraction("walk", &p1.motion), hop(&p1.motion)));
+        render = step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+    }
+
+    let n = samples[0].0.tick + samples[0].0.remaining;
+    let l = n - 5;
+    assert_eq!(n, 16);
+    assert_eq!(l, 11);
+    assert_eq!(samples.len(), n as usize);
+    for (i, (m, ..)) in samples.iter().enumerate() {
+        assert_eq!(m.tick, i as i32);
+        assert_eq!(m.tick + m.remaining, n);
+    }
+
+    let (_, prev_x, frac_before, hop_before) = samples[(l - 1) as usize];
+    assert!(frac_before > 0.11, "tick {} fraction: {frac_before}", l - 1);
+    assert!(hop_before > 0., "tick {} hop: {hop_before}", l - 1);
+
+    let (_, x_at_l, frac_at_l, hop_at_l) = samples[l as usize];
+    assert_ne!(x_at_l, prev_x, "tick {l} must still move");
+    assert_eq!(frac_at_l, 0.11, "tick {l} fraction");
+    assert_eq!(hop_at_l, 0.0, "tick {l} hop");
+
+    for t in (l + 1)..=(l + 4) {
+        let (_, x_prev, ..) = samples[(t - 1) as usize];
+        let (_, x, frac, h) = samples[t as usize];
+        assert_eq!(x, x_prev, "tick {t} should stay still");
+        assert_eq!(frac, 0.11, "tick {t} fraction");
+        assert_eq!(h, 0.0, "tick {t} hop");
+    }
+
+    let after_dash = after_dash.expect("backdash must end after tick N-1");
+    assert_ne!(after_dash.phase, MotionPhase::DashBack);
+
+    // Run 2: freeze with hitstop at tick L - 1, then verify resume still ends at tick L.
+    let (mut sim, mut snap, mut builder) = setup();
+    step_p1(&mut sim, &mut snap, &mut builder, Direction::Left);
+    step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+    let mut cur = step_p1(&mut sim, &mut snap, &mut builder, Direction::Left);
+    assert_eq!(cur.fighters[0].motion.phase, MotionPhase::DashBack);
+    while cur.fighters[0].motion.tick < l - 1 {
+        cur = step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+        assert_eq!(cur.fighters[0].motion.phase, MotionPhase::DashBack);
+    }
+
+    let frozen_motion = cur.fighters[0].motion;
+    assert_eq!(frozen_motion.tick, l - 1);
+    let frozen_x = cur.fighters[0].sim_x_raw;
+    let frozen_frac = fraction("walk", &frozen_motion);
+    let frozen_hop = hop(&frozen_motion);
+    assert!(frozen_frac > 0.11);
+    assert!(frozen_hop > 0.);
+
+    snap.rules.hitstop_remaining = 3;
+    for freeze_step in 0..3 {
+        let frozen = step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+        let m = frozen.fighters[0].motion;
+        assert_eq!(m.phase, MotionPhase::DashBack, "freeze step {freeze_step}");
+        assert_eq!(m.tick, frozen_motion.tick, "freeze step {freeze_step}");
+        assert_eq!(m.remaining, frozen_motion.remaining, "freeze step {freeze_step}");
+        assert_eq!(frozen.fighters[0].sim_x_raw, frozen_x, "freeze step {freeze_step}");
+        assert_eq!(fraction("walk", &m), frozen_frac, "freeze step {freeze_step}");
+        assert_eq!(hop(&m), frozen_hop, "freeze step {freeze_step}");
+    }
+    assert_eq!(snap.rules.hitstop_remaining, 0);
+
+    let at_l = step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+    let m_at_l = at_l.fighters[0].motion;
+    assert_eq!(m_at_l.phase, MotionPhase::DashBack);
+    assert_eq!(m_at_l.tick, l);
+    assert_eq!(m_at_l.tick + m_at_l.remaining, n);
+    assert_ne!(at_l.fighters[0].sim_x_raw, frozen_x);
+    assert_eq!(fraction("walk", &m_at_l), 0.11);
+    assert_eq!(hop(&m_at_l), 0.0);
+
+    let mut last_x = at_l.fighters[0].sim_x_raw;
+    for t in (l + 1)..=(l + 4) {
+        let post = step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+        let m = post.fighters[0].motion;
+        assert_eq!(m.phase, MotionPhase::DashBack);
+        assert_eq!(m.tick, t);
+        assert_eq!(m.tick + m.remaining, n);
+        assert_eq!(post.fighters[0].sim_x_raw, last_x);
+        assert_eq!(fraction("walk", &m), 0.11);
+        assert_eq!(hop(&m), 0.0);
+        last_x = post.fighters[0].sim_x_raw;
+    }
+
+    let after = step_p1(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+    assert_ne!(after.fighters[0].motion.phase, MotionPhase::DashBack);
+}
+
+/// Jump apex pose: the airborne jump clip reads the launch speed from launch_speed_raw.
+/// Zero means the legacy 3584. The apex (rise_speed == 0) shows 0.55 either way.
+#[test]
+fn jump_apex_pose_uses_launch_speed_and_keeps_the_legacy_default() {
+    let apex = |launch_speed_raw, rise_speed| {
+        let m = MotionRenderState {
+            rise_speed,
+            launch_speed_raw,
+            ..at(MotionPhase::Airborne, 10, 0)
+        };
+        fraction("jump", &m)
+    };
+    assert_eq!(apex(0, 0), 0.55);
+    assert_eq!(apex(3584, 0), 0.55);
+    assert_eq!(apex(4608, 0), 0.55);
+    for rise in [-3584, -1792, -512, 512, 1792, 3584] {
+        assert_eq!(apex(0, rise), apex(3584, rise), "rise {rise}");
+    }
+    assert!((apex(0, 3584) - 0.48).abs() < 1e-6);
+    assert!((apex(0, -3584) - 0.62).abs() < 1e-6);
+    assert!((apex(4608, 2304) - apex(0, 1792)).abs() < 1e-6);
+    assert!(apex(4608, 3584) > apex(0, 3584), "a faster launch keeps the rising pose longer");
+    assert!(apex(4608, 1024) < 0.55 && apex(4608, -1024) > 0.55);
+}
+
+/// Backdash endpoint for non-legacy lengths, from real builder output in open space.
+#[test]
+fn custom_length_backdash_stride_and_hop_end_at_the_last_moving_sample() {
+    use fight_core::{Direction, Fixed, GameSnapshot, InputFrame, Simulation};
+
+    for len in [14usize, 18, 32] {
+        let root = ContentPaths::repo_root();
+        let mut def = MatchSimulationFactory::load_fighter("kestrel", &root);
+        let mut curve = vec![50; len];
+        curve[1] = 100;
+        curve[len - 5] = 10;
+        for sample in &mut curve[len - 4..] {
+            *sample = 0;
+        }
+        def.movement.dash_back_pct = curve;
+        let id = def.id.clone();
+        let (mut sim, _) =
+            MatchSimulationFactory::make(&id, &def, &id, &def, "stage1", &root).unwrap();
+        let mut snap = MatchSimulationFactory::match_snapshot(
+            1,
+            &def,
+            &def,
+            vec![id.clone(), id.clone()],
+        );
+        snap.fighters[0].position.x = Fixed::from_pixels(40);
+        snap.fighters[1].position.x = Fixed::from_pixels(140);
+        let mut builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+            app_logic::FighterDefinitionMap::keyed_by_roster_pick(&id, &def, &id, &def),
+        );
+        let mut step = |sim: &mut Simulation,
+                        snap: &mut GameSnapshot,
+                        builder: &mut app_logic::RenderSnapshotBuilder,
+                        stick: Direction| {
+            let inputs = [InputFrame::new(stick, 0), InputFrame::new(Direction::Neutral, 0)];
+            sim.step(&inputs, snap);
+            builder.build(snap, "stage1", 1. / 60.)
+        };
+        step(&mut sim, &mut snap, &mut builder, Direction::Left);
+        step(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+        let mut render = step(&mut sim, &mut snap, &mut builder, Direction::Left);
+        assert_eq!(render.fighters[0].motion.phase, MotionPhase::DashBack, "len {len}");
+
+        let mut samples = Vec::new();
+        for _ in 0..64 {
+            let p1 = &render.fighters[0];
+            if p1.motion.phase != MotionPhase::DashBack {
+                break;
+            }
+            samples.push((p1.motion, p1.sim_x_raw, fraction("walk", &p1.motion), hop(&p1.motion)));
+            render = step(&mut sim, &mut snap, &mut builder, Direction::Neutral);
+        }
+        let n = samples[0].0.tick + samples[0].0.remaining;
+        let l = n - 5;
+        assert_eq!(n as usize, len);
+        assert_eq!(samples.len(), len, "len {len}");
+        for (i, (m, ..)) in samples.iter().enumerate() {
+            assert_eq!(m.tick, i as i32, "len {len}");
+            assert_eq!(m.tick + m.remaining, n, "len {len}");
+        }
+        let (_, prev_x, frac_before, hop_before) = samples[(l - 1) as usize];
+        assert!(frac_before > 0.11, "len {len} tick {} fraction {frac_before}", l - 1);
+        assert!(hop_before > 0., "len {len} tick {} hop {hop_before}", l - 1);
+        let (_, x_at_l, frac_at_l, hop_at_l) = samples[l as usize];
+        assert_ne!(x_at_l, prev_x, "len {len} tick {l} must still move");
+        assert_eq!(frac_at_l, 0.11, "len {len} tick {l} fraction");
+        assert_eq!(hop_at_l, 0.0, "len {len} tick {l} hop");
+        for t in (l + 1)..=(l + 4) {
+            let (_, x_prev, ..) = samples[(t - 1) as usize];
+            let (_, x, frac, h) = samples[t as usize];
+            assert_eq!(x, x_prev, "len {len} tick {t} should stay still");
+            assert_eq!(frac, 0.11, "len {len} tick {t} fraction");
+            assert_eq!(h, 0.0, "len {len} tick {t} hop");
+        }
+        assert_ne!(render.fighters[0].motion.phase, MotionPhase::DashBack, "len {len} exit at N");
+    }
+}
