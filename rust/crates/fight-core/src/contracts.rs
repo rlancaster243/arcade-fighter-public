@@ -279,6 +279,13 @@ pub struct CounterWindow {
     pub follow_up_move_id: String,
 }
 
+/// Optional exponential decay profile for melee pushback slides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct SlideProfile {
+    pub ticks: i32,
+    pub keep_q8: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct MoveDef {
     pub id: String,
@@ -311,6 +318,10 @@ pub struct MoveDef {
     pub strength: StrikeStrength,
     /// The last hit of the move knocks down instead of causing hitstun.
     pub knockdown: bool,
+    #[serde(default)]
+    pub slide_hit: Option<SlideProfile>,
+    #[serde(default)]
+    pub slide_block: Option<SlideProfile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -500,6 +511,15 @@ pub struct FighterState {
     pub pushback_remaining: i32,
     /// Attacks that have hit this fighter in the current combo.
     pub combo_count: i32,
+    /// Total ticks for the active configured pushback slide, or 0 for legacy decay.
+    #[serde(default)]
+    pub slide_total_ticks: i32,
+    /// Remaining unfrozen ticks for the active configured pushback slide, or 0 for legacy decay.
+    #[serde(default)]
+    pub slide_ticks_left: i32,
+    /// Per-tick retention factor (Q8, 128..=255) for the active configured pushback slide, or 0 for legacy decay.
+    #[serde(default)]
+    pub slide_keep_q8: i32,
 }
 
 impl Default for FighterState {
@@ -523,6 +543,9 @@ impl Default for FighterState {
             momentum_x: 0,
             pushback_remaining: 0,
             combo_count: 0,
+            slide_total_ticks: 0,
+            slide_ticks_left: 0,
+            slide_keep_q8: 0,
         }
     }
 }

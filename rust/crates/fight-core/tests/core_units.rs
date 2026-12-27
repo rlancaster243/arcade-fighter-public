@@ -926,3 +926,176 @@ fn stage_defaults_spawns_and_pushboxes_remain_unchanged() {
     assert_eq!(snap.fighters[0].position.x, Fixed::from_pixels(-80));
     assert_eq!(snap.fighters[1].position.x, Fixed::from_pixels(80));
 }
+
+
+#[test]
+fn slide_profile_validation_native_and_embedded() {
+    use fight_core::{FighterLoadError, SlideProfile};
+    use serde_json::json;
+
+    let (dir, fighter_bytes, sheet_bytes) = load_solis_raw_files();
+    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    let moves = base["moves"].as_array().unwrap();
+    let normal_idx = moves
+        .iter()
+        .position(|m| m["projectile"].is_null() && m["guard"].as_str() != Some("throw"))
+        .expect("normal move");
+    let proj_idx = moves.iter().position(|m| !m["projectile"].is_null()).expect("projectile move");
+    let throw_idx =
+        moves.iter().position(|m| m["guard"].as_str() == Some("throw")).expect("throw move");
+
+    // Valid boundaries and explicit null.
+    let mut valid = base.clone();
+    valid["moves"][normal_idx]["slideHit"] = json!({"ticks": 1, "keepQ8": 128});
+    valid["moves"][normal_idx]["slideBlock"] = json!({"ticks": 32, "keepQ8": 255});
+    let (nat, emb) = load_both_paths(&valid, &sheet_bytes, &dir);
+    let (nat, emb) = (nat.unwrap(), emb.unwrap());
+    assert_eq!(nat.moves[normal_idx].slide_hit, Some(SlideProfile { ticks: 1, keep_q8: 128 }));
+    assert_eq!(nat.moves[normal_idx].slide_block, Some(SlideProfile { ticks: 32, keep_q8: 255 }));
+    assert_eq!(nat, emb);
+
+    let mut explicit_null = base.clone();
+    explicit_null["moves"][normal_idx]["slideHit"] = json!(null);
+    explicit_null["moves"][normal_idx]["slideBlock"] = json!(null);
+    let (nat, emb) = load_both_paths(&explicit_null, &sheet_bytes, &dir);
+    assert_eq!(nat.unwrap().moves[normal_idx].slide_hit, None);
+    assert_eq!(emb.unwrap().moves[normal_idx].slide_block, None);
+
+    // Invalid ranges, pushback bounds, projectile, and throw.
+    let invalid_cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        ("ticks_0", Box::new(move |v| v["moves"][normal_idx]["slideHit"] = json!({"ticks": 0, "keepQ8": 200}))),
+        ("ticks_33", Box::new(move |v| v["moves"][normal_idx]["slideHit"] = json!({"ticks": 33, "keepQ8": 200}))),
+        ("keep_127", Box::new(move |v| v["moves"][normal_idx]["slideBlock"] = json!({"ticks": 10, "keepQ8": 127}))),
+        ("keep_256", Box::new(move |v| v["moves"][normal_idx]["slideBlock"] = json!({"ticks": 10, "keepQ8": 256}))),
+        ("proj", Box::new(move |v| v["moves"][proj_idx]["slideHit"] = json!({"ticks": 10, "keepQ8": 200}))),
+        ("throw", Box::new(move |v| v["moves"][throw_idx]["slideHit"] = json!({"ticks": 10, "keepQ8": 200}))),
+        ("pb_hit_neg", Box::new(move |v| {
+            v["moves"][normal_idx]["slideHit"] = json!({"ticks": 10, "keepQ8": 200});
+            v["moves"][normal_idx]["pushbackHit"] = json!(-1);
+        })),
+        ("pb_hit_hi", Box::new(move |v| {
+            v["moves"][normal_idx]["slideHit"] = json!({"ticks": 10, "keepQ8": 200});
+            v["moves"][normal_idx]["pushbackHit"] = json!(513);
+        })),
+        ("pb_blk_hi", Box::new(move |v| {
+            v["moves"][normal_idx]["slideBlock"] = json!({"ticks": 10, "keepQ8": 200});
+            v["moves"][normal_idx]["pushbackBlock"] = json!(513);
+        })),
+    ];
+    for (label, mutate) in invalid_cases {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        let (nat, emb) = load_both_paths(&bad, &sheet_bytes, &dir);
+        for res in [nat, emb] {
+            match res {
+                Err(FighterLoadError::InvalidSlideProfile(msg)) => {
+                    assert!(msg.contains("solis"), "{label}: {msg}");
+                }
+                other => panic!("{label}: expected InvalidSlideProfile, got {other:?}"),
+            }
+        }
+    }
+
+    // Unknown member and fractional numbers rejected at decode.
+    for (label, val) in [
+        ("unknown", json!({"ticks": 10, "keepQ8": 200, "extra": 1})),
+        ("frac_ticks", json!({"ticks": 10.5, "keepQ8": 200})),
+        ("frac_keep", json!({"ticks": 10, "keepQ8": 200.25})),
+    ] {
+        let mut bad = base.clone();
+        bad["moves"][normal_idx]["slideHit"] = val;
+        let (nat, emb) = load_both_paths(&bad, &sheet_bytes, &dir);
+        assert!(matches!(nat, Err(FighterLoadError::DecodeFailed(_))), "{label}");
+        assert!(matches!(emb, Err(FighterLoadError::DecodeFailed(_))), "{label}");
+    }
+}
+
+#[test]
+fn configured_slide_step_math_properties() {
+    use fight_core::GroundMotion;
+
+    let run = |dist_raw: i32, ticks: i32, keep_q8: i32| -> Vec<i32> {
+        let mut rem = dist_raw;
+        let mut left = ticks;
+        let mut steps = Vec::new();
+        while left > 0 && rem != 0 {
+            let step = GroundMotion::configured_slide_step(rem, ticks, left, keep_q8);
+            steps.push(step);
+            rem -= step;
+            left -= 1;
+        }
+        assert_eq!(rem, 0, "residue left for dist={dist_raw} ticks={ticks} keep={keep_q8}");
+        steps
+    };
+
+    for (dist_px, ticks, keep_q8) in [(22, 12, 192), (24, 16, 224), (512, 32, 128), (2048, 32, 255)]
+    {
+        let dist = dist_px * Fixed::SCALE;
+        let pos = run(dist, ticks, keep_q8);
+        let neg = run(-dist, ticks, keep_q8);
+        assert_eq!(pos.iter().sum::<i32>(), dist);
+        assert_eq!(neg, pos.iter().map(|s| -s).collect::<Vec<_>>());
+        assert!(pos.windows(2).all(|w| w[0] >= w[1]), "nonincreasing failed: {pos:?}");
+    }
+
+    // Larger keep_q8 declines more slowly (smaller opening step, larger late tail).
+    let fast = run(24 * Fixed::SCALE, 16, 160);
+    let slow = run(24 * Fixed::SCALE, 16, 240);
+    assert!(slow[0] < fast[0], "slow={slow:?} fast={fast:?}");
+    assert!(slow.last().unwrap() > fast.last().unwrap());
+
+    // Tiny distance ends early and zero inputs produce zero.
+    let tiny = run(2, 16, 200);
+    assert_eq!(tiny, vec![1, 1]);
+    assert_eq!(GroundMotion::configured_slide_step(0, 10, 10, 200), 0);
+    assert_eq!(GroundMotion::configured_slide_step(1000, 10, 0, 200), 0);
+}
+
+#[test]
+fn state_hash_slide_trailer_and_round_trip() {
+    let base = SimulationBootstrap::greybox_match(7);
+    let base_bytes = StateHash::canonical_bytes(&base);
+    let base_hash = StateHash::hash(&base);
+    assert!(!base_bytes.windows(4).any(|w| w == b"AFP1"));
+
+    let mut seen_hashes = std::collections::HashSet::from([base_hash]);
+    for slot in [0usize, 1] {
+        for field in 0..3 {
+            let mut s = base.clone();
+            match field {
+                0 => s.fighters[slot].slide_total_ticks = 12,
+                1 => s.fighters[slot].slide_ticks_left = 8,
+                _ => s.fighters[slot].slide_keep_q8 = 200,
+            }
+            let bytes = StateHash::canonical_bytes(&s);
+            assert!(bytes.starts_with(&base_bytes), "prefix changed");
+            assert_eq!(&bytes[base_bytes.len()..base_bytes.len() + 5], b"AFP1\x01");
+            let h = StateHash::hash(&s);
+            assert!(seen_hashes.insert(h), "collision for slot={slot} field={field}");
+
+            // Clone and JSON serde round-trip preserve fields and hash.
+            let round: GameSnapshot =
+                serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(round, s);
+            assert_eq!(StateHash::hash(&round), h);
+
+            // Resetting back to zero strips trailer and restores legacy bytes.
+            s.fighters[slot].slide_total_ticks = 0;
+            s.fighters[slot].slide_ticks_left = 0;
+            s.fighters[slot].slide_keep_q8 = 0;
+            assert_eq!(StateHash::canonical_bytes(&s), base_bytes);
+            assert_eq!(StateHash::hash(&s), base_hash);
+        }
+    }
+
+    // Legacy snapshot JSON without slide_* fields deserializes to zeros.
+    let mut v = serde_json::to_value(&base).unwrap();
+    for f in v["fighters"].as_array_mut().unwrap() {
+        let obj = f.as_object_mut().unwrap();
+        obj.remove("slide_total_ticks");
+        obj.remove("slide_ticks_left");
+        obj.remove("slide_keep_q8");
+    }
+    let decoded: GameSnapshot = serde_json::from_value(v).unwrap();
+    assert_eq!(StateHash::canonical_bytes(&decoded), base_bytes);
+}

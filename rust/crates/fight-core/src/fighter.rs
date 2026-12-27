@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::contracts::{
     FighterDef, FighterState, FighterStateKind, FighterStepping, Fixed, GameEvent, GameEventKind,
     GameSnapshot, GuardLevel, Hitbox, MatchRules, MoveDef, MoveFrameBoxes, MoveInputKind,
-    PlayerSlot, Projectile, ProjectileImpact, ProjectileSpawn, Vec2,
+    PlayerSlot, Projectile, ProjectileImpact, ProjectileSpawn, SlideProfile, Vec2,
 };
 
 pub struct FighterConstants;
@@ -169,6 +169,44 @@ impl GroundMotion {
         eased.min(remaining.abs()) * remaining.signum()
     }
 
+    /// This tick's share of a configured exponential pushback slide.
+    ///
+    /// Uses integer weights `w[0] = 65536`, `w[k + 1] = max(1, floor(w[k] * keep_q8 / 256))`,
+    /// spending `sign(r) * min(|r|, ceil(|r| * w[idx] / sum(w[idx..total])))` at `idx = total - left`.
+    pub fn configured_slide_step(
+        remaining: i32,
+        total_ticks: i32,
+        ticks_left: i32,
+        keep_q8: i32,
+    ) -> i32 {
+        let r = i64::from(remaining);
+        if r == 0 || ticks_left <= 0 {
+            return 0;
+        }
+        let total = total_ticks.max(ticks_left);
+        let idx = total - ticks_left;
+        let keep = i64::from(keep_q8.max(0));
+        let mut w: i64 = 65_536;
+        let mut w_idx: i64 = 0;
+        let mut sum: i64 = 0;
+        for k in 0..total {
+            if k == idx {
+                w_idx = w;
+            }
+            if k >= idx {
+                sum += w;
+            }
+            w = ((w * keep) / 256).max(1);
+        }
+        if sum <= 0 {
+            return remaining;
+        }
+        let abs_r = r.abs();
+        let step_abs = ((abs_r * w_idx + sum - 1) / sum).min(abs_r);
+        let signed = if r > 0 { step_abs } else { -step_abs };
+        signed as i32
+    }
+
     /// Total duration of a dash state for `def`.
     pub fn dash_ticks(kind: FighterStateKind, def: &FighterDef) -> i32 {
         match kind {
@@ -325,6 +363,20 @@ impl FighterStateMachine {
     pub fn clear_buffer(fighter: &mut FighterState) {
         fighter.buffered_move_id.clear();
         fighter.buffer_ticks = 0;
+    }
+
+    /// Clears any active configured pushback slide profile, returning the fighter to legacy decay.
+    pub fn clear_slide_profile(fighter: &mut FighterState) {
+        fighter.slide_total_ticks = 0;
+        fighter.slide_ticks_left = 0;
+        fighter.slide_keep_q8 = 0;
+    }
+
+    /// Arms a configured pushback slide profile on `fighter`.
+    pub fn set_slide_profile(fighter: &mut FighterState, profile: SlideProfile) {
+        fighter.slide_total_ticks = profile.ticks;
+        fighter.slide_ticks_left = profile.ticks;
+        fighter.slide_keep_q8 = profile.keep_q8;
     }
 
     fn enter(fighter: &mut FighterState, kind: FighterStateKind) {
@@ -517,8 +569,24 @@ impl FighterStateMachine {
         if falling {
             fighter.velocity.y = Fixed::new(fighter.velocity.y.raw.wrapping_add(gravity));
         }
-        let slide = GroundMotion::slide_step(fighter.pushback_remaining);
-        fighter.pushback_remaining -= slide;
+        let slide = if fighter.slide_ticks_left > 0 {
+            let step = GroundMotion::configured_slide_step(
+                fighter.pushback_remaining,
+                fighter.slide_total_ticks,
+                fighter.slide_ticks_left,
+                fighter.slide_keep_q8,
+            );
+            fighter.pushback_remaining -= step;
+            fighter.slide_ticks_left -= 1;
+            if fighter.pushback_remaining == 0 || fighter.slide_ticks_left <= 0 {
+                Self::clear_slide_profile(fighter);
+            }
+            step
+        } else {
+            let step = GroundMotion::slide_step(fighter.pushback_remaining);
+            fighter.pushback_remaining -= step;
+            step
+        };
 
         fighter.position = Vec2::new(
             Fixed::new(
@@ -669,6 +737,7 @@ impl ThrowLogic {
         fighter.velocity = Vec2::ZERO;
         fighter.momentum_x = 0;
         fighter.pushback_remaining = away * Self::BREAK_PUSHBACK_PX * Fixed::SCALE;
+        FighterStateMachine::clear_slide_profile(fighter);
     }
 }
 

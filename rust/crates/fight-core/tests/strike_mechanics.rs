@@ -2086,3 +2086,385 @@ fn wider_stage_walls_exercise_extremes_dashes_swaps_air_impacts_trades_and_overl
         assert_eq!(a1.kind, b0.kind, "tick {tick} p2/p1 kind");
     }
 }
+
+#[test]
+fn configured_slide_kestrel_hit_and_block_match_authored_distance() {
+    let mut attacker = load("kestrel");
+    let mv = attacker.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    mv.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    mv.slide_block = Some(fight_core::SlideProfile { ticks: 18, keep_q8: 216 });
+    let defender = load("kestrel");
+
+    for (guard, expected_px, expected_profile) in [
+        (0, 22, (20, 20, 224)),
+        (6, 24, (18, 18, 216)),
+    ] {
+        let mut legacy = Bout::mirror("kestrel", 50);
+        legacy.step(press(HP), pad(guard, 0));
+        legacy.until_contact(pad(guard, 0));
+        let mut legacy_steps = Vec::new();
+        while legacy.snap.rules.hitstop_remaining > 0 || legacy.p2().pushback_remaining != 0 {
+            let before = legacy.p2().position.x.raw;
+            let frozen = legacy.snap.rules.hitstop_remaining > 0;
+            legacy.wait(1);
+            if !frozen {
+                legacy_steps.push(legacy.p2().position.x.raw - before);
+            }
+        }
+
+        let mut bout = Bout::new(&attacker, &defender, 50);
+        bout.step(press(HP), pad(guard, 0));
+        bout.until_contact(pad(guard, 0));
+        let slide = |f: &fight_core::FighterState| (f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8);
+        assert_eq!(slide(bout.p2()), expected_profile);
+        let start = bout.p2().position.x.raw;
+        let mut steps = Vec::new();
+        let mut last = i32::MAX;
+        while bout.snap.rules.hitstop_remaining > 0 || bout.p2().pushback_remaining != 0 {
+            let before = bout.p2().position.x.raw;
+            let before_slide = slide(bout.p2());
+            let frozen = bout.snap.rules.hitstop_remaining > 0;
+            bout.wait(1);
+            let moved = bout.p2().position.x.raw - before;
+            if frozen {
+                assert_eq!(moved, 0);
+                assert_eq!(slide(bout.p2()), before_slide);
+            } else {
+                assert!(moved > 0 && moved <= last, "nonincreasing step: {moved} after {last}");
+                last = moved;
+                steps.push(moved);
+            }
+        }
+        assert!(!steps.is_empty());
+        assert_eq!(steps.iter().sum::<i32>(), expected_px * PX);
+        assert_eq!(bout.p2().position.x.raw - start, expected_px * PX);
+        assert!(*steps.last().unwrap() <= steps[0]);
+        assert_ne!(steps, legacy_steps);
+        assert_eq!(slide(bout.p2()), (0, 0, 0));
+        assert!(!fight_core::StateHash::canonical_bytes(&bout.snap).windows(4).any(|w| w == b"AFP1"));
+    }
+}
+
+#[test]
+fn configured_slide_kestrel_mirrored_directions() {
+    let mut attacker = load("kestrel");
+    let mv = attacker.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    mv.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    mv.slide_block = Some(fight_core::SlideProfile { ticks: 18, keep_q8: 216 });
+    let defender = load("kestrel");
+
+    for (p2_guard, p1_guard, expected_px) in [(0, 0, 22), (6, 4, 24)] {
+        let mut fwd = Bout::new(&attacker, &defender, 50);
+        fwd.step(press(HP), pad(p2_guard, 0));
+        fwd.until_contact(pad(p2_guard, 0));
+        let mut fwd_steps = Vec::new();
+        while fwd.snap.rules.hitstop_remaining > 0 || fwd.p2().pushback_remaining != 0 {
+            let before = fwd.p2().position.x.raw;
+            let frozen = fwd.snap.rules.hitstop_remaining > 0;
+            fwd.wait(1);
+            if !frozen {
+                fwd_steps.push(fwd.p2().position.x.raw - before);
+            }
+        }
+
+        let mut rev = Bout::new(&defender, &attacker, 50);
+        rev.step(pad(p1_guard, 0), press(HP));
+        for _ in 0..60 {
+            if rev.snap.rules.hitstop_remaining > 0 || rev.p1().pushback_remaining != 0 {
+                break;
+            }
+            rev.step(pad(p1_guard, 0), NEUTRAL);
+        }
+        assert!(rev.p1().pushback_remaining < 0, "expected P1 to be pushed left");
+        let rev_start = rev.p1().position.x.raw;
+        let mut rev_steps = Vec::new();
+        while rev.snap.rules.hitstop_remaining > 0 || rev.p1().pushback_remaining != 0 {
+            let before = rev.p1().position.x.raw;
+            let frozen = rev.snap.rules.hitstop_remaining > 0;
+            rev.wait(1);
+            if !frozen {
+                rev_steps.push(rev.p1().position.x.raw - before);
+            }
+        }
+
+        let neg_fwd: Vec<i32> = fwd_steps.iter().map(|s| -s).collect();
+        assert_eq!(rev_steps, neg_fwd);
+        assert_eq!(rev.p1().position.x.raw - rev_start, -(expected_px * PX));
+        assert_eq!(
+            (rev.p1().slide_total_ticks, rev.p1().slide_ticks_left, rev.p1().slide_keep_q8),
+            (0, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn configured_slide_continues_after_stun_and_guard_release() {
+    let mut legacy_attacker = load("kestrel");
+    let lm = legacy_attacker.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    lm.hitstun = 3;
+    lm.blockstun = 3;
+
+    let mut cfg_attacker = legacy_attacker.clone();
+    let cm = cfg_attacker.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    cm.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    cm.slide_block = Some(fight_core::SlideProfile { ticks: 18, keep_q8: 216 });
+    let defender = load("kestrel");
+
+    for (guard, stun_kind) in [(0, Kind::Hitstun), (6, Kind::BlockstunStand)] {
+        let mut legacy = Bout::new(&legacy_attacker, &defender, 50);
+        let mut cfg = Bout::new(&cfg_attacker, &defender, 50);
+        legacy.step(press(HP), pad(guard, 0));
+        cfg.step(press(HP), pad(guard, 0));
+        legacy.until_contact(pad(guard, 0));
+        cfg.until_contact(pad(guard, 0));
+
+        assert_eq!(cfg.p2().kind, stun_kind);
+        assert_eq!((cfg.p2().kind, cfg.p2().timer), (legacy.p2().kind, legacy.p2().timer));
+
+        let mut saw_slide_after_stun = false;
+        let mut moved_after_stun = 0;
+        while cfg.snap.rules.hitstop_remaining > 0 || cfg.p2().pushback_remaining != 0 {
+            let before = cfg.p2().position.x.raw;
+            let frozen = cfg.snap.rules.hitstop_remaining > 0;
+            legacy.wait(1);
+            cfg.wait(1);
+            assert_eq!((cfg.p2().kind, cfg.p2().timer), (legacy.p2().kind, legacy.p2().timer));
+            if !frozen && is_free(cfg.p2()) && cfg.p2().kind != stun_kind {
+                moved_after_stun += cfg.p2().position.x.raw - before;
+                if cfg.p2().pushback_remaining != 0 && cfg.p2().slide_ticks_left > 0 {
+                    saw_slide_after_stun = true;
+                }
+            }
+        }
+        assert!(saw_slide_after_stun, "configured slide must continue after stun ends");
+        assert!(moved_after_stun > 0, "defender must keep sliding after leaving stun");
+        assert_eq!(
+            (cfg.p2().slide_total_ticks, cfg.p2().slide_ticks_left, cfg.p2().slide_keep_q8),
+            (0, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn configured_slide_corner_and_trade_recoil() {
+    let mut attacker = load("kestrel");
+    let mv = attacker.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    mv.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    mv.slide_block = Some(fight_core::SlideProfile { ticks: 18, keep_q8: 216 });
+    let defender = load("kestrel");
+    let slide = |f: &FighterState| (f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8);
+
+    for (guard, expected_px, expected_profile) in [
+        (0, 22, (20, 20, 224)),
+        (6, 24, (18, 18, 216)),
+    ] {
+        let mut bout = Bout::new(&attacker, &defender, 50);
+        bout.place_in_right_corner(50);
+        bout.step(press(HP), pad(guard, 0));
+        bout.until_contact(pad(guard, 0));
+        assert!(bout.p1().pushback_remaining < 0, "attacker must get corner recoil");
+        assert_eq!(slide(bout.p1()), expected_profile);
+        let p1_start = bout.p1().position.x.raw;
+        let p2_start = bout.p2().position.x.raw;
+        let mut p1_steps = Vec::new();
+        while bout.snap.rules.hitstop_remaining > 0
+            || bout.p1().pushback_remaining != 0
+            || bout.p2().pushback_remaining != 0
+        {
+            let before = bout.p1().position.x.raw;
+            let frozen = bout.snap.rules.hitstop_remaining > 0;
+            bout.wait(1);
+            if !frozen {
+                let moved = bout.p1().position.x.raw - before;
+                if moved != 0 {
+                    p1_steps.push(moved);
+                }
+            }
+        }
+        assert!(!p1_steps.is_empty());
+        assert!(p1_steps.iter().all(|&s| s < 0));
+        assert!(p1_steps.windows(2).all(|w| w[1].abs() <= w[0].abs()));
+        let sep = (bout.p2().position.x.raw - p2_start) - (bout.p1().position.x.raw - p1_start);
+        assert_eq!(sep, expected_px * PX);
+        assert_eq!(slide(bout.p1()), (0, 0, 0));
+        assert_eq!(slide(bout.p2()), (0, 0, 0));
+    }
+
+    for in_corner in [false, true] {
+        let mut bout = Bout::new(&attacker, &attacker, 50);
+        if in_corner {
+            bout.place_in_right_corner(50);
+        }
+        bout.step(press(HP), press(HP));
+        bout.until(NEUTRAL, NEUTRAL, "trade contact", |s| s.rules.hitstop_remaining > 0);
+        assert_eq!(bout.count(GameEventKind::Hit), 2);
+        assert!(bout.p1().pushback_remaining < 0);
+        assert_eq!(slide(bout.p1()), (20, 20, 224));
+        if !in_corner {
+            assert!(bout.p2().pushback_remaining > 0);
+            assert_eq!(slide(bout.p2()), (20, 20, 224));
+        }
+        bout.until(NEUTRAL, NEUTRAL, "trade slides finish", |s| {
+            s.rules.hitstop_remaining == 0 && s.fighters.iter().all(|f| f.pushback_remaining == 0)
+        });
+        for f in &bout.snap.fighters {
+            assert_eq!(slide(f), (0, 0, 0));
+        }
+        assert!(!StateHash::canonical_bytes(&bout.snap).windows(4).any(|w| w == b"AFP1"));
+    }
+}
+
+#[test]
+fn configured_slide_interrupted_by_fresh_contacts() {
+    let mut cfg_attacker = load("kestrel");
+    let mv = cfg_attacker.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    mv.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    let defender = load("kestrel");
+    let slide = |f: &FighterState| (f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8);
+
+    // 1. Throw break clears an active configured slide and sets legacy pushback.
+    let mut tb = Bout::new(&cfg_attacker, &defender, 50);
+    tb.step(press(HP), NEUTRAL);
+    tb.until_contact(NEUTRAL);
+    assert_eq!(slide(tb.p2()), (20, 20, 224));
+    fight_core::ThrowLogic::break_throw(&mut tb.snap.fighters[1], 1);
+    assert_ne!(tb.p2().pushback_remaining, 0);
+    assert_eq!(slide(tb.p2()), (0, 0, 0));
+
+    // Find exact tick count until kestrel norm_hp contacts at gap 44.
+    let mut probe = Bout::mirror("kestrel", 44);
+    probe.step(press(HP), NEUTRAL);
+    let ticks_to_contact =
+        probe.until(NEUTRAL, NEUTRAL, "hp contact", |s| s.rules.hitstop_remaining > 0);
+    assert!(ticks_to_contact >= 1);
+
+    // 2. Legacy contact replaces an active configured slide and clears profile fields.
+    let mut leg = Bout::mirror("kestrel", 44);
+    leg.step(press(HP), NEUTRAL);
+    leg.wait((ticks_to_contact - 1) as usize);
+    assert_eq!(leg.snap.rules.hitstop_remaining, 0);
+    {
+        let p2 = &mut leg.snap.fighters[1];
+        p2.pushback_remaining = 2 * PX;
+        p2.slide_total_ticks = 20;
+        p2.slide_ticks_left = 12;
+        p2.slide_keep_q8 = 224;
+    }
+    leg.wait(1);
+    assert!(leg.snap.rules.hitstop_remaining > 0);
+    assert_eq!(leg.p2().pushback_remaining, 22 * PX);
+    assert_eq!(slide(leg.p2()), (0, 0, 0));
+
+    // 3. Configured contact replaces a prior configured slide and restarts its timers.
+    let mut cfg = Bout::new(&cfg_attacker, &defender, 44);
+    cfg.step(press(HP), NEUTRAL);
+    cfg.wait((ticks_to_contact - 1) as usize);
+    assert_eq!(cfg.snap.rules.hitstop_remaining, 0);
+    {
+        let p2 = &mut cfg.snap.fighters[1];
+        p2.pushback_remaining = 2 * PX;
+        p2.slide_total_ticks = 16;
+        p2.slide_ticks_left = 7;
+        p2.slide_keep_q8 = 192;
+    }
+    cfg.wait(1);
+    assert!(cfg.snap.rules.hitstop_remaining > 0);
+    assert_eq!(cfg.p2().pushback_remaining, 22 * PX);
+    assert_eq!(slide(cfg.p2()), (20, 20, 224));
+}
+
+#[test]
+fn configured_slide_early_multihit_and_late_wall() {
+    let slide = |f: &FighterState| (f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8);
+    let defender = load("kestrel");
+
+    // 1. Multi-hit: early hit keeps legacy quarter push; final hit uses configured slide.
+    let mut multi = load("kestrel");
+    {
+        let mv = multi.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+        mv.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+        assert!(mv.active >= 2);
+        let first_idx = mv.frames.hit.iter().position(|b| b.w > 0).unwrap();
+        if first_idx + 1 < mv.frames.hit.len() && mv.frames.hit[first_idx + 1].w == 0 {
+            mv.frames.hit[first_idx + 1] = mv.frames.hit[first_idx];
+        }
+        mv.hits = vec![
+            MoveHit { active_frame: 0, damage: 30, hitstun: 14, blockstun: 10, hitstop: 6 },
+            MoveHit { active_frame: 1, damage: 60, hitstun: 18, blockstun: 14, hitstop: 10 },
+        ];
+    }
+    let mut bout = Bout::new(&multi, &defender, 42);
+    bout.step(press(HP), NEUTRAL);
+    bout.until_contact(NEUTRAL);
+    assert_eq!(bout.count(GameEventKind::Hit), 1);
+    assert!(bout.p2().pushback_remaining > 0 && bout.p2().pushback_remaining < 22 * PX);
+    assert_eq!(slide(bout.p2()), (0, 0, 0));
+
+    bout.until(NEUTRAL, NEUTRAL, "first hitstop end", |s| s.rules.hitstop_remaining == 0);
+    bout.until(NEUTRAL, NEUTRAL, "second hit contact", |s| s.rules.hitstop_remaining > 0);
+    assert_eq!(bout.count(GameEventKind::Hit), 2);
+    assert_eq!(bout.p2().pushback_remaining, 22 * PX);
+    assert_eq!(slide(bout.p2()), (20, 20, 224));
+
+    // 2. Late wall: moving defender next to the right wall mid-slide adds no attacker recoil.
+    let mut cfg = load("kestrel");
+    let mv = cfg.moves.iter_mut().find(|m| m.id.ends_with("norm_hp")).unwrap();
+    mv.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    let mut wall = Bout::new(&cfg, &defender, 50);
+    wall.step(press(HP), NEUTRAL);
+    wall.until_contact(NEUTRAL);
+    wall.until(NEUTRAL, NEUTRAL, "hitstop end", |s| s.rules.hitstop_remaining == 0);
+    wall.wait(1);
+    assert!(wall.p2().pushback_remaining > 4 * PX && wall.p2().slide_ticks_left > 0);
+    assert_eq!(wall.p1().pushback_remaining, 0);
+
+    let (_, p2_wall_px) = corner_pair_right(
+        wall.play_right_px,
+        wall.pushboxes[1],
+        wall.p2().facing_right,
+        50,
+    );
+    wall.snap.fighters[1].position.x = Fixed::from_pixels(p2_wall_px);
+    for _ in 0..40 {
+        if wall.p2().pushback_remaining == 0 {
+            break;
+        }
+        wall.wait(1);
+        assert!(wall.world_pushbox(1).right <= wall.play_right_px * PX);
+        assert_eq!(wall.p1().pushback_remaining, 0);
+        assert_eq!(slide(wall.p1()), (0, 0, 0));
+    }
+    assert_eq!(wall.p2().pushback_remaining, 0);
+    assert_eq!(wall.world_pushbox(1).right, wall.play_right_px * PX);
+    assert_eq!(slide(wall.p2()), (0, 0, 0));
+    assert!(!StateHash::canonical_bytes(&wall.snap).windows(4).any(|w| w == b"AFP1"));
+}
+
+#[test]
+fn configured_slide_legacy_recoil_replaces_prior_profile() {
+    let slide = |f: &FighterState| (f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8);
+
+    let mut probe = Bout::mirror("kestrel", 44);
+    probe.place_in_right_corner(44);
+    probe.step(press(HP), NEUTRAL);
+    let ticks_to_contact =
+        probe.until(NEUTRAL, NEUTRAL, "hp contact", |s| s.rules.hitstop_remaining > 0);
+    assert!(ticks_to_contact >= 1);
+
+    let mut bout = Bout::mirror("kestrel", 44);
+    bout.place_in_right_corner(44);
+    bout.step(press(HP), NEUTRAL);
+    bout.wait((ticks_to_contact - 1) as usize);
+    assert_eq!(bout.snap.rules.hitstop_remaining, 0);
+    {
+        let p1 = &mut bout.snap.fighters[0];
+        p1.pushback_remaining = -2 * PX;
+        p1.slide_total_ticks = 20;
+        p1.slide_ticks_left = 2;
+        p1.slide_keep_q8 = 224;
+    }
+    bout.wait(1);
+    assert!(bout.snap.rules.hitstop_remaining > 0);
+    assert!(bout.p1().pushback_remaining < -2 * PX, "attacker must receive corner recoil");
+    assert_eq!(slide(bout.p1()), (0, 0, 0));
+}
