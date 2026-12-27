@@ -949,7 +949,7 @@ impl ContentPaths {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum StageBoundsError {
     #[error("could not read stage.json for {0}: {1}")]
     StageFileUnreadable(String, String),
@@ -957,13 +957,22 @@ pub enum StageBoundsError {
     InvalidStageJSON(String),
     #[error("stage {0} has no leftBound/rightBound or cameraBounds play space")]
     MissingPlayBounds(String),
+    #[error("stage {0} has invalid play bounds: {1}")]
+    InvalidPlayBounds(String, String),
 }
 
 pub struct StageBoundsLoader;
 
 impl StageBoundsLoader {
     pub const SHIPPED_STAGE_IDS: [&'static str; 4] = ["stage1", "stage2", "stage3", "stage4"];
-    const ARENA_CENTER_PX: i32 = 192;
+    const ARENA_CENTER_PX: i64 = 192;
+    pub const MAX_PLAY_BOUND_PX: i32 = 4096;
+    pub const SPAWN_OFFSET_PX: i32 = 80;
+    pub const SPAWN_BODY_HALF_WIDTH_PX: i32 = 20;
+    const MAX_SPAWN_LEFT_BOUND_PX: i64 =
+        -(Self::SPAWN_OFFSET_PX as i64 + Self::SPAWN_BODY_HALF_WIDTH_PX as i64);
+    const MIN_SPAWN_RIGHT_BOUND_PX: i64 =
+        Self::SPAWN_OFFSET_PX as i64 + Self::SPAWN_BODY_HALF_WIDTH_PX as i64;
 
     pub fn stage_id(setup_index: usize) -> &'static str {
         let clamped = setup_index.min(Self::SHIPPED_STAGE_IDS.len() - 1);
@@ -1020,28 +1029,85 @@ impl StageBoundsLoader {
         Self::play_bounds_from_json(&json, stage_id)
     }
 
+    fn validate_bound_pair(
+        left_raw: i64,
+        right_raw: i64,
+        stage_id: &str,
+    ) -> Result<(i32, i32), StageBoundsError> {
+        let invalid = |reason: &str| {
+            StageBoundsError::InvalidPlayBounds(stage_id.to_string(), reason.to_string())
+        };
+        let sim_left = left_raw
+            .checked_sub(Self::ARENA_CENTER_PX)
+            .ok_or_else(|| invalid("left bound underflow"))?;
+        let sim_right = right_raw
+            .checked_sub(Self::ARENA_CENTER_PX)
+            .ok_or_else(|| invalid("right bound underflow"))?;
+        if sim_left >= sim_right {
+            return Err(invalid("bounds must satisfy left < right"));
+        }
+        let max_bound = Self::MAX_PLAY_BOUND_PX as i64;
+        if !(-max_bound..=max_bound).contains(&sim_left)
+            || !(-max_bound..=max_bound).contains(&sim_right)
+        {
+            return Err(invalid("bounds must lie within +-4096 px"));
+        }
+        if sim_left > Self::MAX_SPAWN_LEFT_BOUND_PX || sim_right < Self::MIN_SPAWN_RIGHT_BOUND_PX {
+            return Err(invalid("bounds lack room for both spawn bodies"));
+        }
+        let left_px = i32::try_from(sim_left).map_err(|_| invalid("left bound out of i32 range"))?;
+        let right_px =
+            i32::try_from(sim_right).map_err(|_| invalid("right bound out of i32 range"))?;
+        Ok((left_px, right_px))
+    }
+
     pub fn play_bounds_from_json(
         json: &serde_json::Value,
         stage_id: &str,
     ) -> Result<(i32, i32), StageBoundsError> {
-        if let (Some(left), Some(right)) = (
-            json.get("leftBound").and_then(|v| v.as_i64()),
-            json.get("rightBound").and_then(|v| v.as_i64()),
-        ) {
-            return Ok((
-                left as i32 - Self::ARENA_CENTER_PX,
-                right as i32 - Self::ARENA_CENTER_PX,
-            ));
+        let Some(obj) = json.as_object() else {
+            return Err(StageBoundsError::InvalidStageJSON(stage_id.to_string()));
+        };
+        let invalid = |reason: &str| {
+            StageBoundsError::InvalidPlayBounds(stage_id.to_string(), reason.to_string())
+        };
+
+        let left_val = obj.get("leftBound");
+        let right_val = obj.get("rightBound");
+        match (left_val, right_val) {
+            (Some(l), Some(r)) => {
+                let left = l
+                    .as_i64()
+                    .ok_or_else(|| invalid("leftBound must be an i64 integer"))?;
+                let right = r
+                    .as_i64()
+                    .ok_or_else(|| invalid("rightBound must be an i64 integer"))?;
+                return Self::validate_bound_pair(left, right, stage_id);
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(invalid("incomplete leftBound/rightBound pair"));
+            }
+            (None, None) => {}
         }
-        if let Some(camera) = json.get("cameraBounds").and_then(|v| v.as_object()) {
-            if let (Some(left), Some(right)) = (
-                camera.get("left").and_then(|v| v.as_i64()),
-                camera.get("right").and_then(|v| v.as_i64()),
-            ) {
-                return Ok((
-                    left as i32 - Self::ARENA_CENTER_PX,
-                    right as i32 - Self::ARENA_CENTER_PX,
-                ));
+
+        if let Some(camera_val) = obj.get("cameraBounds") {
+            let Some(camera) = camera_val.as_object() else {
+                return Err(invalid("cameraBounds must be an object"));
+            };
+            match (camera.get("left"), camera.get("right")) {
+                (Some(l), Some(r)) => {
+                    let left = l
+                        .as_i64()
+                        .ok_or_else(|| invalid("cameraBounds.left must be an i64 integer"))?;
+                    let right = r
+                        .as_i64()
+                        .ok_or_else(|| invalid("cameraBounds.right must be an i64 integer"))?;
+                    return Self::validate_bound_pair(left, right, stage_id);
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(invalid("incomplete cameraBounds.left/right pair"));
+                }
+                (None, None) => {}
             }
         }
         Err(StageBoundsError::MissingPlayBounds(stage_id.to_string()))

@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use app_logic::{
-    CombatPresentation, DirectionComposer, FXClock, FXEventInbox, FighterPick, FighterRoster, KeyCode, StageRoster,
-    MatchSimulationFactory, MenuCommand, MenuReducer, MenuScreen, MenuShellState,
-    PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, ViewScaleMath,
+    CombatPresentation, DirectionComposer, FXClock, FXEventInbox, FightCameraMath, FighterPick,
+    FighterRoster, KeyCode, MatchSimulationFactory, MenuCommand, MenuReducer, MenuScreen,
+    MenuShellState, PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, StageRoster,
+    ViewScaleMath, WorldToScene,
 };
 use fight_core::{
-    Button, ComboScaling, ContentPaths, Direction, FighterState, FighterStateKind, GameEvent,
-    GameEventKind, InputFrame, MoveInputKind, PlayerSlot, SimulationBootstrap,
+    Button, ComboScaling, ContentPaths, Direction, FighterState, FighterStateKind, Fixed,
+    GameEvent, GameEventKind, InputFrame, MoveInputKind, PlayerSlot, SimulationBootstrap,
+    StageBoundsLoader,
 };
 
 #[test]
@@ -242,5 +244,122 @@ fn match_factory_builds_playable_matches_for_new_fighters() {
             }
             assert_eq!(snap.fighters[0].active_move_id, special, "{id} vs {opponent_id}");
         }
+    }
+}
+
+#[test]
+fn match_factory_loads_all_four_stages_with_exact_walls_and_unchanged_spawns() {
+    let root = ContentPaths::repo_root();
+    let kestrel = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let expected_walls = [
+        ("stage1", (-172, 172)),
+        ("stage2", (-192, 192)),
+        ("stage3", (-184, 184)),
+        ("stage4", (-196, 196)),
+    ];
+
+    for (stage_id, (left, right)) in expected_walls {
+        assert_eq!(
+            StageBoundsLoader::play_bounds(stage_id, &root).expect(stage_id),
+            (left, right)
+        );
+        let (mut sim, _) =
+            MatchSimulationFactory::make("kestrel", &kestrel, "kestrel", &kestrel, stage_id, &root)
+                .unwrap_or_else(|e| panic!("{stage_id}: {e}"));
+        let ids = vec!["kestrel".to_string(), "kestrel".to_string()];
+        let mut snap = MatchSimulationFactory::match_snapshot(1, &kestrel, &kestrel, ids);
+        assert_eq!(snap.fighters[0].position.x, Fixed::from_pixels(-80), "{stage_id}");
+        assert_eq!(snap.fighters[1].position.x, Fixed::from_pixels(80), "{stage_id}");
+
+        // Drive both fighters outward to their respective walls.
+        for _ in 0..80 {
+            sim.step(
+                &[
+                    InputFrame::new(Direction::Left, 0),
+                    InputFrame::new(Direction::Right, 0),
+                ],
+                &mut snap,
+            );
+        }
+        // 40 px pushbox (-20..+20) stops centers 20 px inside each wall.
+        assert_eq!(
+            snap.fighters[0].position.x,
+            Fixed::from_pixels(left + 20),
+            "{stage_id} left extreme"
+        );
+        assert_eq!(
+            snap.fighters[1].position.x,
+            Fixed::from_pixels(right - 20),
+            "{stage_id} right extreme"
+        );
+    }
+
+    assert!(
+        MatchSimulationFactory::make("kestrel", &kestrel, "kestrel", &kestrel, "stage99", &root)
+            .is_err()
+    );
+}
+
+#[test]
+fn render_snapshot_preserves_raw_and_scene_anchors_and_heavy_shake_on_wider_bounds() {
+    let kestrel = MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+    let definitions = BTreeMap::from([("kestrel".to_string(), kestrel)]);
+
+    // Playable +-192 px centers (for +-212 walls with 40 px bodies) and synthetic +-196 px centers,
+    // plus fractional raw jump apex (-24136 raw = 94.28125 px) and 105 px apex.
+    for (p1_x_raw, p1_y_raw, p2_x_raw, p2_y_raw, exp_p1_scene, exp_p2_scene) in [
+        (-192 * Fixed::SCALE, 0, 192 * Fixed::SCALE, 0, (0, 32), (384, 32)),
+        (-196 * Fixed::SCALE, 0, 196 * Fixed::SCALE, 0, (-4, 32), (388, 32)),
+        (
+            -192 * Fixed::SCALE,
+            -24_136,
+            192 * Fixed::SCALE,
+            -105 * Fixed::SCALE,
+            (0, 126),
+            (384, 137),
+        ),
+    ] {
+        let mut snap = SimulationBootstrap::greybox_match(9);
+        snap.fighter_ids = vec!["kestrel".to_string(), "kestrel".to_string()];
+        snap.fighters[0].position.x = Fixed::new(p1_x_raw);
+        snap.fighters[0].position.y = Fixed::new(p1_y_raw);
+        snap.fighters[1].position.x = Fixed::new(p2_x_raw);
+        snap.fighters[1].position.y = Fixed::new(p2_y_raw);
+        snap.events.push(GameEvent {
+            kind: GameEventKind::Hit,
+            tick: 1,
+            attacker: PlayerSlot::P1,
+            defender: PlayerSlot::P2,
+            move_id: "norm_hp".to_string(),
+            damage: 95,
+        });
+
+        let mut builder = RenderSnapshotBuilder::new().with_definitions(definitions.clone());
+        let render = builder.build(&snap, "stage4", 1.0 / 60.0);
+
+        assert_eq!(WorldToScene::point(p1_x_raw, p1_y_raw), exp_p1_scene);
+        assert_eq!(WorldToScene::point(p2_x_raw, p2_y_raw), exp_p2_scene);
+        assert_eq!(
+            (render.fighters[0].scene_x, render.fighters[0].scene_y),
+            exp_p1_scene
+        );
+        assert_eq!(
+            (render.fighters[1].scene_x, render.fighters[1].scene_y),
+            exp_p2_scene
+        );
+        assert_eq!(
+            (render.fighters[0].sim_x_raw, render.fighters[0].sim_y_raw),
+            (p1_x_raw, p1_y_raw)
+        );
+        assert_eq!(
+            (render.fighters[1].sim_x_raw, render.fighters[1].sim_y_raw),
+            (p2_x_raw, p2_y_raw)
+        );
+        // Heavy-hit shake matches the exact (4, -2) px displacement reserved by render-bevy framing.
+        assert_eq!(render.camera.shake_x, 4.0);
+        assert_eq!(render.camera.shake_y, -2.0);
+        let cam = FightCameraMath::compute(&snap);
+        assert_eq!(render.camera.scroll_x, cam.scroll_x);
+        assert_eq!(render.camera.scroll_y, cam.scroll_y);
     }
 }

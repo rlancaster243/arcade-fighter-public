@@ -1,11 +1,12 @@
 mod common;
 
-use common::{load, roster_match};
+use common::{load, roster_match, roster_match_on_stage, roster_match_with_bounds};
 use fight_core::{
-    Button, ContentPaths, Direction, FighterLoader, Fixed, InputFrame, InputRingBuffer,
+    Button, ContentPaths, Direction, FighterLoader, Fixed, Hitbox, InputFrame, InputRingBuffer,
     MotionMatcher, MotionPattern, MoveInputKind, PostMatchSettle, RosterCommandTable,
     SHIPPED_FIGHTER_IDS, SeededRNG, Simulation, SimulationBootstrap, SnapshotInvariants,
-    StageBoundsLoader, StateHash, FacingInput, FighterStateKind as Kind, GameEventKind, GameSnapshot,
+    FacingInput, FighterStateKind as Kind, GameEventKind, GameSnapshot, StageBounds,
+    StageBoundsError, StageBoundsLoader, StateHash,
 };
 
 struct Expected {
@@ -770,4 +771,158 @@ fn ground_motion_traction_matches_legacy_and_handles_signed_reversals() {
         ticks += 1;
         assert!(ticks < 64, "reversal failed to converge");
     }
+}
+
+#[test]
+fn stage_bounds_loader_validates_wider_trials_and_rejects_invalid_inputs() {
+    let root = ContentPaths::repo_root();
+    // Native vs embedded shipped limits must match exactly.
+    let shipped = [
+        ("stage1", (-172, 172)),
+        ("stage2", (-192, 192)),
+        ("stage3", (-184, 184)),
+        ("stage4", (-196, 196)),
+    ];
+    for (stage, expected) in shipped {
+        let native = StageBoundsLoader::play_bounds(stage, &root).expect(stage);
+        let embedded_json = StageBoundsLoader::load_embedded_stage_json(stage).expect(stage);
+        let embedded = StageBoundsLoader::play_bounds_from_json(&embedded_json, stage).expect(stage);
+        assert_eq!(native, expected, "native {stage}");
+        assert_eq!(embedded, expected, "embedded {stage}");
+    }
+
+    // Proposed WP-7/WP-8 wider stages (+16 px per wall, +32 px total width gain) tested in memory.
+    let trials = [
+        ("stage1", 4i64, 380i64, (-188, 188), (-172, 172)),
+        ("stage2", -16, 400, (-208, 208), (-192, 192)),
+        ("stage3", -8, 392, (-200, 200), (-184, 184)),
+        ("stage4", -20, 404, (-212, 212), (-196, 196)),
+    ];
+    for (stage, left_b, right_b, expected, prev) in trials {
+        let mut json = StageBoundsLoader::load_stage_json(stage, &root).expect(stage);
+        let obj = json.as_object_mut().expect("stage json object");
+        obj.insert("leftBound".to_string(), serde_json::json!(left_b));
+        obj.insert("rightBound".to_string(), serde_json::json!(right_b));
+        let bounds = StageBoundsLoader::play_bounds_from_json(&json, stage).expect(stage);
+        assert_eq!(bounds, expected, "trial {stage}");
+        let prev_width = prev.1 - prev.0;
+        let new_width = bounds.1 - bounds.0;
+        assert_eq!(new_width - prev_width, 32, "width gain for {stage}");
+        if stage == "stage2" {
+            // Stage2 retains its visual cameraBounds alongside explicit play bounds.
+            let cam = json.get("cameraBounds").and_then(|v| v.as_object()).expect("cameraBounds");
+            assert_eq!(cam.get("left").and_then(|v| v.as_i64()), Some(0));
+            assert_eq!(cam.get("right").and_then(|v| v.as_i64()), Some(384));
+        }
+    }
+
+    // Camera fallback preserved for files without explicit bounds.
+    let cam_only = serde_json::json!({
+        "cameraBounds": { "left": 0, "right": 384 }
+    });
+    assert_eq!(
+        StageBoundsLoader::play_bounds_from_json(&cam_only, "cam_only").unwrap(),
+        (-192, 192)
+    );
+
+    // Boundary values: exact +-4096 px limits and exact room for both +-80 spawn bodies (+-20 px).
+    let max_limits = serde_json::json!({ "leftBound": -3904, "rightBound": 4288 });
+    assert_eq!(
+        StageBoundsLoader::play_bounds_from_json(&max_limits, "max").unwrap(),
+        (-4096, 4096)
+    );
+    let min_spawn_room = serde_json::json!({ "leftBound": 92, "rightBound": 292 });
+    assert_eq!(
+        StageBoundsLoader::play_bounds_from_json(&min_spawn_room, "min_spawn").unwrap(),
+        (-100, 100)
+    );
+
+    // Invalid cases must all be rejected.
+    let invalid_cases = [
+        ("only_left", serde_json::json!({ "leftBound": 4 })),
+        ("only_right", serde_json::json!({ "rightBound": 380 })),
+        (
+            "only_left_with_camera",
+            serde_json::json!({ "leftBound": -16, "cameraBounds": { "left": 0, "right": 384 } }),
+        ),
+        (
+            "only_right_with_camera",
+            serde_json::json!({ "rightBound": 400, "cameraBounds": { "left": 0, "right": 384 } }),
+        ),
+        ("inverted", serde_json::json!({ "leftBound": 380, "rightBound": 4 })),
+        ("equal", serde_json::json!({ "leftBound": 192, "rightBound": 192 })),
+        ("left_underflow_i64_min", serde_json::json!({ "leftBound": i64::MIN, "rightBound": 400 })),
+        ("right_i64_max", serde_json::json!({ "leftBound": 0, "rightBound": i64::MAX })),
+        ("right_u64_max", serde_json::json!({ "leftBound": 0, "rightBound": u64::MAX })),
+        ("left_past_neg_4096", serde_json::json!({ "leftBound": -3905, "rightBound": 4288 })),
+        ("right_past_pos_4096", serde_json::json!({ "leftBound": -3904, "rightBound": 4289 })),
+        ("clips_p1_spawn", serde_json::json!({ "leftBound": 93, "rightBound": 292 })),
+        ("clips_p2_spawn", serde_json::json!({ "leftBound": 92, "rightBound": 291 })),
+        ("too_narrow_both", serde_json::json!({ "leftBound": 142, "rightBound": 242 })),
+        ("non_int_left_float", serde_json::json!({ "leftBound": 4.5, "rightBound": 380 })),
+        ("non_int_right_str", serde_json::json!({ "leftBound": 4, "rightBound": "380" })),
+        ("null_left", serde_json::json!({ "leftBound": null, "rightBound": 380 })),
+        ("camera_incomplete", serde_json::json!({ "cameraBounds": { "left": 0 } })),
+        ("camera_inverted", serde_json::json!({ "cameraBounds": { "left": 384, "right": 0 } })),
+        ("camera_overflow", serde_json::json!({ "cameraBounds": { "left": i64::MIN, "right": 384 } })),
+        ("camera_not_object", serde_json::json!({ "cameraBounds": [0, 384] })),
+    ];
+    for (name, val) in invalid_cases {
+        let err = StageBoundsLoader::play_bounds_from_json(&val, name)
+            .expect_err(&format!("{name} should fail"));
+        assert!(
+            matches!(err, StageBoundsError::InvalidPlayBounds(..)),
+            "{name}: unexpected error {err:?}"
+        );
+    }
+
+    assert!(matches!(
+        StageBoundsLoader::play_bounds_from_json(&serde_json::json!({}), "empty"),
+        Err(StageBoundsError::MissingPlayBounds(_))
+    ));
+    assert!(matches!(
+        StageBoundsLoader::play_bounds_from_json(&serde_json::json!([1, 2]), "array"),
+        Err(StageBoundsError::InvalidStageJSON(_))
+    ));
+}
+
+#[test]
+fn stage_defaults_spawns_and_pushboxes_remain_unchanged() {
+    assert_eq!(StageBounds::PLAY_LEFT_PX, -168);
+    assert_eq!(StageBounds::PLAY_RIGHT_PX, 168);
+    assert_eq!(StageBounds::FLOOR_PX, 0);
+
+    let grey = SimulationBootstrap::greybox_match(1);
+    assert_eq!(grey.fighters[0].position.x, Fixed::from_pixels(-80));
+    assert_eq!(grey.fighters[1].position.x, Fixed::from_pixels(80));
+    assert_eq!(grey.fighters[0].position.y, Fixed::ZERO);
+    assert_eq!(grey.fighters[1].position.y, Fixed::ZERO);
+
+    for id in ["greybox"].into_iter().chain(SHIPPED_FIGHTER_IDS) {
+        let def = load(id);
+        assert_eq!(def.pushbox, Hitbox::new(-20, -90, 40, 90), "{id}");
+    }
+
+    // Parameterized helpers keep +-80 spawns on both shipped stages and wider +-212 trial bounds,
+    // including across round resets.
+    let kestrel = load("kestrel");
+    for stage in StageBoundsLoader::SHIPPED_STAGE_IDS {
+        let (_, snap) = roster_match_on_stage(&kestrel, &kestrel, stage, 1);
+        assert_eq!(snap.fighters[0].position.x, Fixed::from_pixels(-80), "{stage}");
+        assert_eq!(snap.fighters[1].position.x, Fixed::from_pixels(80), "{stage}");
+    }
+    let (mut sim, mut snap) = roster_match_with_bounds(&kestrel, &kestrel, 1, -212, 212);
+    assert_eq!(snap.fighters[0].position.x, Fixed::from_pixels(-80));
+    assert_eq!(snap.fighters[1].position.x, Fixed::from_pixels(80));
+    // Trigger round end via KO and verify round 2 respawns at +-80.
+    snap.fighters[1].health = 0;
+    for _ in 0..160 {
+        sim.step(&[InputFrame::default(); 2], &mut snap);
+        if snap.rules.round_number == 2 {
+            break;
+        }
+    }
+    assert_eq!(snap.rules.round_number, 2);
+    assert_eq!(snap.fighters[0].position.x, Fixed::from_pixels(-80));
+    assert_eq!(snap.fighters[1].position.x, Fixed::from_pixels(80));
 }
