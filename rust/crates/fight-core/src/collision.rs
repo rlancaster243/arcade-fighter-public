@@ -1,10 +1,19 @@
 use crate::contracts::{
     CollisionResolving, FighterDef, FighterState, FighterStateKind, Fixed, GameEvent,
     GameEventKind, GameSnapshot, GuardLevel, Hitbox, MoveDef, MoveInputKind, PlayerSlot,
-    StrikeStrength, Vec2,
+    SlideProfile, StrikeStrength, Vec2,
 };
 use crate::fighter::{FighterConstants, FighterStateMachine, ThrowLogic};
 use crate::match_rules::{HitstopRules, MeterRules};
+
+#[derive(Default)]
+struct RecoilAccumulator {
+    amounts: [i32; 2],
+    // Per attacker slot: profiles of nonzero corner recoils, in application order.
+    profiles: [Vec<Option<SlideProfile>>; 2],
+    // Per defender slot: Some(profile) if this fighter received a defender contact this tick.
+    incoming: [Option<Option<SlideProfile>>; 2],
+}
 
 pub struct StageBounds;
 
@@ -383,8 +392,9 @@ impl CollisionResolver {
         &self,
         hit: &HitResolution,
         distance_px: i32,
+        profile: Option<SlideProfile>,
         snapshot: &mut GameSnapshot,
-        recoil: &mut [i32; 2],
+        recoil: &mut RecoilAccumulator,
     ) {
         let (a_idx, d_idx) = (hit.attacker.index(), hit.defender.index());
         let gap =
@@ -397,10 +407,21 @@ impl CollisionResolver {
         let distance = distance_px * BoxMath::SCALE;
         let (left, right) = self.wall_room(hit.defender, snapshot);
         let slide = distance.min(if sign > 0 { right } else { left }.max(0));
-        snapshot.fighters[d_idx].pushback_remaining = sign * slide;
+        let defender = &mut snapshot.fighters[d_idx];
+        defender.pushback_remaining = sign * slide;
+        recoil.incoming[d_idx] = Some(profile);
+        if let Some(slide_profile) = profile.filter(|_| defender.pushback_remaining != 0) {
+            FighterStateMachine::set_slide_profile(defender, slide_profile);
+        } else {
+            FighterStateMachine::clear_slide_profile(defender);
+        }
         let attacker = &snapshot.fighters[a_idx];
         if hit.projectile_direction.is_none() && !FighterStateMachine::is_aloft(attacker) {
-            recoil[a_idx] -= sign * (distance - slide);
+            let delta = -sign * (distance - slide);
+            if delta != 0 {
+                recoil.amounts[a_idx] += delta;
+                recoil.profiles[a_idx].push(profile);
+            }
         }
     }
 
@@ -409,7 +430,7 @@ impl CollisionResolver {
         &self,
         hit: &HitResolution,
         snapshot: &mut GameSnapshot,
-        recoil: &mut [i32; 2],
+        recoil: &mut RecoilAccumulator,
     ) -> i32 {
         let (a_idx, d_idx) = (hit.attacker.index(), hit.defender.index());
         let move_def = &hit.move_def;
@@ -438,7 +459,7 @@ impl CollisionResolver {
             snapshot.fighters[a_idx] = thrower;
             snapshot.fighters[d_idx].health -= move_def.damage;
             snapshot.fighters[d_idx].combo_count = 1;
-            self.push_back(hit, move_def.pushback_hit, snapshot, recoil);
+            self.push_back(hit, move_def.pushback_hit, None, snapshot, recoil);
             snapshot.events.push(event(GameEventKind::ThrowHit, move_def.damage));
             return HitstopRules::ticks(move_def.hitstop, move_def.strength, false, false);
         }
@@ -447,7 +468,14 @@ impl CollisionResolver {
             if hit.blocked { move_def.pushback_block } else { move_def.pushback_hit };
         let pushback =
             if hit.final_hit { pushback } else { pushback / Self::EARLY_HIT_PUSHBACK_DIVISOR };
-        self.push_back(hit, pushback, snapshot, recoil);
+        let slide_profile =
+            if hit.final_hit && hit.projectile_direction.is_none() && move_def.projectile.is_none()
+            {
+                if hit.blocked { move_def.slide_block } else { move_def.slide_hit }
+            } else {
+                None
+            };
+        self.push_back(hit, pushback, slide_profile, snapshot, recoil);
         if hit.projectile_direction.is_some() {
             // Melee meter comes from the match director, which knows moves by id.
             let gain = if hit.blocked { move_def.meter_gain / 2 } else { move_def.meter_gain };
@@ -671,7 +699,7 @@ impl CollisionResolving for CollisionResolver {
 
         let mut pending: Vec<HitResolution> = Vec::with_capacity(4);
         let mut freeze: i32 = 0;
-        let mut recoil = [0; 2];
+        let mut recoil = RecoilAccumulator::default();
 
         for attacker_slot in PlayerSlot::ALL {
             let a_idx = attacker_slot.index();
@@ -899,8 +927,31 @@ impl CollisionResolving for CollisionResolver {
             }
             freeze = freeze.max(self.apply_hit(hit, snapshot, &mut recoil));
         }
-        for (fighter, recoil) in snapshot.fighters.iter_mut().zip(recoil) {
-            fighter.pushback_remaining += recoil;
+        const MAX_SLIDE_BALANCE: i64 = 2048 * BoxMath::SCALE as i64;
+        for (i, fighter) in snapshot.fighters.iter_mut().enumerate().take(2) {
+            let amount = recoil.amounts[i];
+            let recoil_profiles = &recoil.profiles[i];
+            if amount == 0 && recoil_profiles.is_empty() {
+                continue;
+            }
+            let incoming_profile = recoil.incoming[i].flatten();
+            let recoil_profile = recoil_profiles.iter().copied().flatten().next();
+            let has_existing_slide = fighter.slide_ticks_left > 0;
+            let configured_involved =
+                has_existing_slide || incoming_profile.is_some() || recoil_profile.is_some();
+            if !configured_involved {
+                fighter.pushback_remaining += amount;
+                continue;
+            }
+            let sum = (fighter.pushback_remaining as i64 + amount as i64)
+                .clamp(-MAX_SLIDE_BALANCE, MAX_SLIDE_BALANCE) as i32;
+            let chosen = incoming_profile.or(recoil_profile);
+            fighter.pushback_remaining = sum;
+            if let Some(profile) = chosen.filter(|_| sum != 0) {
+                FighterStateMachine::set_slide_profile(fighter, profile);
+            } else {
+                FighterStateMachine::clear_slide_profile(fighter);
+            }
         }
         snapshot.rules.hitstop_remaining = snapshot.rules.hitstop_remaining.max(freeze);
     }

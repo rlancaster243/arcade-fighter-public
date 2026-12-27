@@ -69,6 +69,7 @@ Integer rectangle from bottom-centre anchor, facing right: `x`, `y`, `w`, `h`.
 | `frames` | object | Per-phase box arrays length must match phase frame counts |
 | `damage`, `chip`, `hitstun`, `blockstun` | integer | Combat data |
 | `pushbackHit`, `pushbackBlock` | integer | Total slide in px, eased out over about 13–18 ticks whatever the stun (slides under 12 px finish sooner). In the corner the attacker takes what the wall leaves over. Early hits of a multi-hit move use a quarter |
+| `slideHit`, `slideBlock` | object | Optional exponential slide decay profiles for final melee strikes on hit or block. Omitted or `null` uses legacy decay. Not allowed on projectile or throw moves. See slide profile |
 | `meterGain` | integer | Per hit; half on block |
 | `hitstop` | integer | Freeze on a clean hit. Blocks use three quarters, counter-hits add 2–5 ticks |
 | `strength` | string | `light`, `medium`, `heavy`, `special`, `super`. Omitted means by input: LP light, LK medium, HP/HK heavy. Sets chain order and hitstop bonuses |
@@ -123,6 +124,17 @@ A non-throw strike that connects inside the window is negated. `followUpMoveID` 
 | `damage`, `hitstun`, `blockstun`, `hitstop` | integer | Must be ≥ 0 |
 
 When `hits` is non-empty, active frames that are not listed do not connect.
+
+### slide profile
+
+Optional objects on `moves[].slideHit` and `moves[].slideBlock`. Both fields inside each present object are required, unknown members are rejected, and the `AFP1` hash trailer is omitted when no configured slide is active.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `ticks` | integer | Slide duration in unfrozen ticks, `1`–`32` |
+| `keepQ8` | integer | Per-tick integer retention factor in Q8, `128`–`255` (larger values decay more slowly) |
+
+Applies only to the final hit of a melee strike; early multi-hit contacts, throws, throw breaks, and projectile impacts keep legacy decay. When either profile is present on a move, `pushbackHit` and `pushbackBlock` must be in `0`–`512` px. Profiles freeze during hitstop, continue past stun expiry, preserve corner recoil transfer (combined balance capped at ±2048 px), and drain the exact distance over integer weights `w[0] = 65536`, `w[i + 1] = max(1, floor(w[i] * keepQ8 / 256))`.
 
 ## sheet.json
 
@@ -185,3 +197,4 @@ tone, tinted outline, 3/4 face). `python3 -I scripts/art/gen_fighters.py` rewrit
 - `whiffsVsAirborne: true` when guard is not throw
 - Counter window outside the move, or `followUpMoveID` missing
 - Multi-hit `activeFrame` out of range or duplicated, or negative hit damage/stun/hitstop
+- `slideHit` or `slideBlock` on a projectile or throw move, unknown member inside either object, `ticks` outside `1`–`32`, `keepQ8` outside `128`–`255`, or `pushbackHit`/`pushbackBlock` outside `0`–`512` on a slide-configured move

@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::contracts::{
     CounterWindow, Direction, FighterDef, FighterStateKind, FrameVelocity, GuardLevel, Hitbox,
     InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, MovementParams, ProjectileSpawn,
-    StrikeStrength,
+    SlideProfile, StrikeStrength,
 };
 use crate::simulation::{Simulation, SimulationBootstrap};
 
@@ -72,6 +72,8 @@ pub enum FighterLoadError {
     NegativeWalkSpeed,
     #[error("invalid movement parameter: {0}")]
     InvalidMovement(String),
+    #[error("invalid slide profile: {0}")]
+    InvalidSlideProfile(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +228,17 @@ pub struct MoveJSON {
     pub hits: Option<Vec<HitJSON>>,
     pub strength: Option<String>,
     pub knockdown: Option<bool>,
+    #[serde(default)]
+    pub slide_hit: Option<SlideProfileJSON>,
+    #[serde(default)]
+    pub slide_block: Option<SlideProfileJSON>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlideProfileJSON {
+    pub ticks: i32,
+    pub keep_q8: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -465,7 +478,7 @@ impl FighterValidator {
         let mut seen_move_ids = HashSet::new();
         let mut moves = Vec::with_capacity(fighter.moves.len());
 
-        for move_json in &fighter.moves {
+        for (move_idx, move_json) in fighter.moves.iter().enumerate() {
             if !seen_move_ids.insert(move_json.id.clone()) {
                 return Err(FighterLoadError::DuplicateMoveID(move_json.id.clone()));
             }
@@ -501,6 +514,9 @@ impl FighterValidator {
             let invulnerable_frames = Self::validate_invulnerable_frames(move_json)?;
             let hits = Self::validate_hits(move_json)?;
             let counter = Self::validate_counter_window(move_json)?;
+            let input_kind = classify_move_input(&move_json.input);
+            let (slide_hit, slide_block) =
+                Self::validate_slide_profiles(&fighter.id, move_idx, move_json, guard_level, input_kind)?;
 
             let hit_slice = move_json.frames.hit.as_deref().unwrap_or(&[]);
             let hurt_slice = move_json.frames.hurt.as_deref().unwrap_or(&[]);
@@ -524,7 +540,7 @@ impl FighterValidator {
             moves.push(MoveDef {
                 id: move_json.id.clone(),
                 name: move_json.name.clone(),
-                input_kind: classify_move_input(&move_json.input),
+                input_kind,
                 startup: move_json.startup,
                 active: move_json.active,
                 recovery: move_json.recovery,
@@ -549,6 +565,8 @@ impl FighterValidator {
                 hits,
                 strength: strike_strength(move_json)?,
                 knockdown: move_json.knockdown.unwrap_or(false),
+                slide_hit,
+                slide_block,
             });
         }
 
@@ -729,6 +747,75 @@ impl FighterValidator {
                 hitstop: h.hitstop,
             })
             .collect())
+    }
+
+    fn validate_slide_profiles(
+        fighter_id: &str,
+        move_idx: usize,
+        move_json: &MoveJSON,
+        guard_level: GuardLevel,
+        input_kind: MoveInputKind,
+    ) -> Result<(Option<SlideProfile>, Option<SlideProfile>), FighterLoadError> {
+        if move_json.slide_hit.is_none() && move_json.slide_block.is_none() {
+            return Ok((None, None));
+        }
+        let err = |field: &str, detail: String| {
+            FighterLoadError::InvalidSlideProfile(format!(
+                "{fighter_id}: moves[{move_idx}] ({}): {field}: {detail}",
+                move_json.id
+            ))
+        };
+        let first_field = if move_json.slide_hit.is_some() { "slideHit" } else { "slideBlock" };
+        if move_json.projectile.is_some() {
+            return Err(err(
+                first_field,
+                "slide profiles are not allowed on projectile moves".to_string(),
+            ));
+        }
+        if guard_level == GuardLevel::ThrowAttack || input_kind == MoveInputKind::ThrowMove {
+            return Err(err(
+                first_field,
+                "slide profiles are not allowed on throw moves".to_string(),
+            ));
+        }
+        let check_profile = |field: &str,
+                             raw: Option<&SlideProfileJSON>|
+         -> Result<Option<SlideProfile>, FighterLoadError> {
+            let Some(p) = raw else {
+                return Ok(None);
+            };
+            if !(1..=32).contains(&p.ticks) {
+                return Err(err(
+                    &format!("{field}.ticks"),
+                    format!("must be in 1..=32 (got {})", p.ticks),
+                ));
+            }
+            if !(128..=255).contains(&p.keep_q8) {
+                return Err(err(
+                    &format!("{field}.keepQ8"),
+                    format!("must be in 128..=255 (got {})", p.keep_q8),
+                ));
+            }
+            Ok(Some(SlideProfile { ticks: p.ticks, keep_q8: p.keep_q8 }))
+        };
+        let slide_hit = check_profile("slideHit", move_json.slide_hit.as_ref())?;
+        let slide_block = check_profile("slideBlock", move_json.slide_block.as_ref())?;
+        if !(0..=512).contains(&move_json.pushback_hit) {
+            return Err(err(
+                "pushbackHit",
+                format!("must be in 0..=512 for slide-configured moves (got {})", move_json.pushback_hit),
+            ));
+        }
+        if !(0..=512).contains(&move_json.pushback_block) {
+            return Err(err(
+                "pushbackBlock",
+                format!(
+                    "must be in 0..=512 for slide-configured moves (got {})",
+                    move_json.pushback_block
+                ),
+            ));
+        }
+        Ok((slide_hit, slide_block))
     }
 }
 

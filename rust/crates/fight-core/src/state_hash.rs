@@ -90,6 +90,19 @@ impl StateHash {
             Self::append_string(&e.move_id, &mut bytes);
             Self::append_varint_i32(e.damage, &mut bytes);
         }
+        let has_slide_profile = snapshot.fighters.iter().any(|f| {
+            f.slide_total_ticks != 0 || f.slide_ticks_left != 0 || f.slide_keep_q8 != 0
+        });
+        if has_slide_profile {
+            bytes.extend_from_slice(b"AFP1");
+            bytes.push(1);
+            Self::append_varint_i32(snapshot.fighters.len() as i32, &mut bytes);
+            for f in &snapshot.fighters {
+                Self::append_varint_i32(f.slide_total_ticks, &mut bytes);
+                Self::append_varint_i32(f.slide_ticks_left, &mut bytes);
+                Self::append_varint_i32(f.slide_keep_q8, &mut bytes);
+            }
+        }
         bytes
     }
 

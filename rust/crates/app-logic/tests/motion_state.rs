@@ -379,3 +379,132 @@ fn presentation_preserves_mirrored_baseline_bytes() {
         replay(&format!("{strength:?} air hit"), &def, [-28, 28], Some(y), &attacks);
     }
 }
+
+#[test]
+fn configured_slide_reaction_clips_follow_stun_and_render_resolved_positions() {
+    let root = ContentPaths::repo_root();
+    let mut legacy_def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let hp = legacy_def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+    (hp.hitstun, hp.blockstun) = (4, 4);
+    for hit in &mut hp.hits {
+        (hit.hitstun, hit.blockstun) = (4, 4);
+    }
+    let mut cfg_def = legacy_def.clone();
+    let hp = cfg_def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+    hp.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    hp.slide_block = Some(fight_core::SlideProfile { ticks: 18, keep_q8: 216 });
+
+    for mirror in [false, true] {
+        for block in [false, true] {
+            let case = format!("mirror={mirror} block={block}");
+            let mut legacy = Bout::with_setup(legacy_def.clone(), [-25, 25], mirror, None);
+            let mut cfg = Bout::with_setup(cfg_def.clone(), [-25, 25], mirror, None);
+            let guard = if mirror { Direction::Left } else { Direction::Right };
+            let (mut contact_x, mut frozen_ticks, mut saw_slide) = (None, 0, false);
+            let (mut prev_hitstop, mut prev_x) = (0, [0, 0]);
+
+            for tick in 0..80 {
+                let mut p1 = InputFrame::new(Direction::Neutral, 0);
+                if tick == 0 {
+                    p1.set(fight_core::Button::HeavyPunch, true);
+                }
+                let p2 = InputFrame::new(
+                    if block && contact_x.is_none() { guard } else { Direction::Neutral },
+                    0,
+                );
+                let (_, leg_p2, _) = legacy.step_pair([p1, p2], &case);
+                let (_, cfg_p2, hitstop) = cfg.step_pair([p1, p2], &case);
+                assert_eq!(cfg_p2, leg_p2, "{case} tick {tick}");
+
+                let render = cfg.builder.build(&cfg.snap, "stage1", 1.0 / 60.0);
+                let cur_x = [render.fighters[0].sim_x_raw, render.fighters[1].sim_x_raw];
+                for slot in 0..2 {
+                    assert_eq!(
+                        cur_x[slot],
+                        cfg.snap.fighters[slot].position.x.raw,
+                        "{case} tick {tick} slot {slot}"
+                    );
+                }
+                if prev_hitstop > 0 {
+                    assert_eq!(cur_x, prev_x, "{case} frozen tick {tick}");
+                    frozen_ticks += 1;
+                }
+                if contact_x.is_none() && cfg.snap.fighters[0].attack_contact {
+                    contact_x = Some(cur_x[1]);
+                }
+                saw_slide |= cfg.snap.fighters[1].slide_ticks_left > 0;
+                (prev_hitstop, prev_x) = (hitstop, cur_x);
+            }
+
+            let start_x = contact_x.expect("expected contact");
+            assert!(frozen_ticks > 0 && saw_slide, "{case}");
+            let expected_px = if block { 24 } else { 22 };
+            let sign = if mirror { -1 } else { 1 };
+            assert_eq!(prev_x[1] - start_x, sign * expected_px * Fixed::SCALE, "{case} distance");
+            let f = &cfg.snap.fighters[1];
+            assert_eq!(
+                (f.pushback_remaining, f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8),
+                (0, 0, 0, 0),
+                "{case} cleared"
+            );
+        }
+    }
+}
+
+#[test]
+fn configured_slide_corner_recoil_is_rendered_from_resolved_positions() {
+    let root = ContentPaths::repo_root();
+    let (_, right) = fight_core::StageBoundsLoader::play_bounds("stage1", &root).unwrap();
+    let mut cfg_def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let hp = cfg_def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+    hp.slide_hit = Some(fight_core::SlideProfile { ticks: 20, keep_q8: 224 });
+    hp.slide_block = Some(fight_core::SlideProfile { ticks: 18, keep_q8: 216 });
+
+    for block in [false, true] {
+        let case = format!("corner block={block}");
+        let mut bout = Bout::with_setup(cfg_def.clone(), [right - 64, right - 20], false, None);
+        let (mut contact_p1_x, mut saw_recoil_slide) = (None, false);
+        let (mut prev_hitstop, mut prev_x) = (0, [0, 0]);
+
+        for tick in 0..80 {
+            let mut p1 = InputFrame::new(Direction::Neutral, 0);
+            if tick == 0 {
+                p1.set(fight_core::Button::HeavyPunch, true);
+            }
+            let p2 = InputFrame::new(
+                if block && contact_p1_x.is_none() { Direction::Right } else { Direction::Neutral },
+                0,
+            );
+            let (_, _, hitstop) = bout.step_pair([p1, p2], &case);
+            let render = bout.builder.build(&bout.snap, "stage1", 1.0 / 60.0);
+            let cur_x = [render.fighters[0].sim_x_raw, render.fighters[1].sim_x_raw];
+            for slot in 0..2 {
+                assert_eq!(
+                    cur_x[slot],
+                    bout.snap.fighters[slot].position.x.raw,
+                    "{case} tick {tick} slot {slot}"
+                );
+            }
+            if prev_hitstop > 0 {
+                assert_eq!(cur_x, prev_x, "{case} frozen tick {tick}");
+            }
+            if contact_p1_x.is_none() && bout.snap.fighters[0].attack_contact {
+                contact_p1_x = Some(cur_x[0]);
+            }
+            saw_recoil_slide |= bout.snap.fighters[0].slide_ticks_left > 0;
+            (prev_hitstop, prev_x) = (hitstop, cur_x);
+        }
+
+        let start_x = contact_p1_x.expect("expected contact");
+        assert!(saw_recoil_slide, "{case} expected attacker recoil slide");
+        assert!(prev_x[0] < start_x, "{case} expected attacker to recoil left");
+        for slot in 0..2 {
+            let f = &bout.snap.fighters[slot];
+            assert_eq!(
+                (f.pushback_remaining, f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8),
+                (0, 0, 0, 0),
+                "{case} slot {slot} cleared"
+            );
+        }
+    }
+}
