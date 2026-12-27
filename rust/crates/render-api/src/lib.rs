@@ -102,6 +102,9 @@ pub struct MotionRenderState {
     pub walk_speed: i32,
     /// Vertical speed in Q8 px per tick; positive is up.
     pub rise_speed: i32,
+    /// Magnitude of jump launch speed in Q8 px per tick; 0 means legacy 3584.
+    #[serde(default)]
+    pub launch_speed_raw: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

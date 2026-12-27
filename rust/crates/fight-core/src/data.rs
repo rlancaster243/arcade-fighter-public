@@ -7,7 +7,8 @@ use thiserror::Error;
 
 use crate::contracts::{
     CounterWindow, Direction, FighterDef, FighterStateKind, FrameVelocity, GuardLevel, Hitbox,
-    InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, ProjectileSpawn, StrikeStrength,
+    InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, MovementParams, ProjectileSpawn,
+    StrikeStrength,
 };
 use crate::simulation::{Simulation, SimulationBootstrap};
 
@@ -69,6 +70,8 @@ pub enum FighterLoadError {
     UnknownStrength(String),
     #[error("negative walk speed")]
     NegativeWalkSpeed,
+    #[error("invalid movement parameter: {0}")]
+    InvalidMovement(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +85,8 @@ pub struct FighterJSON {
     pub health: i32,
     pub walk_forward: i32,
     pub walk_back: i32,
+    #[serde(default)]
+    pub movement: Option<MovementJSON>,
     pub jump: JumpJSON,
     pub pushbox: BoxJSON,
     pub hurtboxes: Vec<HurtboxJSON>,
@@ -98,11 +103,36 @@ pub struct BoxJSON {
     pub h: i32,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MovementJSON {
+    #[serde(default)]
+    pub walk_accel_q8: Option<i32>,
+    #[serde(default)]
+    pub idle_keep_q8: Option<i32>,
+    #[serde(default)]
+    pub crouch_keep_q8: Option<i32>,
+    #[serde(default)]
+    pub attack_keep_q8: Option<i32>,
+    #[serde(default)]
+    pub landing_keep_q8: Option<i32>,
+    #[serde(default)]
+    pub dash_forward_pct: Option<Vec<i32>>,
+    #[serde(default)]
+    pub dash_back_pct: Option<Vec<i32>>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JumpJSON {
     pub velocity_y: i32,
     pub gravity: i32,
+    #[serde(default)]
+    pub forward_x: Option<i32>,
+    #[serde(default)]
+    pub back_x: Option<i32>,
+    #[serde(default)]
+    pub landing_ticks: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,6 +342,111 @@ impl FighterValidator {
         Self::validate_inner(fighter, sheet, None)
     }
 
+    fn validate_movement(fighter: &FighterJSON) -> Result<MovementParams, FighterLoadError> {
+        let mut params = MovementParams::legacy(fighter.walk_forward, fighter.walk_back);
+        let id = &fighter.id;
+        let err = |field: &str, msg: String| {
+            FighterLoadError::InvalidMovement(format!("{id}: {field} {msg}"))
+        };
+
+        if let Some(m) = &fighter.movement {
+            if let Some(v) = m.walk_accel_q8 {
+                if !(1..=256).contains(&v) {
+                    return Err(err("movement.walkAccelQ8", format!("must be in 1..=256 (got {v})")));
+                }
+                params.walk_accel_q8 = v;
+            }
+            for (field, opt, target) in [
+                ("movement.idleKeepQ8", m.idle_keep_q8, &mut params.idle_keep_q8),
+                ("movement.crouchKeepQ8", m.crouch_keep_q8, &mut params.crouch_keep_q8),
+                ("movement.attackKeepQ8", m.attack_keep_q8, &mut params.attack_keep_q8),
+                ("movement.landingKeepQ8", m.landing_keep_q8, &mut params.landing_keep_q8),
+            ] {
+                if let Some(v) = opt {
+                    if !(0..=255).contains(&v) {
+                        return Err(err(field, format!("must be in 0..=255 (got {v})")));
+                    }
+                    *target = v;
+                }
+            }
+            if let Some(curve) = &m.dash_forward_pct {
+                if !(7..=32).contains(&curve.len()) {
+                    return Err(err(
+                        "movement.dashForwardPct",
+                        format!("length must be in 7..=32 (got {})", curve.len()),
+                    ));
+                }
+                for (i, &v) in curve.iter().enumerate() {
+                    if !(0..=100).contains(&v) {
+                        return Err(err(
+                            "movement.dashForwardPct",
+                            format!("sample[{i}] must be in 0..=100 (got {v})"),
+                        ));
+                    }
+                }
+                if !curve.contains(&100) {
+                    return Err(err(
+                        "movement.dashForwardPct",
+                        "must contain at least one 100 peak".to_string(),
+                    ));
+                }
+                params.dash_forward_pct = curve.clone();
+            }
+            if let Some(curve) = &m.dash_back_pct {
+                if !(11..=32).contains(&curve.len()) {
+                    return Err(err(
+                        "movement.dashBackPct",
+                        format!("length must be in 11..=32 (got {})", curve.len()),
+                    ));
+                }
+                for (i, &v) in curve.iter().enumerate() {
+                    if !(0..=100).contains(&v) {
+                        return Err(err(
+                            "movement.dashBackPct",
+                            format!("sample[{i}] must be in 0..=100 (got {v})"),
+                        ));
+                    }
+                }
+                if !curve.contains(&100) {
+                    return Err(err(
+                        "movement.dashBackPct",
+                        "must contain at least one 100 peak".to_string(),
+                    ));
+                }
+                let n = curve.len();
+                if curve[n - 5] <= 0 || curve[n - 4..].iter().any(|&v| v != 0) {
+                    return Err(err(
+                        "movement.dashBackPct",
+                        "must end in exactly four zeros immediately preceded by a positive sample"
+                            .to_string(),
+                    ));
+                }
+                params.dash_back_pct = curve.clone();
+            }
+        }
+
+        if let Some(v) = fighter.jump.forward_x {
+            if !(0..=2048).contains(&v) {
+                return Err(err("jump.forwardX", format!("must be in 0..=2048 (got {v})")));
+            }
+            params.jump_forward_x = v;
+        }
+        if let Some(v) = fighter.jump.back_x {
+            if !(0..=2048).contains(&v) {
+                return Err(err("jump.backX", format!("must be in 0..=2048 (got {v})")));
+            }
+            params.jump_back_x = v;
+        }
+        if let Some(v) = fighter.jump.landing_ticks {
+            if !(1..=12).contains(&v) {
+                return Err(err("jump.landingTicks", format!("must be in 1..=12 (got {v})")));
+            }
+            params.landing_ticks = v;
+        }
+
+        Ok(params)
+    }
+
     fn validate_inner(
         fighter: &FighterJSON,
         _sheet: &[SheetFrameJSON],
@@ -441,6 +576,8 @@ impl FighterValidator {
             });
         }
 
+        let movement = Self::validate_movement(fighter)?;
+
         Ok(FighterDef {
             schema_version: fighter.schema_version,
             id: fighter.id.clone(),
@@ -452,6 +589,7 @@ impl FighterValidator {
             walk_back: fighter.walk_back,
             jump_velocity_y: fighter.jump.velocity_y,
             gravity: fighter.jump.gravity,
+            movement,
             pushbox: map_box(&fighter.pushbox),
             hurtboxes,
             sprite_sheet_path: fighter.sprite_sheet.clone(),

@@ -529,6 +529,250 @@ fn gloamfall_beats_held_crouch_but_not_held_back() {
     }
 }
 
+
+fn load_solis_raw_files() -> (std::path::PathBuf, Vec<u8>, Vec<u8>) {
+    let dir = ContentPaths::fighter_directory("solis", &ContentPaths::repo_root());
+    let fighter_bytes = std::fs::read(dir.join("fighter.json")).expect("read solis fighter.json");
+    let fighter_json: serde_json::Value =
+        serde_json::from_slice(&fighter_bytes).expect("parse solis fighter.json");
+    let sheet_name = fighter_json["sheetMeta"].as_str().expect("sheetMeta");
+    let sheet_bytes = std::fs::read(dir.join(sheet_name)).expect("read solis sheet.json");
+    (dir, fighter_bytes, sheet_bytes)
+}
+
+fn load_both_paths(
+    json: &serde_json::Value,
+    sheet: &[u8],
+    dir: &std::path::Path,
+) -> (
+    Result<fight_core::FighterDef, fight_core::FighterLoadError>,
+    Result<fight_core::FighterDef, fight_core::FighterLoadError>,
+) {
+    let bytes = serde_json::to_vec(json).expect("serialize fighter json");
+    let native = FighterLoader::load_fighter_from_slices(&bytes, sheet, Some(dir));
+    let embedded = FighterLoader::load_fighter_from_slices(&bytes, sheet, None);
+    (native, embedded)
+}
+
+#[test]
+fn missing_and_explicit_legacy_movement_profiles_give_identical_defs_and_traces() {
+    use fight_core::MovementParams;
+    use serde_json::json;
+
+    let (dir, fighter_bytes, sheet_bytes) = load_solis_raw_files();
+    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    let walk_fwd = base["walkForward"].as_i64().unwrap() as i32;
+    let walk_back = base["walkBack"].as_i64().unwrap() as i32;
+
+    let mut explicit = base.clone();
+    explicit["movement"] = json!({
+        "walkAccelQ8": MovementParams::LEGACY_WALK_ACCEL_Q8,
+        "idleKeepQ8": MovementParams::LEGACY_KEEP_Q8,
+        "crouchKeepQ8": MovementParams::LEGACY_KEEP_Q8,
+        "attackKeepQ8": MovementParams::LEGACY_KEEP_Q8,
+        "landingKeepQ8": MovementParams::LEGACY_KEEP_Q8,
+        "dashForwardPct": MovementParams::LEGACY_DASH_FORWARD_PCT,
+        "dashBackPct": MovementParams::LEGACY_DASH_BACK_PCT,
+    });
+    explicit["jump"]["forwardX"] = json!(MovementParams::legacy_jump_forward_x(walk_fwd));
+    explicit["jump"]["backX"] = json!(MovementParams::legacy_jump_back_x(walk_back));
+    explicit["jump"]["landingTicks"] = json!(MovementParams::LEGACY_LANDING_TICKS);
+
+    let mut null_movement = base.clone();
+    null_movement["movement"] = serde_json::Value::Null;
+
+    let (nat_base, emb_base) = load_both_paths(&base, &sheet_bytes, &dir);
+    let (nat_exp, emb_exp) = load_both_paths(&explicit, &sheet_bytes, &dir);
+    let (nat_null, emb_null) = load_both_paths(&null_movement, &sheet_bytes, &dir);
+
+    let def_base = nat_base.expect("base native");
+    let def_exp = nat_exp.expect("explicit native");
+    assert_eq!(def_base, emb_base.expect("base embedded"));
+    assert_eq!(def_base, def_exp);
+    assert_eq!(def_base, emb_exp.expect("explicit embedded"));
+    assert_eq!(def_base, nat_null.expect("null native"));
+    assert_eq!(def_base, emb_null.expect("null embedded"));
+
+    let run_trace = |def: &fight_core::FighterDef| -> Vec<u64> {
+        let (mut sim, mut snap) = roster_match(def, def, 1);
+        let neutral = InputFrame::new(Direction::Neutral, 0);
+        let script = [
+            Direction::Right, Direction::Right, Direction::Right, Direction::Neutral,
+            Direction::Neutral, Direction::Right, Direction::Neutral, Direction::Right,
+            Direction::Neutral, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::Left, Direction::Neutral,
+            Direction::Left, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::Neutral, Direction::Neutral,
+            Direction::Neutral, Direction::Neutral, Direction::UpRight, Direction::Neutral,
+        ];
+        let mut hashes = Vec::new();
+        for tick in 0..90 {
+            let dir = script.get(tick).copied().unwrap_or(Direction::Neutral);
+            sim.step(&[InputFrame::new(dir, 0), neutral], &mut snap);
+            hashes.push(StateHash::hash(&snap));
+        }
+        hashes
+    };
+
+    assert_eq!(run_trace(&def_base), run_trace(&def_exp));
+}
+
+#[test]
+fn movement_loader_validates_ranges_arrays_and_backdash_tails() {
+    use fight_core::FighterLoadError;
+    use serde_json::json;
+
+    let (dir, fighter_bytes, sheet_bytes) = load_solis_raw_files();
+    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+
+    // Accepted backdash lengths: 11, 14 (Quick), 16 (legacy), 18 (Heavy), 32.
+    for len in [11usize, 14, 16, 18, 32] {
+        let mut curve = vec![50; len];
+        curve[1] = 100;
+        curve[len - 5] = 10;
+        for sample in &mut curve[len - 4..] {
+            *sample = 0;
+        }
+        let mut v = base.clone();
+        v["movement"] = json!({ "dashBackPct": curve });
+        let (nat, emb) = load_both_paths(&v, &sheet_bytes, &dir);
+        let def = nat.unwrap_or_else(|e| panic!("len {len} native rejected: {e}"));
+        assert_eq!(def.movement.dash_back_pct.len(), len);
+        assert_eq!(emb.expect("embedded accepted").movement.dash_back_pct.len(), len);
+    }
+
+    // Reject equal-length (16) backdashes with 3 or 5 trailing zeros through both loaders.
+    let three_zeros = vec![60, 100, 100, 95, 85, 75, 60, 50, 40, 30, 20, 10, 10, 0, 0, 0];
+    let five_zeros = vec![60, 100, 100, 95, 85, 75, 60, 50, 40, 30, 20, 0, 0, 0, 0, 0];
+    for (label, curve) in [("three trailing zeros", three_zeros), ("five trailing zeros", five_zeros)] {
+        let mut v = base.clone();
+        v["movement"] = json!({ "dashBackPct": curve });
+        let (nat, emb) = load_both_paths(&v, &sheet_bytes, &dir);
+        for (path, res) in [("native", nat), ("embedded", emb)] {
+            match res {
+                Err(FighterLoadError::InvalidMovement(msg)) => {
+                    assert!(msg.contains("solis"), "{label} ({path}): {msg}");
+                    assert!(msg.contains("movement.dashBackPct"), "{label} ({path}): {msg}");
+                }
+                other => panic!("{label} ({path}): expected InvalidMovement, got {other:?}"),
+            }
+        }
+    }
+
+    // Out-of-range fields and invalid arrays rejected with fighter id and field name.
+    let invalid_cases: Vec<(&str, serde_json::Value)> = vec![
+        ("movement.walkAccelQ8", json!({ "movement": { "walkAccelQ8": 0 } })),
+        ("movement.walkAccelQ8", json!({ "movement": { "walkAccelQ8": 257 } })),
+        ("movement.idleKeepQ8", json!({ "movement": { "idleKeepQ8": -1 } })),
+        ("movement.idleKeepQ8", json!({ "movement": { "idleKeepQ8": 256 } })),
+        ("movement.crouchKeepQ8", json!({ "movement": { "crouchKeepQ8": 256 } })),
+        ("movement.attackKeepQ8", json!({ "movement": { "attackKeepQ8": -1 } })),
+        ("movement.landingKeepQ8", json!({ "movement": { "landingKeepQ8": 256 } })),
+        ("movement.dashForwardPct", json!({ "movement": { "dashForwardPct": [100, 80, 60, 40, 20, 10] } })),
+        ("movement.dashForwardPct", json!({ "movement": { "dashForwardPct": vec![100; 33] } })),
+        ("movement.dashForwardPct", json!({ "movement": { "dashForwardPct": [50, 90, 90, 80, 60, 40, 20] } })),
+        ("movement.dashForwardPct", json!({ "movement": { "dashForwardPct": [100, 101, 80, 60, 40, 20, 10] } })),
+        ("movement.dashForwardPct", json!({ "movement": { "dashForwardPct": [100, -1, 80, 60, 40, 20, 10] } })),
+        ("movement.dashBackPct", json!({ "movement": { "dashBackPct": [100, 80, 60, 40, 20, 10, 0, 0, 0, 0] } })),
+        ("movement.dashBackPct", json!({ "movement": { "dashBackPct": [50, 90, 90, 80, 60, 40, 20, 0, 0, 0, 0] } })),
+        ("jump.forwardX", json!({ "jump": { "forwardX": -1 } })),
+        ("jump.forwardX", json!({ "jump": { "forwardX": 2049 } })),
+        ("jump.backX", json!({ "jump": { "backX": -1 } })),
+        ("jump.backX", json!({ "jump": { "backX": 2049 } })),
+        ("jump.landingTicks", json!({ "jump": { "landingTicks": 0 } })),
+        ("jump.landingTicks", json!({ "jump": { "landingTicks": 13 } })),
+    ];
+
+    for (expected_field, patch) in invalid_cases {
+        let mut v = base.clone();
+        if let Some(m) = patch.get("movement") {
+            v["movement"] = m.clone();
+        }
+        if let Some(j) = patch.get("jump").and_then(|x| x.as_object()) {
+            for (k, val) in j {
+                v["jump"][k] = val.clone();
+            }
+        }
+        let (nat, emb) = load_both_paths(&v, &sheet_bytes, &dir);
+        for (path, res) in [("native", nat), ("embedded", emb)] {
+            match res {
+                Err(FighterLoadError::InvalidMovement(msg)) => {
+                    assert!(msg.contains("solis"), "{expected_field} ({path}): {msg}");
+                    assert!(msg.contains(expected_field), "{expected_field} ({path}): {msg}");
+                }
+                other => panic!("{expected_field} ({path}): expected InvalidMovement, got {other:?}"),
+            }
+        }
+    }
+
+    // Unknown field in movement and fractional numbers are rejected at decode.
+    let mut unknown = base.clone();
+    unknown["movement"] = json!({ "walkAccelQ8": 128, "bogusField": 1 });
+    let (nat, emb) = load_both_paths(&unknown, &sheet_bytes, &dir);
+    assert!(matches!(nat, Err(FighterLoadError::DecodeFailed(_))));
+    assert!(matches!(emb, Err(FighterLoadError::DecodeFailed(_))));
+
+    let mut frac = base.clone();
+    frac["movement"] = json!({ "walkAccelQ8": 128.5 });
+    let (nat, emb) = load_both_paths(&frac, &sheet_bytes, &dir);
+    assert!(matches!(nat, Err(FighterLoadError::DecodeFailed(_))));
+    assert!(matches!(emb, Err(FighterLoadError::DecodeFailed(_))));
+
+    let mut frac_jump = base.clone();
+    frac_jump["jump"]["landingTicks"] = json!(3.5);
+    let (nat, emb) = load_both_paths(&frac_jump, &sheet_bytes, &dir);
+    assert!(matches!(nat, Err(FighterLoadError::DecodeFailed(_))));
+    assert!(matches!(emb, Err(FighterLoadError::DecodeFailed(_))));
+}
+
+#[test]
+fn ground_motion_traction_matches_legacy_and_handles_signed_reversals() {
+    use fight_core::GroundMotion;
+
+    for speed in -1024..=1024 {
+        assert_eq!(
+            GroundMotion::friction_with(speed, 128),
+            GroundMotion::friction(speed),
+            "legacy friction mismatch at {speed}"
+        );
+        assert_eq!(GroundMotion::friction_with(-speed, 192), -GroundMotion::friction_with(speed, 192));
+        for target in [-768, -64, 0, 64, 768] {
+            assert_eq!(
+                GroundMotion::accelerate_with(speed, target, 128),
+                GroundMotion::accelerate(speed, target),
+                "legacy accel mismatch at speed={speed}, target={target}"
+            );
+            assert_eq!(
+                GroundMotion::accelerate_with(-speed, -target, 48),
+                -GroundMotion::accelerate_with(speed, target, 48),
+                "signed symmetry mismatch at speed={speed}, target={target}"
+            );
+        }
+    }
+
+    // Minimum step of 1 when gap > 64 and walkAccelQ8 = 1.
+    assert_eq!(GroundMotion::accelerate_with(0, 65, 1), 1);
+    assert_eq!(GroundMotion::accelerate_with(0, -65, 1), -1);
+    assert_eq!(GroundMotion::accelerate_with(0, 64, 1), 64);
+
+    // Full snap when walkAccelQ8 = 256.
+    assert_eq!(GroundMotion::accelerate_with(768, -512, 256), -512);
+    // Signed reversal with slow accel progresses monotonically from +768 to -512.
+    let mut s = 768;
+    let mut ticks = 0;
+    while s != -512 {
+        let next = GroundMotion::accelerate_with(s, -512, 48);
+        assert!(next < s && next >= -512, "bad reversal step {s} -> {next}");
+        s = next;
+        ticks += 1;
+        assert!(ticks < 64, "reversal failed to converge");
+    }
+}
+
 #[test]
 fn stage_bounds_loader_validates_wider_trials_and_rejects_invalid_inputs() {
     let root = ContentPaths::repo_root();

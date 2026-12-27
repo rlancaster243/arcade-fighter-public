@@ -130,16 +130,19 @@ impl GroundMotion {
     pub const DASH_ATTACK_TICK: i32 = 4;
     pub const BACKDASH_INVULNERABLE_TICKS: i32 = 6;
 
-    /// Percent of peak speed on each tick: a quick push-off that eases down to a walk.
-    const DASH_FORWARD_CURVE: [i32; Self::DASH_FORWARD_TICKS as usize] =
-        [50, 90, 100, 100, 100, 95, 90, 80, 70, 55, 40, 30, 20, 15];
-    /// The last ticks stand still: that is the backdash's punishable landing.
-    const DASH_BACK_CURVE: [i32; Self::DASH_BACK_TICKS as usize] =
-        [60, 100, 100, 95, 85, 75, 60, 50, 40, 30, 20, 10, 0, 0, 0, 0];
-
     /// Halves the speed every tick, coming to rest within a few ticks at any fighter speed.
     pub const fn friction(speed: i32) -> i32 {
         if speed.abs() <= Self::REST_SPEED { 0 } else { speed / 2 }
+    }
+
+    /// Retains `keep_q8 / 256` of `speed` (truncated toward zero), snapping to rest at `REST_SPEED`.
+    pub fn friction_with(speed: i32, keep_q8: i32) -> i32 {
+        let s = i64::from(speed);
+        if s.abs() <= i64::from(Self::REST_SPEED) {
+            return 0;
+        }
+        let next = (s * i64::from(keep_q8)) / 256;
+        next.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     /// Closes half the gap to `target` every tick.
@@ -148,27 +151,53 @@ impl GroundMotion {
         if gap.abs() <= Self::REST_SPEED { target } else { speed + gap / 2 }
     }
 
+    /// Closes `walk_accel_q8 / 256` of the remaining gap to `target`, stepping by at least 1.
+    pub fn accelerate_with(speed: i32, target: i32, walk_accel_q8: i32) -> i32 {
+        let gap = i64::from(target) - i64::from(speed);
+        let abs_gap = gap.abs();
+        if abs_gap <= i64::from(Self::REST_SPEED) {
+            return target;
+        }
+        let step = ((abs_gap * i64::from(walk_accel_q8)) / 256).max(1);
+        let next = i64::from(speed) + gap.signum() * step;
+        next.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
     /// This tick's share of a pushback slide: fast at first, easing out, exact in total.
     pub fn slide_step(remaining: i32) -> i32 {
         let eased = (remaining / Self::SLIDE_DIVISOR).abs().max(Self::MIN_SLIDE_STEP);
         eased.min(remaining.abs()) * remaining.signum()
     }
 
+    /// Total duration of a dash state for `def`.
+    pub fn dash_ticks(kind: FighterStateKind, def: &FighterDef) -> i32 {
+        match kind {
+            FighterStateKind::DashForward => def.movement.dash_forward_pct.len() as i32,
+            FighterStateKind::DashBack => def.movement.dash_back_pct.len() as i32,
+            _ => 0,
+        }
+    }
+
     /// Facing-relative dash speed; positive is forward.
     pub fn dash_speed(kind: FighterStateKind, tick: i32, def: &FighterDef) -> i32 {
-        let (curve, peak): (&[i32], i32) = match kind {
-            FighterStateKind::DashForward => (&Self::DASH_FORWARD_CURVE, 768 + def.walk_forward),
-            FighterStateKind::DashBack => (&Self::DASH_BACK_CURVE, -(640 + def.walk_back)),
+        let (curve, peak): (&[i32], i64) = match kind {
+            FighterStateKind::DashForward => {
+                (&def.movement.dash_forward_pct, 768 + i64::from(def.walk_forward))
+            }
+            FighterStateKind::DashBack => {
+                (&def.movement.dash_back_pct, -(640 + i64::from(def.walk_back)))
+            }
             _ => return 0,
         };
-        let percent = usize::try_from(tick).ok().and_then(|t| curve.get(t)).copied();
-        peak * percent.unwrap_or(0) / 100
+        let percent = usize::try_from(tick).ok().and_then(|t| curve.get(t)).copied().unwrap_or(0);
+        let speed = (peak * i64::from(percent)) / 100;
+        speed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     fn jump_speed(command: &str, def: &FighterDef) -> i32 {
         match command {
-            FighterConstants::BUILTIN_JUMP_FORWARD_COMMAND => 704 + def.walk_forward / 4,
-            FighterConstants::BUILTIN_JUMP_BACK_COMMAND => -(640 + def.walk_back / 4),
+            FighterConstants::BUILTIN_JUMP_FORWARD_COMMAND => def.movement.jump_forward_x,
+            FighterConstants::BUILTIN_JUMP_BACK_COMMAND => -def.movement.jump_back_x,
             _ => 0,
         }
     }
@@ -319,20 +348,22 @@ impl FighterStateMachine {
         }
     }
 
-    fn advance_jump(fighter: &mut FighterState, jump_velocity_y: i32) {
+    fn advance_jump(fighter: &mut FighterState, def: &FighterDef) {
         match fighter.kind {
             FighterStateKind::JumpStartup => {
                 fighter.timer = fighter.timer.wrapping_add(1);
                 if fighter.timer >= FighterConstants::JUMP_STARTUP_TICKS {
                     Self::enter(fighter, FighterStateKind::Airborne);
-                    fighter.velocity =
-                        Vec2::new(Fixed::new(fighter.momentum_x), Fixed::new(jump_velocity_y));
+                    fighter.velocity = Vec2::new(
+                        Fixed::new(fighter.momentum_x),
+                        Fixed::new(def.jump_velocity_y),
+                    );
                     fighter.momentum_x = 0;
                 }
             }
             FighterStateKind::Landing => {
                 fighter.timer = fighter.timer.wrapping_add(1);
-                if fighter.timer >= FighterConstants::LANDING_TICKS {
+                if fighter.timer >= def.movement.landing_ticks {
                     Self::enter(fighter, FighterStateKind::Idle);
                 }
             }
@@ -340,12 +371,11 @@ impl FighterStateMachine {
         }
     }
 
-    fn advance_dash(fighter: &mut FighterState) {
-        let total = match fighter.kind {
-            FighterStateKind::DashForward => GroundMotion::DASH_FORWARD_TICKS,
-            FighterStateKind::DashBack => GroundMotion::DASH_BACK_TICKS,
-            _ => return,
-        };
+    fn advance_dash(fighter: &mut FighterState, def: &FighterDef) {
+        let total = GroundMotion::dash_ticks(fighter.kind, def);
+        if total <= 0 {
+            return;
+        }
         if fighter.state_tick >= total {
             Self::enter(fighter, FighterStateKind::Idle);
         }
@@ -428,16 +458,38 @@ impl FighterStateMachine {
                 return;
             }
             FighterStateKind::WalkForward => {
-                fighter.momentum_x =
-                    GroundMotion::accelerate(fighter.momentum_x, sign * def.walk_forward);
+                fighter.momentum_x = GroundMotion::accelerate_with(
+                    fighter.momentum_x,
+                    sign * def.walk_forward,
+                    def.movement.walk_accel_q8,
+                );
             }
             FighterStateKind::WalkBack => {
-                fighter.momentum_x =
-                    GroundMotion::accelerate(fighter.momentum_x, -sign * def.walk_back);
+                fighter.momentum_x = GroundMotion::accelerate_with(
+                    fighter.momentum_x,
+                    -sign * def.walk_back,
+                    def.movement.walk_accel_q8,
+                );
             }
             FighterStateKind::DashForward | FighterStateKind::DashBack => {
                 fighter.momentum_x =
                     sign * GroundMotion::dash_speed(fighter.kind, fighter.state_tick, def);
+            }
+            FighterStateKind::Idle => {
+                fighter.momentum_x =
+                    GroundMotion::friction_with(fighter.momentum_x, def.movement.idle_keep_q8);
+            }
+            FighterStateKind::Crouch => {
+                fighter.momentum_x =
+                    GroundMotion::friction_with(fighter.momentum_x, def.movement.crouch_keep_q8);
+            }
+            FighterStateKind::Landing => {
+                fighter.momentum_x =
+                    GroundMotion::friction_with(fighter.momentum_x, def.movement.landing_keep_q8);
+            }
+            kind if Self::is_attack_state(kind) => {
+                fighter.momentum_x =
+                    GroundMotion::friction_with(fighter.momentum_x, def.movement.attack_keep_q8);
             }
             _ => fighter.momentum_x = GroundMotion::friction(fighter.momentum_x),
         }
@@ -704,8 +756,8 @@ impl FighterStepper {
             Self::maybe_spawn_projectile(fighter, move_def, slot, snapshot);
         }
 
-        FighterStateMachine::advance_jump(fighter, def.jump_velocity_y);
-        FighterStateMachine::advance_dash(fighter);
+        FighterStateMachine::advance_jump(fighter, def);
+        FighterStateMachine::advance_dash(fighter, def);
         FighterStateMachine::advance_timer_states(fighter);
 
         let air_normal = attack.is_some_and(|m| FighterStateMachine::is_air_normal(fighter, m));
