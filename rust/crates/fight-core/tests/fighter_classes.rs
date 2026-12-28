@@ -506,3 +506,68 @@ fn wp4_launch_per_hit_mapping() {
     assert_eq!(snap.fighters[1].launch_gravity, 320);
     assert_eq!(snap.fighters[1].bounce_y, 0);
 }
+
+#[test]
+fn wp6_multi_box_preserves_high_crouch_low_counter_and_air_normal_rules() {
+    use fight_core::{Hitbox, HurtboxQueryKind, HurtboxSelector, MovePhaseMath};
+
+    // 1. High attack still whiffs over crouching defender; low attack still requires crouching block.
+    let kestrel = load("kestrel");
+    let high = kestrel
+        .moves
+        .iter()
+        .find(|m| m.guard_level == GuardLevel::High)
+        .expect("kestrel has a high move");
+    let (mut resolver, mut snap) = attack_snapshot(&kestrel, high, 0, FighterStateKind::Crouch);
+    resolver.resolve_hits(&mut snap);
+    assert!(snap.events.is_empty(), "high attack must still whiff over crouching defender");
+
+    let low = kestrel.moves.iter().find(|m| m.guard_level == GuardLevel::Low).unwrap();
+    let (mut resolver, mut snap) = attack_snapshot(&kestrel, low, 0, FighterStateKind::WalkBack);
+    resolver.resolve_hits(&mut snap);
+    assert_eq!(snap.events.first().map(|e| e.kind), Some(GameEventKind::Hit), "low beats standing guard");
+
+    // 2. Counter stance with multi-box hurtByTick still triggers counter follow-up when struck.
+    let mut rook = load("rook");
+    let guard_idx = rook.moves.iter().position(|m| m.id == "sp_guard_protocol").unwrap();
+    let counter_start = rook.moves[guard_idx].counter.as_ref().unwrap().start_tick;
+    let total = MovePhaseMath::total_frames(&rook.moves[guard_idx]) as usize;
+    rook.moves[guard_idx].frames.hurt_by_tick = Some(vec![
+        Some(vec![Hitbox::new(-12, -92, 24, 24), Hitbox::new(-18, -68, 36, 48)]);
+        total
+    ]);
+    let (mut resolver, mut snap) =
+        attack_snapshot(&kestrel, high, 0, FighterStateKind::AttackStartup);
+    resolver.context.fighter_defs[1] = rook.clone();
+    snap.fighter_ids[1] = rook.id.clone();
+    snap.fighters[1].active_move_id = "sp_guard_protocol".into();
+    snap.fighters[1].state_tick = counter_start;
+    resolver.resolve_hits(&mut snap);
+    assert!(
+        snap.events.iter().any(|e| e.kind == GameEventKind::Hit && e.attacker == fight_core::PlayerSlot::P2),
+        "counter follow-up triggers through multi-box hurtByTick"
+    );
+
+    // 3. Air-normal drop (+34 px) still connects against multi-box hurtByTick and held air recovery holds last whiff box.
+    let mut air_def = load("kestrel");
+    let hp_idx = air_def.moves.iter().position(|m| m.id == "norm_hp").unwrap();
+    let hp_rec = air_def.moves[hp_idx].recovery as usize;
+    let last_whiff = Hitbox::new(28, -58, 22, 16);
+    let mut whiff_arr = vec![vec![Hitbox::new(40, -60, 20, 14)]; hp_rec];
+    whiff_arr[hp_rec - 1] = vec![last_whiff];
+    air_def.moves[hp_idx].frames.whiff_by_recovery = Some(whiff_arr);
+    let total_hp = MovePhaseMath::total_frames(&air_def.moves[hp_idx]);
+
+    let air_f = fight_core::FighterState {
+        kind: FighterStateKind::AttackRecovery,
+        position: fight_core::Vec2::new(Fixed::ZERO, Fixed::from_pixels(-40)),
+        active_move_id: "norm_hp".into(),
+        state_tick: total_hp - 1,
+        attack_contact: false,
+        ..Default::default()
+    };
+    let sel = HurtboxSelector::select(&air_f, &air_def, total_hp - 1, false, HurtboxQueryKind::Strike);
+    assert_eq!(sel.whiff_extras, vec![last_whiff]);
+    let held = HurtboxSelector::select(&air_f, &air_def, total_hp + 4, false, HurtboxQueryKind::Strike);
+    assert_eq!(held.whiff_extras, vec![last_whiff], "held air recovery holds last sample");
+}

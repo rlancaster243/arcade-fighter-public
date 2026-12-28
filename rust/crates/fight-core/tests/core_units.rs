@@ -1395,3 +1395,396 @@ fn wp4_launch_validation_native_and_embedded() {
         assert!(matches!(emb, Err(FighterLoadError::DecodeFailed(_))), "{label}");
     }
 }
+
+#[test]
+fn wp6_hurtbox_schema_validation_native_and_embedded() {
+    use fight_core::FighterLoadError;
+    use serde_json::json;
+
+    let root = ContentPaths::repo_root();
+    let dir = ContentPaths::fighter_directory("kestrel", &root);
+    let fighter_bytes = std::fs::read(dir.join("fighter.json")).unwrap();
+    let sheet_bytes = std::fs::read(dir.join("sheet.json")).unwrap();
+    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+
+    let load_both = |val: &serde_json::Value| {
+        let bytes = serde_json::to_vec(val).unwrap();
+        let nat = FighterLoader::load_fighter_from_slices(&bytes, &sheet_bytes, Some(&dir));
+        let emb = FighterLoader::load_fighter_from_slices(&bytes, &sheet_bytes, None);
+        (nat, emb)
+    };
+
+    // Unextended content stays unchanged with None for both new optional fields,
+    // and serializing MoveFrameBoxes omits them.
+    let (nat_base, emb_base) = load_both(&base);
+    let (nat_base, emb_base) = (nat_base.unwrap(), emb_base.unwrap());
+    assert_eq!(nat_base, emb_base);
+    for m in &nat_base.moves {
+        assert_eq!(m.frames.hurt_by_tick, None);
+        assert_eq!(m.frames.whiff_by_recovery, None);
+        let ser = serde_json::to_value(&m.frames).unwrap();
+        let obj = ser.as_object().unwrap();
+        assert!(!obj.contains_key("hurt_by_tick") && !obj.contains_key("whiff_by_recovery"));
+    }
+
+    let move_idx = nat_base.moves.iter().position(|m| m.id == "norm_hp").unwrap();
+    let mv = &nat_base.moves[move_idx];
+    let total = (mv.startup + mv.active + mv.recovery) as usize;
+    let recovery = mv.recovery as usize;
+    assert!(total >= 4 && recovery >= 2);
+
+    // Valid hurtByTick (null entries + 1..=8 boxes, boundary coords/dims) and whiffByRecovery (0..=4 boxes).
+    let mut valid = base.clone();
+    let mut hurt_ticks: Vec<serde_json::Value> = vec![json!(null); total];
+    hurt_ticks[0] = json!([
+        {"x": -1024, "y": -1024, "w": 1, "h": 1},
+        {"x": 1024, "y": 1024, "w": 1024, "h": 1024}
+    ]);
+    hurt_ticks[mv.startup as usize] = json!([
+        {"x": -12, "y": -92, "w": 24, "h": 24},
+        {"x": -18, "y": -68, "w": 36, "h": 44},
+        {"x": 16, "y": -62, "w": 32, "h": 14},
+        {"x": -14, "y": -24, "w": 12, "h": 24},
+        {"x": 2, "y": -24, "w": 12, "h": 24},
+        {"x": -22, "y": -60, "w": 10, "h": 12},
+        {"x": 48, "y": -60, "w": 10, "h": 10},
+        {"x": 0, "y": -80, "w": 8, "h": 8}
+    ]);
+    let mut whiff_rec: Vec<serde_json::Value> = vec![json!([]); recovery];
+    whiff_rec[0] = json!([
+        {"x": 30, "y": -62, "w": 28, "h": 14},
+        {"x": 58, "y": -62, "w": 12, "h": 12},
+        {"x": 20, "y": -48, "w": 10, "h": 10},
+        {"x": 40, "y": -48, "w": 10, "h": 10}
+    ]);
+    valid["moves"][move_idx]["frames"]["hurtByTick"] = json!(hurt_ticks);
+    valid["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(whiff_rec);
+    let (nat, emb) = load_both(&valid);
+    let (nat, emb) = (nat.unwrap(), emb.unwrap());
+    assert_eq!(nat, emb);
+    let loaded_frames = &nat.moves[move_idx].frames;
+    assert_eq!(loaded_frames.hurt_by_tick.as_ref().unwrap().len(), total);
+    assert_eq!(loaded_frames.hurt_by_tick.as_ref().unwrap()[0].as_ref().unwrap().len(), 2);
+    assert!(loaded_frames.hurt_by_tick.as_ref().unwrap()[1].is_none());
+    assert_eq!(
+        loaded_frames.hurt_by_tick.as_ref().unwrap()[mv.startup as usize].as_ref().unwrap().len(),
+        8
+    );
+    assert_eq!(loaded_frames.whiff_by_recovery.as_ref().unwrap().len(), recovery);
+    assert_eq!(loaded_frames.whiff_by_recovery.as_ref().unwrap()[0].len(), 4);
+    assert!(loaded_frames.whiff_by_recovery.as_ref().unwrap()[1].is_empty());
+
+    // Explicit null for both fields is treated as legacy None.
+    let mut explicit_null = base.clone();
+    explicit_null["moves"][move_idx]["frames"]["hurtByTick"] = json!(null);
+    explicit_null["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(null);
+    let (nat, emb) = load_both(&explicit_null);
+    assert_eq!(nat.unwrap(), emb.unwrap());
+
+    // Semantic validation failures with fighter/move/field/index context on both loaders.
+    let ok_box = json!({"x": 0, "y": -50, "w": 20, "h": 20});
+    let invalid_cases: Vec<(&str, &str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        ("hurt_bad_len_short", "frames.hurtByTick", Box::new(move |v| {
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(vec![json!(null); total - 1]);
+        })),
+        ("hurt_bad_len_long", "frames.hurtByTick", Box::new(move |v| {
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(vec![json!(null); total + 1]);
+        })),
+        ("hurt_empty_set", "frames.hurtByTick[2]", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[2] = json!([]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_too_many", "frames.hurtByTick[1]", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[1] = json!(vec![ok_box.clone(); 9]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_x_lo", "frames.hurtByTick[0][0].x", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": -1025, "y": 0, "w": 10, "h": 10}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_x_hi", "frames.hurtByTick[0][0].x", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 1025, "y": 0, "w": 10, "h": 10}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_y_lo", "frames.hurtByTick[0][0].y", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": -1025, "w": 10, "h": 10}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_y_hi", "frames.hurtByTick[0][0].y", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": 1025, "w": 10, "h": 10}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_w_zero", "frames.hurtByTick[0][0].w", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": 0, "w": 0, "h": 10}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_w_hi", "frames.hurtByTick[0][0].w", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": 0, "w": 1025, "h": 10}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_h_neg", "frames.hurtByTick[0][0].h", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": 0, "w": 10, "h": -1}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("hurt_h_hi", "frames.hurtByTick[0][0].h", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": 0, "w": 10, "h": 1025}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("whiff_bad_len", "frames.whiffByRecovery", Box::new(move |v| {
+            v["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(vec![json!([]); recovery + 1]);
+        })),
+        ("whiff_too_many", "frames.whiffByRecovery[1]", Box::new(move |v| {
+            let mut arr = vec![json!([]); recovery];
+            arr[1] = json!(vec![json!({"x": 0, "y": -50, "w": 20, "h": 20}); 5]);
+            v["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(arr);
+        })),
+        ("whiff_bad_dim", "frames.whiffByRecovery[0][0].w", Box::new(move |v| {
+            let mut arr = vec![json!([]); recovery];
+            arr[0] = json!([{"x": 10, "y": -50, "w": 0, "h": 20}]);
+            v["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(arr);
+        })),
+        ("total_over_600", "frames.hurtByTick", Box::new(move |v| {
+            v["moves"][move_idx]["recovery"] = json!(601);
+            v["moves"][move_idx]["velocities"] = json!([]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] =
+                json!(vec![json!(null); (mv.startup + mv.active + 601) as usize]);
+        })),
+    ];
+    for (label, expected_field, mutate) in invalid_cases {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        let (nat, emb) = load_both(&bad);
+        for res in [nat, emb] {
+            match res {
+                Err(FighterLoadError::InvalidHurtboxProfile(msg)) => {
+                    assert!(
+                        msg.contains("kestrel")
+                            && msg.contains("norm_hp")
+                            && msg.contains(expected_field),
+                        "{label}: missing context in {msg}"
+                    );
+                }
+                other => panic!("{label}: expected InvalidHurtboxProfile, got {other:?}"),
+            }
+        }
+    }
+
+    // Unknown members, fractional numbers, and array-encoded boxes rejected with full
+    // fighter/move/field/index context on both native and embedded loaders.
+    let context_cases: Vec<(&str, &str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        ("unknown_frames_member", "frames.extraBoxes", Box::new(move |v| {
+            v["moves"][move_idx]["frames"]["extraBoxes"] = json!([]);
+        })),
+        ("unknown_hurt_box_member", "frames.hurtByTick[0][0].tag", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 0, "y": -50, "w": 20, "h": 20, "tag": "head"}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("unknown_whiff_box_member", "frames.whiffByRecovery[0][0].extra", Box::new(move |v| {
+            let mut arr = vec![json!([]); recovery];
+            arr[0] = json!([{"x": 0, "y": -50, "w": 20, "h": 20, "extra": 1}]);
+            v["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(arr);
+        })),
+        ("fractional_hurt_x", "frames.hurtByTick[0][0].x", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([{"x": 1.5, "y": -50, "w": 20, "h": 20}]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("fractional_whiff_w", "frames.whiffByRecovery[0][0].w", Box::new(move |v| {
+            let mut arr = vec![json!([]); recovery];
+            arr[0] = json!([{"x": 0, "y": -50, "w": 20.0, "h": 20}]);
+            v["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(arr);
+        })),
+        ("array_encoded_hurt_box", "frames.hurtByTick[0][0]", Box::new(move |v| {
+            let mut arr = vec![json!(null); total];
+            arr[0] = json!([[0, -50, 20, 20]]);
+            v["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+        })),
+        ("array_encoded_whiff_box", "frames.whiffByRecovery[0][0]", Box::new(move |v| {
+            let mut arr = vec![json!([]); recovery];
+            arr[0] = json!([[0, -50, 20, 20]]);
+            v["moves"][move_idx]["frames"]["whiffByRecovery"] = json!(arr);
+        })),
+    ];
+    for (label, expected_field, mutate) in context_cases {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        let (nat, emb) = load_both(&bad);
+        for (path_kind, res) in [("native", nat), ("embedded", emb)] {
+            match res {
+                Err(FighterLoadError::InvalidHurtboxProfile(msg)) => {
+                    assert!(
+                        msg.contains("kestrel")
+                            && msg.contains(&format!("moves[{move_idx}]"))
+                            && msg.contains("norm_hp")
+                            && msg.contains(expected_field),
+                        "{label} ({path_kind}): missing context in {msg}"
+                    );
+                }
+                other => panic!("{label} ({path_kind}): expected InvalidHurtboxProfile, got {other:?}"),
+            }
+        }
+    }
+
+    // Also verify native directory entry points (load_fighter & load_fighter_json) report full context.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "af_wp6_loader_ctx_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mut bad_disk = base.clone();
+    let mut arr = vec![json!(null); total];
+    arr[0] = json!([{"x": 1.5, "y": -50, "w": 20, "h": 20}]);
+    bad_disk["moves"][move_idx]["frames"]["hurtByTick"] = json!(arr);
+    std::fs::write(tmp_dir.join("fighter.json"), serde_json::to_vec(&bad_disk).unwrap()).unwrap();
+    std::fs::write(tmp_dir.join("sheet.json"), &sheet_bytes).unwrap();
+    let disk_err = FighterLoader::load_fighter(&tmp_dir).unwrap_err();
+    let json_err = FighterLoader::load_fighter_json(&tmp_dir).unwrap_err();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    for (entry, err) in [("load_fighter", disk_err), ("load_fighter_json", json_err)] {
+        match err {
+            FighterLoadError::InvalidHurtboxProfile(msg) => {
+                assert!(
+                    msg.contains("kestrel")
+                        && msg.contains(&format!("moves[{move_idx}]"))
+                        && msg.contains("norm_hp")
+                        && msg.contains("frames.hurtByTick[0][0].x"),
+                    "{entry}: missing context in {msg}"
+                );
+            }
+            other => panic!("{entry}: expected InvalidHurtboxProfile, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn wp6_pure_selector_invulnerability_throw_scope_and_degenerate_legacy() {
+    use fight_core::{
+        FighterState, FighterStepper, HurtboxQueryKind, HurtboxSelector, MovePhaseMath,
+    };
+    use std::collections::BTreeMap;
+
+    let mut def = load("kestrel");
+    let move_idx = def.moves.iter().position(|m| m.id == "norm_hp").unwrap();
+    let mv = &mut def.moves[move_idx];
+    let total = MovePhaseMath::total_frames(mv) as usize;
+    let startup = mv.startup;
+    let active = mv.active;
+    let recovery = mv.recovery;
+
+    let head = Hitbox::new(-10, -90, 20, 20);
+    let torso = Hitbox::new(-16, -70, 32, 46);
+    let limb = Hitbox::new(16, -64, 34, 14);
+    let whiff_tip = Hitbox::new(50, -64, 24, 14);
+    let whiff_late = Hitbox::new(36, -64, 18, 14);
+
+    let mut by_tick = vec![None; total];
+    by_tick[startup as usize] = Some(vec![head, torso, limb]);
+    by_tick[(startup + active) as usize] = Some(vec![head, torso]);
+    mv.frames.hurt_by_tick = Some(by_tick);
+
+    let mut by_rec = vec![Vec::new(); recovery as usize];
+    by_rec[0] = vec![whiff_tip];
+    by_rec[(recovery - 1) as usize] = vec![whiff_late];
+    mv.frames.whiff_by_recovery = Some(by_rec);
+    mv.invulnerable_frames = vec![startup, startup + active];
+
+    let mut stepper = FighterStepper::new(BTreeMap::from([(def.id.clone(), def.clone())]));
+
+    // Explicit invulnerableFrames wins over both hurtByTick and whiffByRecovery.
+    let mut f = FighterState {
+        kind: Kind::AttackActive,
+        active_move_id: "norm_hp".into(),
+        state_tick: startup,
+        attack_contact: false,
+        ..Default::default()
+    };
+    let sel = HurtboxSelector::select(&f, &def, startup, false, HurtboxQueryKind::Strike);
+    assert!(sel.explicitly_invulnerable);
+    assert!(sel.all().is_empty());
+    assert!(sel.is_invulnerable());
+    assert!(stepper.is_invulnerable(&f, &def.id));
+
+    // Explicit invulnerability on recovery tick suppresses both base and whiff extras.
+    f.kind = Kind::AttackRecovery;
+    f.state_tick = startup + active;
+    let sel_rec_inv =
+        HurtboxSelector::select(&f, &def, startup + active, false, HurtboxQueryKind::Strike);
+    assert!(sel_rec_inv.explicitly_invulnerable);
+    assert!(sel_rec_inv.whiff_extras.is_empty());
+    assert!(stepper.is_invulnerable(&f, &def.id));
+
+    // Remove invulnerableFrames to inspect authored multi-box & whiff selection.
+    def.moves[move_idx].invulnerable_frames.clear();
+    stepper.register_definition(def.clone());
+
+    // Strike query on active tick uses hurtByTick; Throw query stays on legacy active hurtbox.
+    f.kind = Kind::AttackActive;
+    f.state_tick = startup;
+    let strike_sel = HurtboxSelector::select(&f, &def, startup, false, HurtboxQueryKind::Strike);
+    assert_eq!(strike_sel.base, vec![head, torso, limb]);
+    assert!(strike_sel.whiff_extras.is_empty());
+    assert!(!stepper.is_invulnerable(&f, &def.id));
+
+    let throw_sel = HurtboxSelector::select(&f, &def, startup, false, HurtboxQueryKind::Throw);
+    assert_eq!(throw_sel.base, vec![def.moves[move_idx].frames.hurt[0]]);
+    assert!(throw_sel.whiff_extras.is_empty());
+
+    // First recovery tick: whiff extras appended only when attack_contact is false; throw ignores them.
+    f.kind = Kind::AttackRecovery;
+    f.state_tick = startup + active;
+    let whiff_first =
+        HurtboxSelector::select(&f, &def, startup + active, false, HurtboxQueryKind::Strike);
+    assert_eq!(whiff_first.base, vec![head, torso]);
+    assert_eq!(whiff_first.whiff_extras, vec![whiff_tip]);
+
+    let contact_first =
+        HurtboxSelector::select(&f, &def, startup + active, true, HurtboxQueryKind::Strike);
+    assert_eq!(contact_first.base, vec![head, torso]);
+    assert!(contact_first.whiff_extras.is_empty());
+
+    let throw_rec =
+        HurtboxSelector::select(&f, &def, startup + active, false, HurtboxQueryKind::Throw);
+    assert!(throw_rec.whiff_extras.is_empty());
+    assert_ne!(throw_rec.base, vec![head, torso]);
+
+    // Held air recovery holds the last whiffByRecovery sample.
+    f.position.y = Fixed::from_pixels(-30);
+    f.state_tick = MovePhaseMath::total_frames(&def.moves[move_idx]) - 1;
+    let held_air = HurtboxSelector::select(
+        &f,
+        &def,
+        MovePhaseMath::total_frames(&def.moves[move_idx]) + 5,
+        false,
+        HurtboxQueryKind::Strike,
+    );
+    assert_eq!(held_air.whiff_extras, vec![whiff_late]);
+
+    // Degenerate legacy placeholder {0,0,0,0} on active frame preserves legacy invulnerability.
+    let mut legacy_def = load("kestrel");
+    let lp_idx = legacy_def.moves.iter().position(|m| m.id == "norm_lp").unwrap();
+    legacy_def.moves[lp_idx].frames.hurt[0] = Hitbox::new(0, 0, 0, 0);
+    let legacy_stepper =
+        FighterStepper::new(BTreeMap::from([(legacy_def.id.clone(), legacy_def.clone())]));
+    let legacy_f = FighterState {
+        kind: Kind::AttackActive,
+        active_move_id: "norm_lp".into(),
+        state_tick: legacy_def.moves[lp_idx].startup,
+        ..Default::default()
+    };
+    assert!(legacy_stepper.is_invulnerable(&legacy_f, &legacy_def.id));
+    let legacy_boxes =
+        MovePhaseMath::frame_boxes(&legacy_def.moves[lp_idx], legacy_def.moves[lp_idx].startup);
+    assert!(MovePhaseMath::is_invulnerable_frame(&legacy_boxes));
+}

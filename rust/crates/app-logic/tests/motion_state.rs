@@ -1000,3 +1000,45 @@ mod wp5_travel_tests {
         assert!(!r.fighters[0].motion.travel_valid);
     }
 }
+
+#[test]
+fn wp6_multi_box_and_whiff_recovery_keep_motion_state_pure_and_deterministic() {
+    use fight_core::{Hitbox, HurtboxQueryKind, HurtboxSelector, MovePhaseMath};
+
+    let root = ContentPaths::repo_root();
+    let mut def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let idx = def.moves.iter().position(|m| m.id == "norm_lp").unwrap();
+    let total = MovePhaseMath::total_frames(&def.moves[idx]) as usize;
+    let rec = def.moves[idx].recovery as usize;
+    let whiff_tip = Hitbox::new(48, -62, 22, 14);
+    def.moves[idx].frames.hurt_by_tick = Some(vec![
+        Some(vec![Hitbox::new(-10, -90, 20, 20), Hitbox::new(-16, -68, 32, 46)]);
+        total
+    ]);
+    def.moves[idx].frames.whiff_by_recovery = Some(vec![vec![whiff_tip]; rec]);
+
+    // Run both whiff (far) and contact (close) bouts; Bout::step_pair checks canonical byte identity
+    // before/after RenderSnapshotBuilder::build and against a headless simulation on every tick.
+    for (gap, expect_whiff_extras) in [(160, true), (40, false)] {
+        let mut bout = Bout::with_def(def.clone(), gap);
+        bout.step(Direction::Neutral, LP);
+        let mut saw_recovery = false;
+        for _ in 0..total + 4 {
+            let (m, _, _) = bout.step(Direction::Neutral, 0);
+            let f = &bout.snap.fighters[0];
+            if f.kind == fight_core::FighterStateKind::AttackRecovery {
+                saw_recovery = true;
+                assert_eq!(m.phase, MotionPhase::Strike);
+                let sel = HurtboxSelector::select(
+                    f,
+                    &def,
+                    f.state_tick,
+                    f.attack_contact,
+                    HurtboxQueryKind::Strike,
+                );
+                assert_eq!(!sel.whiff_extras.is_empty(), expect_whiff_extras);
+            }
+        }
+        assert!(saw_recovery, "gap {gap}: move never entered recovery");
+    }
+}

@@ -3939,3 +3939,616 @@ mod wp5_travel_tests {
         }
     }
 }
+
+mod wp6_multi_box_and_whiff {
+    use super::*;
+    use fight_core::{
+        CollisionMatchContext, CollisionResolver, CollisionResolving, FighterState, GuardLevel,
+        Hitbox, HurtboxQueryKind, HurtboxSelector, MovePhaseMath, PlayerSlot, Projectile,
+        ProjectileImpact, StageBounds, StrikeStrength, Vec2,
+    };
+
+    fn make_resolver_and_snap(p1_def: FighterDef, p2_def: FighterDef) -> (CollisionResolver, GameSnapshot) {
+        let mut snap = GameSnapshot::default();
+        snap.fighter_ids = vec![p1_def.id.clone(), p2_def.id.clone()];
+        snap.fighter_start_health = vec![p1_def.health, p2_def.health];
+        snap.fighters = vec![
+            FighterState {
+                position: Vec2::new(Fixed::from_pixels(-50), Fixed::ZERO),
+                facing_right: true,
+                health: p1_def.health,
+                ..Default::default()
+            },
+            FighterState {
+                position: Vec2::new(Fixed::from_pixels(50), Fixed::ZERO),
+                facing_right: false,
+                health: p2_def.health,
+                ..Default::default()
+            },
+        ];
+        let ctx = CollisionMatchContext::new(
+            vec![p1_def, p2_def],
+            StageBounds::PLAY_LEFT_PX,
+            StageBounds::PLAY_RIGHT_PX,
+        );
+        (CollisionResolver::new(ctx), snap)
+    }
+
+    fn custom_whiff_kestrel() -> FighterDef {
+        let mut def = load("kestrel");
+        let idx = def.moves.iter().position(|m| m.id == "norm_hp").unwrap();
+        let mv = &mut def.moves[idx];
+        let total = MovePhaseMath::total_frames(mv) as usize;
+        let rec = mv.recovery as usize;
+        // Base hurtboxes stay compact around x in [-16, 16]; whiff extra extends limb tip to [55, 85].
+        let base_head = Hitbox::new(-10, -90, 20, 20);
+        let base_torso = Hitbox::new(-16, -68, 32, 46);
+        let by_tick = vec![Some(vec![base_head, base_torso]); total];
+        let mut whiff = vec![vec![Hitbox::new(55, -64, 30, 14)]; rec];
+        // Make last recovery tick distinct so we can test first AND last recovery ticks.
+        whiff[rec - 1] = vec![Hitbox::new(45, -64, 24, 14)];
+        mv.frames.hurt_by_tick = Some(by_tick);
+        mv.frames.whiff_by_recovery = Some(whiff);
+        def
+    }
+
+    #[test]
+    fn wp6_tip_only_whiff_punish_and_suppression_after_hit_block_and_melee_armor() {
+        let p1_def = custom_whiff_kestrel();
+        let p2_def = load("kestrel");
+        let hp = p1_def.moves.iter().find(|m| m.id == "norm_hp").unwrap().clone();
+        let lp = p2_def.moves.iter().find(|m| m.id == "norm_lp").unwrap().clone();
+        let first_rec = hp.startup + hp.active;
+        let last_rec = MovePhaseMath::total_frames(&hp) - 1;
+
+        // Place P1 at x = -60 (facing right): base hurtbox right edge = -60 + 16 = -44.
+        // Whiff extra on first_rec: [-60 + 55, -60 + 85] = [-5, 25], y in [-64, -50].
+        // Place P2 at x = 60 (facing left): norm_lp hitbox mirrored = [60 - (x+w), 60 - x].
+        let lp_hit = lp.frames.hit[0];
+        let p2_x = 20 + lp_hit.x + lp_hit.w; // P2 hitbox left edge lands at x = 20 (inside [-5, 25], well outside [-76, -44]).
+
+        let probe_melee = |state_tick: i32, attack_contact: bool| -> usize {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].position.x = Fixed::from_pixels(-60);
+            snap.fighters[0].facing_right = true;
+            snap.fighters[0].kind = Kind::AttackRecovery;
+            snap.fighters[0].active_move_id = hp.id.clone();
+            snap.fighters[0].state_tick = state_tick;
+            snap.fighters[0].attack_contact = attack_contact;
+
+            snap.fighters[1].position.x = Fixed::from_pixels(p2_x);
+            snap.fighters[1].facing_right = false;
+            snap.fighters[1].kind = Kind::AttackActive;
+            snap.fighters[1].active_move_id = lp.id.clone();
+            snap.fighters[1].state_tick = lp.startup;
+
+            resolver.resolve_hits(&mut snap);
+            snap.events.iter().filter(|e| e.kind == GameEventKind::Hit).count()
+        };
+
+        // Tip-only punish connects on whiff at first recovery tick, misses when attack_contact is true.
+        assert_eq!(probe_melee(first_rec, false), 1, "tip-only melee whiff punish on first recovery tick");
+        assert_eq!(probe_melee(first_rec, true), 0, "no whiff extras when attack_contact is true");
+
+        // Also test last recovery tick with P2 reaching into [-60+45, -60+69] = [-15, 9].
+        let probe_last = |attack_contact: bool| -> usize {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].position.x = Fixed::from_pixels(-60);
+            snap.fighters[0].kind = Kind::AttackRecovery;
+            snap.fighters[0].active_move_id = hp.id.clone();
+            snap.fighters[0].state_tick = last_rec;
+            snap.fighters[0].attack_contact = attack_contact;
+
+            snap.fighters[1].position.x = Fixed::from_pixels(5 + lp_hit.x + lp_hit.w);
+            snap.fighters[1].facing_right = false;
+            snap.fighters[1].kind = Kind::AttackActive;
+            snap.fighters[1].active_move_id = lp.id.clone();
+            snap.fighters[1].state_tick = lp.startup;
+
+            resolver.resolve_hits(&mut snap);
+            snap.events.iter().filter(|e| e.kind == GameEventKind::Hit).count()
+        };
+        assert_eq!(probe_last(false), 1, "tip-only melee whiff punish on last recovery tick");
+        assert_eq!(probe_last(true), 0, "no whiff extras on last recovery tick after contact");
+
+        // Tip-only projectile whiff punish connects on whiff and misses after contact.
+        let probe_proj = |attack_contact: bool| -> usize {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].position.x = Fixed::from_pixels(-60);
+            snap.fighters[0].kind = Kind::AttackRecovery;
+            snap.fighters[0].active_move_id = hp.id.clone();
+            snap.fighters[0].state_tick = first_rec;
+            snap.fighters[0].attack_contact = attack_contact;
+            snap.projectiles.push(Projectile {
+                id: 1,
+                owner: PlayerSlot::P2,
+                position: Vec2::new(Fixed::from_pixels(10), Fixed::ZERO),
+                velocity: Vec2::new(Fixed::from_pixels(-4), Fixed::ZERO),
+                hitbox: Hitbox::new(-4, -62, 8, 8),
+                damage: 40,
+                lifetime_ticks: 20,
+                active: true,
+                hits_airborne: true,
+                impact: ProjectileImpact {
+                    hitstun: 12,
+                    blockstun: 8,
+                    pushback_hit: 10,
+                    pushback_block: 8,
+                    hitstop: 4,
+                    meter_gain: 20,
+                    strength: StrikeStrength::Special,
+                },
+            });
+            resolver.resolve_hits(&mut snap);
+            snap.events.iter().filter(|e| e.kind == GameEventKind::Hit).count()
+        };
+        assert_eq!(probe_proj(false), 1, "tip-only projectile whiff punish");
+        assert_eq!(probe_proj(true), 0, "projectile misses when whiff extras suppressed");
+
+        // Full simulation check: owned hit, owned block, and melee armor absorb all set attack_contact
+        // and suppress whiff extras in recovery.
+        for mode in ["hit", "block", "melee_armor"] {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].position.x = Fixed::from_pixels(-20);
+            snap.fighters[0].kind = Kind::AttackActive;
+            snap.fighters[0].active_move_id = hp.id.clone();
+            snap.fighters[0].state_tick = hp.startup;
+            snap.fighters[0].attack_contact = false;
+
+            snap.fighters[1].position.x = Fixed::from_pixels(20);
+            snap.fighters[1].facing_right = false;
+            match mode {
+                "hit" => snap.fighters[1].kind = Kind::Idle,
+                "block" => snap.fighters[1].kind = Kind::WalkBack,
+                "melee_armor" => {
+                    snap.fighters[1].kind = Kind::Idle;
+                    snap.fighters[1].armor_remaining = 1;
+                }
+                _ => unreachable!(),
+            }
+            resolver.resolve_hits(&mut snap);
+            let expected_event = match mode {
+                "hit" => GameEventKind::Hit,
+                "block" => GameEventKind::Block,
+                "melee_armor" => GameEventKind::ArmorAbsorb,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                snap.events.iter().filter(|e| e.kind == expected_event).count(),
+                1,
+                "{mode} must emit {expected_event:?} (events: {:?})",
+                snap.events
+            );
+            assert!(snap.fighters[0].attack_contact, "{mode} must set attack_contact");
+            let mut rec_f = snap.fighters[0].clone();
+            rec_f.kind = Kind::AttackRecovery;
+            rec_f.state_tick = first_rec;
+            let sel = HurtboxSelector::select(
+                &rec_f,
+                &p1_def,
+                first_rec,
+                rec_f.attack_contact,
+                HurtboxQueryKind::Strike,
+            );
+            assert!(sel.whiff_extras.is_empty(), "{mode} must suppress whiff extras");
+        }
+    }
+
+    #[test]
+    fn wp6_projectile_armor_absorb_late_owned_contact_and_unrelated_normal() {
+        let mut p1_def = load("solis");
+        let proj_idx = p1_def.moves.iter().position(|m| m.id == "sp_sunflare_lp").unwrap();
+        let proj_mv = &mut p1_def.moves[proj_idx];
+        let proj_rec = proj_mv.recovery as usize;
+        let whiff_box = Hitbox::new(60, -64, 24, 14);
+        proj_mv.frames.whiff_by_recovery = Some(vec![vec![whiff_box]; proj_rec]);
+        let proj_mv = proj_mv.clone();
+
+        // Also give Solis's unrelated normal (norm_lp) whiff extras.
+        let lp_idx = p1_def.moves.iter().position(|m| m.id == "solis_norm_lp").unwrap();
+        let lp_rec = p1_def.moves[lp_idx].recovery as usize;
+        p1_def.moves[lp_idx].frames.whiff_by_recovery = Some(vec![vec![whiff_box]; lp_rec]);
+        let lp_mv = p1_def.moves[lp_idx].clone();
+
+        let p2_def = load("bruno");
+
+        // 1. Projectile armor absorption with prior=false and prior=true.
+        for prior_contact in [false, true] {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].kind = Kind::AttackActive;
+            snap.fighters[0].active_move_id = proj_mv.id.clone();
+            snap.fighters[0].state_tick = proj_mv.startup + proj_mv.active - 1;
+            snap.fighters[0].attack_contact = prior_contact;
+
+            snap.fighters[1].position.x = Fixed::from_pixels(50);
+            snap.fighters[1].kind = Kind::Idle;
+            snap.fighters[1].armor_remaining = 2;
+
+            snap.projectiles.push(Projectile {
+                id: 1,
+                owner: PlayerSlot::P1,
+                position: Vec2::new(Fixed::from_pixels(45), Fixed::ZERO),
+                velocity: Vec2::new(Fixed::from_pixels(4), Fixed::ZERO),
+                hitbox: Hitbox::new(-10, -70, 20, 20),
+                damage: 50,
+                lifetime_ticks: 30,
+                active: true,
+                hits_airborne: true,
+                impact: ProjectileImpact {
+                    hitstun: 14,
+                    blockstun: 10,
+                    pushback_hit: 12,
+                    pushback_block: 10,
+                    hitstop: 4,
+                    meter_gain: 25,
+                    strength: StrikeStrength::Special,
+                },
+            });
+
+            resolver.resolve_hits(&mut snap);
+            assert!(!snap.projectiles[0].active, "prior={prior_contact}: projectile removed");
+            assert_eq!(snap.fighters[1].armor_remaining, 1, "prior={prior_contact}: 1 armor charge spent");
+            assert_eq!(
+                snap.events.iter().filter(|e| e.kind == GameEventKind::ArmorAbsorb).count(),
+                1,
+                "prior={prior_contact}: 1 ArmorAbsorb event"
+            );
+            assert_eq!(
+                snap.fighters[0].attack_contact, prior_contact,
+                "prior={prior_contact}: projectile armor absorb leaves attack_contact unchanged"
+            );
+
+            // Step fighter across active exit via FighterStepper and check Whiff count & recovery extras.
+            let mut stepper = fight_core::FighterStepper::new(std::collections::BTreeMap::from([
+                (p1_def.id.clone(), p1_def.clone()),
+                (p2_def.id.clone(), p2_def.clone()),
+            ]));
+            snap.events.clear();
+            fight_core::FighterStepping::step_fighters(&mut stepper, &mut snap);
+            assert!(snap.projectiles.is_empty(), "inactive projectile retained out");
+            assert_eq!(snap.fighters[0].kind, Kind::AttackRecovery);
+            let whiff_count = snap.events.iter().filter(|e| e.kind == GameEventKind::Whiff).count();
+            assert_eq!(
+                whiff_count,
+                if prior_contact { 0 } else { 1 },
+                "prior={prior_contact}: active-exit Whiff count"
+            );
+            let sel = HurtboxSelector::select(
+                &snap.fighters[0],
+                &p1_def,
+                snap.fighters[0].state_tick,
+                snap.fighters[0].attack_contact,
+                HurtboxQueryKind::Strike,
+            );
+            if prior_contact {
+                assert!(sel.whiff_extras.is_empty(), "prior=true suppresses recovery extras");
+            } else {
+                assert_eq!(sel.whiff_extras, vec![whiff_box], "prior=false exposes recovery extras");
+            }
+        }
+
+        // 2. Late owned projectile contact (hit AND block) during recovery suppresses subsequent extras
+        //    without altering the already-emitted Whiff event.
+        for defend_kind in [Kind::Idle, Kind::WalkBack] {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].kind = Kind::AttackRecovery;
+            snap.fighters[0].active_move_id = proj_mv.id.clone();
+            snap.fighters[0].state_tick = proj_mv.startup + proj_mv.active;
+            snap.fighters[0].attack_contact = false;
+            // Record an earlier active-exit Whiff event to verify it is never altered.
+            snap.events.push(fight_core::GameEvent {
+                kind: GameEventKind::Whiff,
+                tick: 10,
+                attacker: PlayerSlot::P1,
+                defender: PlayerSlot::P2,
+                move_id: proj_mv.id.clone(),
+                damage: 0,
+            });
+            // Before late projectile hits, extras are exposed.
+            let before = HurtboxSelector::select(
+                &snap.fighters[0],
+                &p1_def,
+                snap.fighters[0].state_tick,
+                snap.fighters[0].attack_contact,
+                HurtboxQueryKind::Strike,
+            );
+            assert_eq!(before.whiff_extras, vec![whiff_box]);
+
+            snap.fighters[1].kind = defend_kind;
+            snap.projectiles.push(Projectile {
+                id: 2,
+                owner: PlayerSlot::P1,
+                position: Vec2::new(Fixed::from_pixels(45), Fixed::ZERO),
+                velocity: Vec2::new(Fixed::from_pixels(4), Fixed::ZERO),
+                hitbox: Hitbox::new(-10, -70, 20, 20),
+                damage: 50,
+                lifetime_ticks: 30,
+                active: true,
+                hits_airborne: true,
+                impact: ProjectileImpact {
+                    hitstun: 14,
+                    blockstun: 10,
+                    pushback_hit: 12,
+                    pushback_block: 10,
+                    hitstop: 4,
+                    meter_gain: 25,
+                    strength: StrikeStrength::Special,
+                },
+            });
+            resolver.resolve_hits(&mut snap);
+            let expected_contact_event = match defend_kind {
+                Kind::Idle => GameEventKind::Hit,
+                Kind::WalkBack => GameEventKind::Chip,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                snap.events.iter().filter(|e| e.kind == expected_contact_event).count(),
+                1,
+                "{defend_kind:?}: late owned projectile must emit {expected_contact_event:?} (events: {:?})",
+                snap.events
+            );
+            assert!(!snap.projectiles[0].active, "{defend_kind:?}: late owned projectile consumed");
+            assert!(snap.fighters[0].attack_contact, "{defend_kind:?}: late owned projectile sets attack_contact");
+            assert_eq!(
+                snap.events.iter().filter(|e| e.kind == GameEventKind::Whiff).count(),
+                1,
+                "earlier Whiff event untouched"
+            );
+            let after = HurtboxSelector::select(
+                &snap.fighters[0],
+                &p1_def,
+                snap.fighters[0].state_tick,
+                snap.fighters[0].attack_contact,
+                HurtboxQueryKind::Strike,
+            );
+            assert!(after.whiff_extras.is_empty(), "{defend_kind:?}: subsequent extras suppressed");
+        }
+
+        // 3. Unrelated-normal projectile arrival: owns_contact is false, so normal's attack_contact stays false.
+        let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+        snap.fighters[0].kind = Kind::AttackRecovery;
+        snap.fighters[0].active_move_id = lp_mv.id.clone();
+        snap.fighters[0].state_tick = lp_mv.startup + lp_mv.active;
+        snap.fighters[0].attack_contact = false;
+        snap.fighters[1].kind = Kind::Idle;
+        snap.projectiles.push(Projectile {
+            id: 3,
+            owner: PlayerSlot::P1,
+            position: Vec2::new(Fixed::from_pixels(45), Fixed::ZERO),
+            velocity: Vec2::new(Fixed::from_pixels(4), Fixed::ZERO),
+            hitbox: Hitbox::new(-10, -70, 20, 20),
+            damage: 50,
+            lifetime_ticks: 30,
+            active: true,
+            hits_airborne: true,
+            impact: ProjectileImpact {
+                hitstun: 14,
+                blockstun: 10,
+                pushback_hit: 12,
+                pushback_block: 10,
+                hitstop: 4,
+                meter_gain: 25,
+                strength: StrikeStrength::Special,
+            },
+        });
+        resolver.resolve_hits(&mut snap);
+        assert!(!snap.projectiles[0].active, "unrelated-normal projectile must connect and be consumed");
+        assert_eq!(
+            snap.events.iter().filter(|e| e.kind == GameEventKind::Hit).count(),
+            1,
+            "unrelated-normal projectile must emit Hit (events: {:?})",
+            snap.events
+        );
+        assert!(!snap.fighters[0].attack_contact, "unrelated normal does not own earlier projectile");
+        let after_unrelated = HurtboxSelector::select(
+            &snap.fighters[0],
+            &p1_def,
+            snap.fighters[0].state_tick,
+            snap.fighters[0].attack_contact,
+            HurtboxQueryKind::Strike,
+        );
+        assert_eq!(after_unrelated.whiff_extras, vec![whiff_box], "unrelated normal keeps whiff extras");
+    }
+
+    #[test]
+    fn wp6_geometry_edge_touch_region_gaps_mirror_crossup_invuln_dual_overlap_and_throws() {
+        let mut p1_def = load("kestrel");
+        let hp_idx = p1_def.moves.iter().position(|m| m.id == "norm_hp").unwrap();
+        let total = MovePhaseMath::total_frames(&p1_def.moves[hp_idx]) as usize;
+        let startup = p1_def.moves[hp_idx].startup;
+        let active = p1_def.moves[hp_idx].active;
+        let rec = p1_def.moves[hp_idx].recovery as usize;
+
+        // Two separated regions with an explicit 20 px vertical gap:
+        // Head: x in [-10, 10], y in [-100, -80]
+        // Torso: x in [-10, 10], y in [-60, -40]
+        // Gap: y in [-80, -60]
+        // Extended limb (asymmetric in +X): x in [30, 60], y in [-60, -40]
+        let head = Hitbox::new(-10, -100, 20, 20);
+        let torso = Hitbox::new(-10, -60, 20, 20);
+        let limb = Hitbox::new(30, -60, 30, 20);
+        p1_def.moves[hp_idx].frames.hurt_by_tick = Some(vec![Some(vec![head, torso, limb]); total]);
+        p1_def.moves[hp_idx].frames.whiff_by_recovery =
+            Some(vec![vec![Hitbox::new(60, -60, 20, 20)]; rec]);
+        let hp_id = p1_def.moves[hp_idx].id.clone();
+
+        let p2_def = load("kestrel");
+        let probe_idx = p2_def.moves.iter().position(|m| m.id == "norm_lp").unwrap();
+        let probe_startup = p2_def.moves[probe_idx].startup;
+        let throw_mv = p2_def.moves.iter().find(|m| m.guard_level == GuardLevel::ThrowAttack).unwrap().clone();
+
+        // Helper: run a single melee hit check with a custom P2 hitbox at P2 position.
+        let melee_check = |p1_def: &FighterDef,
+                           p1_x: i32,
+                           p1_facing_right: bool,
+                           p1_kind: Kind,
+                           p1_tick: i32,
+                           p2_x: i32,
+                           p2_facing_right: bool,
+                           p2_hit: Hitbox|
+         -> (usize, i32) {
+            let mut atk_def = p2_def.clone();
+            atk_def.moves[probe_idx].frames.hit = vec![p2_hit; atk_def.moves[probe_idx].active as usize];
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), atk_def);
+            let start_hp = snap.fighters[0].health;
+            snap.fighters[0].position.x = Fixed::from_pixels(p1_x);
+            snap.fighters[0].facing_right = p1_facing_right;
+            snap.fighters[0].kind = p1_kind;
+            snap.fighters[0].active_move_id = hp_id.clone();
+            snap.fighters[0].state_tick = p1_tick;
+            snap.fighters[0].strike_spent = true;
+
+            snap.fighters[1].position.x = Fixed::from_pixels(p2_x);
+            snap.fighters[1].facing_right = p2_facing_right;
+            snap.fighters[1].kind = Kind::AttackActive;
+            snap.fighters[1].active_move_id = "norm_lp".into();
+            snap.fighters[1].state_tick = probe_startup;
+
+            resolver.resolve_hits(&mut snap);
+            let hits = snap
+                .events
+                .iter()
+                .filter(|e| e.kind == GameEventKind::Hit && e.defender == PlayerSlot::P1)
+                .count();
+            (hits, start_hp - snap.fighters[0].health)
+        };
+
+        // 1. Edge touch (strict inequality): limb is [30, 60] at P1 x=0 -> box [60, 70] touches edge, must NOT hit.
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(60, -60, 10, 20)).0, 0);
+        // 1 px overlap [59, 69] MUST hit.
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(59, -60, 10, 20)).0, 1);
+
+        // 2. Gap between head [-100, -80] and torso [-60, -40]: box in [-78, -62] misses; touching head or torso hits.
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(-5, -78, 10, 16)).0, 0);
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(-5, -90, 10, 10)).0, 1);
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(-5, -55, 10, 10)).0, 1);
+
+        // 3. Mirror (facing_right = false): limb [30, 60] mirrors via -x-w to [-60, -30].
+        assert_eq!(melee_check(&p1_def, 0, false, Kind::AttackActive, startup, 0, true, Hitbox::new(35, -60, 10, 20)).0, 0);
+        assert_eq!(melee_check(&p1_def, 0, false, Kind::AttackActive, startup, 0, true, Hitbox::new(-50, -60, 10, 20)).0, 1);
+
+        // 4. Cross-up: P2 crosses behind P1 (P1 facing right at x=0, P2 at x=-30 facing right hitting P1's back).
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, -30, true, Hitbox::new(22, -55, 10, 10)).0, 1);
+        assert_eq!(melee_check(&p1_def, 0, true, Kind::AttackActive, startup, -30, true, Hitbox::new(5, -55, 10, 10)).0, 0);
+
+        // 5. Explicit invulnerability blocks both melee and projectile even when overlapping all regions.
+        let mut inv_def = p1_def.clone();
+        inv_def.moves[hp_idx].invulnerable_frames = vec![startup];
+        assert_eq!(melee_check(&inv_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(-15, -105, 80, 70)).0, 0);
+        {
+            let (mut resolver, mut snap) = make_resolver_and_snap(inv_def.clone(), p2_def.clone());
+            snap.fighters[0].position.x = Fixed::ZERO;
+            snap.fighters[0].kind = Kind::AttackActive;
+            snap.fighters[0].active_move_id = hp_id.clone();
+            snap.fighters[0].state_tick = startup;
+            snap.fighters[0].strike_spent = true;
+            snap.projectiles.push(Projectile {
+                id: 10,
+                owner: PlayerSlot::P2,
+                position: Vec2::ZERO,
+                velocity: Vec2::new(Fixed::from_pixels(-4), Fixed::ZERO),
+                hitbox: Hitbox::new(-15, -105, 80, 70),
+                damage: 50,
+                lifetime_ticks: 20,
+                active: true,
+                hits_airborne: true,
+                impact: ProjectileImpact {
+                    hitstun: 10,
+                    blockstun: 8,
+                    pushback_hit: 10,
+                    pushback_block: 8,
+                    hitstop: 4,
+                    meter_gain: 20,
+                    strength: StrikeStrength::Special,
+                },
+            });
+            resolver.resolve_hits(&mut snap);
+            assert!(snap.events.is_empty(), "invulnerable frame blocks projectile");
+            assert!(snap.projectiles[0].active, "projectile passes through invulnerable defender");
+        }
+
+        // 6. Dual-region simultaneous overlap produces ONE hit and ONE damage on both melee and projectile paths.
+        let single_hit = melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(-5, -95, 10, 10));
+        let dual_hit = melee_check(&p1_def, 0, true, Kind::AttackActive, startup, 0, true, Hitbox::new(-15, -105, 80, 70));
+        assert_eq!(dual_hit.0, 1, "melee dual-region overlap produces one Hit");
+        assert_eq!(dual_hit.1, single_hit.1, "melee dual-region overlap deals single damage");
+        {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            let start_hp = snap.fighters[0].health;
+            snap.fighters[0].position.x = Fixed::ZERO;
+            snap.fighters[0].kind = Kind::AttackActive;
+            snap.fighters[0].active_move_id = hp_id.clone();
+            snap.fighters[0].state_tick = startup;
+            snap.fighters[0].strike_spent = true;
+            snap.projectiles.push(Projectile {
+                id: 11,
+                owner: PlayerSlot::P2,
+                position: Vec2::ZERO,
+                velocity: Vec2::new(Fixed::from_pixels(-4), Fixed::ZERO),
+                hitbox: Hitbox::new(-15, -105, 80, 70),
+                damage: 50,
+                lifetime_ticks: 20,
+                active: true,
+                hits_airborne: true,
+                impact: ProjectileImpact {
+                    hitstun: 10,
+                    blockstun: 8,
+                    pushback_hit: 10,
+                    pushback_block: 8,
+                    hitstop: 4,
+                    meter_gain: 20,
+                    strength: StrikeStrength::Special,
+                },
+            });
+            resolver.resolve_hits(&mut snap);
+            assert_eq!(snap.events.iter().filter(|e| e.kind == GameEventKind::Hit).count(), 1, "projectile dual-region overlap produces one Hit");
+            // Counter hit (+20%) on 50 damage = 60, applied once.
+            assert_eq!(start_hp - snap.fighters[0].health, 60, "projectile dual-region deals single damage");
+            assert!(!snap.projectiles[0].active);
+        }
+
+        // 7. Throws are restricted to legacy body selection: cannot grab extended wrist during whiff recovery.
+        {
+            let (mut resolver, mut snap) = make_resolver_and_snap(p1_def.clone(), p2_def.clone());
+            snap.fighters[0].position.x = Fixed::ZERO;
+            snap.fighters[0].facing_right = true;
+            snap.fighters[0].kind = Kind::AttackRecovery;
+            snap.fighters[0].active_move_id = hp_id.clone();
+            snap.fighters[0].state_tick = startup + active;
+            snap.fighters[0].attack_contact = false;
+
+            // Place P2 so throw box overlaps the extended whiff wrist [60, 80], not P1's legacy body.
+            let tb = throw_mv.frames.throw_boxes[0];
+            snap.fighters[1].position.x = Fixed::from_pixels(70 + tb.x + tb.w);
+            snap.fighters[1].facing_right = false;
+            snap.fighters[1].kind = Kind::AttackActive;
+            snap.fighters[1].active_move_id = throw_mv.id.clone();
+            snap.fighters[1].state_tick = throw_mv.startup;
+
+            resolver.resolve_hits(&mut snap);
+            assert_eq!(
+                snap.events.iter().filter(|e| e.kind == GameEventKind::ThrowHit).count(),
+                0,
+                "throw must not grab extended whiff wrist"
+            );
+        }
+
+        // 8. Pushbox size and hit activity are never extended by hurtByTick/whiffByRecovery.
+        let orig_def = load("kestrel");
+        let rec_fighter = FighterState {
+            kind: Kind::AttackRecovery,
+            active_move_id: hp_id.clone(),
+            state_tick: startup + active,
+            ..Default::default()
+        };
+        assert_eq!(
+            CollisionResolver::resolved_pushbox(&rec_fighter, &p1_def),
+            CollisionResolver::resolved_pushbox(&rec_fighter, &orig_def),
+            "pushbox unchanged"
+        );
+        assert!(
+            CollisionResolver::resolved_attack_boxes(&rec_fighter, &p1_def).0.is_empty(),
+            "hit activity never extended into recovery"
+        );
+    }
+}
