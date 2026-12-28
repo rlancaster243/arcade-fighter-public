@@ -368,6 +368,17 @@ fn strike_strength(move_json: &MoveJSON) -> Result<StrikeStrength, FighterLoadEr
     })
 }
 
+/// Offline authoring operation for baking a move's `velocities` root-travel curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootTravelOp {
+    /// Replaces the current authored velocity `[vx, vy]` (raw Q8 per tick).
+    Set([i64; 2]),
+    /// Adds `[dvx, dvy]` to the current authored velocity for this and subsequent ticks.
+    Add([i64; 2]),
+    /// Adds a one-tick local displacement `[ox, oy]` without changing the authored velocity.
+    Offset([i64; 2]),
+}
+
 pub struct FighterValidator;
 
 impl FighterValidator {
@@ -707,6 +718,108 @@ impl FighterValidator {
         }))
     }
 
+    /// Offline authoring baker that turns per-tick root-travel ops into `FrameVelocity` samples.
+    pub fn bake_root_travel(
+        fighter_id: &str,
+        move_id: &str,
+        length: usize,
+        ops: &[Vec<RootTravelOp>],
+    ) -> Result<Vec<FrameVelocity>, String> {
+        const MIN_BAKED_RAW: i64 = -32_768;
+        const MAX_BAKED_RAW: i64 = 32_768;
+
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !(1..=600).contains(&length) {
+            return Err(format!(
+                "{fighter_id}: move {move_id}: velocities[0]: length must be in 1..=600 (got {length})"
+            ));
+        }
+        if ops.len() != length {
+            return Err(format!(
+                "{fighter_id}: move {move_id}: velocities[0]: op count {} does not match move length {length}",
+                ops.len()
+            ));
+        }
+
+        let mut vel_x: i64 = 0;
+        let mut vel_y: i64 = 0;
+        let mut prev_target_x: i64 = 0;
+        let mut prev_target_y: i64 = 0;
+        let mut baked = Vec::with_capacity(length);
+
+        for (idx, tick_ops) in ops.iter().enumerate() {
+            let mut offset_x: i64 = 0;
+            let mut offset_y: i64 = 0;
+            for &op in tick_ops {
+                match op {
+                    RootTravelOp::Set([x, y]) => {
+                        vel_x = x;
+                        vel_y = y;
+                    }
+                    RootTravelOp::Add([dx, dy]) => {
+                        vel_x = vel_x.checked_add(dx).ok_or_else(|| {
+                            format!("{fighter_id}: move {move_id}: velocities[{idx}].x velocity add overflow")
+                        })?;
+                        vel_y = vel_y.checked_add(dy).ok_or_else(|| {
+                            format!("{fighter_id}: move {move_id}: velocities[{idx}].y velocity add overflow")
+                        })?;
+                    }
+                    RootTravelOp::Offset([ox, oy]) => {
+                        offset_x = offset_x.checked_add(ox).ok_or_else(|| {
+                            format!("{fighter_id}: move {move_id}: velocities[{idx}].x offset add overflow")
+                        })?;
+                        offset_y = offset_y.checked_add(oy).ok_or_else(|| {
+                            format!("{fighter_id}: move {move_id}: velocities[{idx}].y offset add overflow")
+                        })?;
+                    }
+                }
+            }
+
+            let step_x = vel_x.checked_add(offset_x).ok_or_else(|| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].x step overflow")
+            })?;
+            let step_y = vel_y.checked_add(offset_y).ok_or_else(|| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].y step overflow")
+            })?;
+            let target_x = prev_target_x.checked_add(step_x).ok_or_else(|| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].x cumulative target overflow")
+            })?;
+            let target_y = prev_target_y.checked_add(step_y).ok_or_else(|| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].y cumulative target overflow")
+            })?;
+            let sample_x = target_x.checked_sub(prev_target_x).ok_or_else(|| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].x difference overflow")
+            })?;
+            let sample_y = target_y.checked_sub(prev_target_y).ok_or_else(|| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].y difference overflow")
+            })?;
+            prev_target_x = target_x;
+            prev_target_y = target_y;
+
+            if !(MIN_BAKED_RAW..=MAX_BAKED_RAW).contains(&sample_x) {
+                return Err(format!(
+                    "{fighter_id}: move {move_id}: velocities[{idx}].x out of range {MIN_BAKED_RAW}..={MAX_BAKED_RAW} (got {sample_x})"
+                ));
+            }
+            if !(MIN_BAKED_RAW..=MAX_BAKED_RAW).contains(&sample_y) {
+                return Err(format!(
+                    "{fighter_id}: move {move_id}: velocities[{idx}].y out of range {MIN_BAKED_RAW}..={MAX_BAKED_RAW} (got {sample_y})"
+                ));
+            }
+            let x = i32::try_from(sample_x).map_err(|_| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].x overflows i32 (got {sample_x})")
+            })?;
+            let y = i32::try_from(sample_y).map_err(|_| {
+                format!("{fighter_id}: move {move_id}: velocities[{idx}].y overflows i32 (got {sample_y})")
+            })?;
+            baked.push(FrameVelocity { x, y });
+        }
+
+        Ok(baked)
+    }
+
     fn validate_velocities(move_json: &MoveJSON) -> Result<Vec<FrameVelocity>, FighterLoadError> {
         let Some(samples) = &move_json.velocities else {
             return Ok(Vec::new());
@@ -714,8 +827,11 @@ impl FighterValidator {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
-        let total = move_json.startup + move_json.active + move_json.recovery;
-        if samples.len() as i32 != total {
+        let total = i64::from(move_json.startup)
+            + i64::from(move_json.active)
+            + i64::from(move_json.recovery);
+        let sample_count = i64::try_from(samples.len()).unwrap_or(i64::MAX);
+        if total < 0 || sample_count != total {
             return Err(FighterLoadError::VelocityFrameCount(move_json.id.clone()));
         }
         Ok(samples

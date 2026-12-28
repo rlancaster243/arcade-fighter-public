@@ -771,6 +771,7 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
             }
             assert!(cancelled, "{id} facing right={facing_right}: no cancel");
         }
+        wp5_measure_shipped_rig_travel(&mut stage, id, &def, height);
         fighters += 1;
     }
     println!("fighters checked: {fighters}, moves checked: {moves}, clips resolved: {clips}, stance-foot unverified: {unverified}");
@@ -781,6 +782,7 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
 
 #[test]
 fn backdash_stride_and_hop_end_at_the_last_moving_sample_from_real_builder_output() {
+    wp5_check_backdash_valid_fallback_and_pinned(None);
     use fight_core::{Direction, Fixed, GameSnapshot, InputFrame, Simulation};
 
     let setup = || {
@@ -946,6 +948,9 @@ fn jump_apex_pose_uses_launch_speed_and_keeps_the_legacy_default() {
 /// Backdash endpoint for non-legacy lengths, from real builder output in open space.
 #[test]
 fn custom_length_backdash_stride_and_hop_end_at_the_last_moving_sample() {
+    for len in [14usize, 18, 32] {
+        wp5_check_backdash_valid_fallback_and_pinned(Some(len));
+    }
     use fight_core::{Direction, Fixed, GameSnapshot, InputFrame, Simulation};
 
     for len in [14usize, 18, 32] {
@@ -1086,4 +1091,548 @@ fn wp4_launch_wall_hold_impact_and_falling_speed_preserve_legacy() {
     };
     let expected_air = 0.55 - 0.07 * (1792.0 / LAUNCH_SPEED);
     assert!((fraction("jump", &air) - expected_air).abs() < 1e-6);
+}
+
+fn wp5_check_backdash_valid_fallback_and_pinned(custom: Option<usize>) {
+    use fight_core::{Direction, FighterConstants, Fixed, InputFrame};
+    for dir in [1_i32, -1] {
+        // 0 = valid open space, 1 = fallback after a skipped tick, 2 = pinned by a wall.
+        for mode in 0..3 {
+            let root = ContentPaths::repo_root();
+            let mut def = MatchSimulationFactory::load_fighter("kestrel", &root);
+            if let Some(len) = custom {
+                let mut curve = vec![50; len];
+                curve[1] = 100;
+                curve[len - 5] = 10;
+                for sample in &mut curve[len - 4..] {
+                    *sample = 0;
+                }
+                def.movement.dash_back_pct = curve;
+            }
+            let id = def.id.clone();
+            let (mut sim, _) =
+                MatchSimulationFactory::make(&id, &def, &id, &def, "stage1", &root).unwrap();
+            let mut snap = MatchSimulationFactory::match_snapshot(
+                1, &def, &def, vec![id.clone(), id.clone()],
+            );
+            let (left, right) = fight_core::StageBoundsLoader::play_bounds("stage1", &root).unwrap();
+            let x = if mode == 2 {
+                if dir > 0 { left + 28 } else { right - 28 }
+            } else {
+                0
+            };
+            snap.fighters[0].position.x = Fixed::from_pixels(x);
+            snap.fighters[1].position.x = Fixed::from_pixels(x + dir * 100);
+            snap.fighters[0].facing_right = dir > 0;
+            snap.fighters[1].facing_right = dir < 0;
+            let mut builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+                app_logic::FighterDefinitionMap::keyed_by_roster_pick(&id, &def, &id, &def),
+            );
+            builder.build(&snap, "stage1", 1. / 60.);
+            snap.fighters[0].buffered_move_id = FighterConstants::BUILTIN_DASH_BACK_COMMAND.into();
+            snap.fighters[0].buffer_ticks = 2;
+            let n = fight_core::GroundMotion::dash_ticks(fight_core::FighterStateKind::DashBack, &def);
+            let l = n - 5;
+            let mut previous: Option<(MotionRenderState, i32, f32)> = None;
+            for tick in 0..n {
+                sim.step(
+                    &[InputFrame::new(Direction::Neutral, 0), InputFrame::new(Direction::Neutral, 0)],
+                    &mut snap,
+                );
+                if mode == 1 && tick == 0 {
+                    continue;
+                }
+                let r = builder.build(&snap, "stage1", 1. / 60.);
+                let f = &r.fighters[0];
+                let m = f.motion;
+                let case = format!("dir {dir}, mode {mode}, n {n}, tick {tick}");
+                assert_eq!(m.phase, MotionPhase::DashBack, "{case}");
+                assert_eq!(m.tick, tick, "{case}");
+                assert_eq!(m.travel_valid, mode != 1, "{case}");
+                let fr = fraction("walk", &m);
+                if mode == 1 {
+                    let legacy = MotionRenderState { travel_valid: false, ..m };
+                    let p = if tick >= l { 1. } else { tick as f32 / l as f32 };
+                    let expected = if p >= 1. { 0.11 } else { lerp(0.37, 0.11, ease_out(p)) };
+                    assert!(close(fraction("walk", &legacy), expected), "{case}");
+                }
+                if tick < l {
+                    assert!(hop(&m) > 0. || tick == 0, "{case}");
+                } else {
+                    assert_eq!(hop(&m), 0., "{case}");
+                }
+                if mode != 2 && tick >= l {
+                    assert_eq!(fr, 0.11, "{case}");
+                }
+                if let Some((pm, px, pf)) = previous {
+                    if px == f.sim_x_raw && mode != 1 {
+                        assert_eq!(m.travel_raw, pm.travel_raw, "{case}");
+                        assert_eq!(fr, pf, "{case}: stationary stride must hold");
+                    }
+                }
+                previous = Some((m, f.sim_x_raw, fr));
+            }
+            if mode == 2 {
+                let (m, _, fr) = previous.unwrap();
+                assert!(m.travel_raw > 0 && m.travel_raw < m.travel_target_raw);
+                assert!(fr > 0.11 && fr < 0.37, "pinned stride holds partial progress: {fr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wp5_travel_late_bundle_binding_uses_accumulated_travel() {
+    let mut app = App::new();
+    let manifest = MeshyManifest::from_json_str(MANIFEST).unwrap();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationPlugin, TransformPlugin))
+        .init_asset::<Gltf>()
+        .init_asset::<AnimationGraph>()
+        .insert_resource(MeshyManifestResource(manifest))
+        .insert_resource(LatestRenderSnapshot(None))
+        .add_systems(
+            PostUpdate,
+            (fighter::bind, motion::advance, fighter::sample).chain(),
+        );
+
+    let clip = |app: &mut App| {
+        let mut clip = AnimationClip::default();
+        clip.add_curve_to_target(
+            AnimationTargetId::from_name(&Name::new("bone")),
+            AnimatableCurve::new(
+                animated_field!(Transform::translation),
+                UnevenSampleAutoCurve::new([(0., Vec3::ZERO), (2., Vec3::X)]).unwrap(),
+            ),
+        );
+        app.world_mut().resource_mut::<Assets<AnimationClip>>().add(clip)
+    };
+    let idle = clip(&mut app);
+    let walk = clip(&mut app);
+    let gltf = |name: &str, h: Handle<AnimationClip>| Gltf {
+        scenes: vec![],
+        named_scenes: default(),
+        meshes: vec![],
+        named_meshes: default(),
+        materials: vec![],
+        named_materials: default(),
+        nodes: vec![],
+        named_nodes: default(),
+        skins: vec![],
+        named_skins: default(),
+        default_scene: None,
+        animations: vec![h.clone()],
+        named_animations: [(name.into(), h)].into_iter().collect(),
+        source: None,
+    };
+    let first = app.world_mut().resource_mut::<Assets<Gltf>>().add(gltf("idle", idle));
+    let late = app.world_mut().resource_mut::<Assets<Gltf>>().reserve_handle();
+
+    let root = ContentPaths::repo_root();
+    let def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let (mut sim, _) =
+        MatchSimulationFactory::make("kestrel", &def, "kestrel", &def, "stage1", &root).unwrap();
+    let mut snap = MatchSimulationFactory::match_snapshot(
+        1, &def, &def, vec!["kestrel".into(), "kestrel".into()],
+    );
+    let mut builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+        app_logic::FighterDefinitionMap::keyed_by_roster_pick("kestrel", &def, "kestrel", &def),
+    );
+    builder.build(&snap, "stage1", 1. / 60.);
+
+    let mut rig = fighter::Fighter::for_test(0);
+    rig.id = "kestrel".into();
+    let entity = app
+        .world_mut()
+        .spawn((
+            rig,
+            Transform::default(),
+            fighter::Bundles(vec![("first.glb".into(), first), ("late.glb".into(), late.clone())]),
+        ))
+        .id();
+    let player = app
+        .world_mut()
+        .spawn((AnimationPlayer::default(), ChildOf(entity)))
+        .id();
+
+    let mut last = None;
+    for _ in 0..5 {
+        sim.step(
+            &[
+                fight_core::InputFrame::new(fight_core::Direction::Right, 0),
+                fight_core::InputFrame::new(fight_core::Direction::Neutral, 0),
+            ],
+            &mut snap,
+        );
+        let r = builder.build(&snap, "stage1", 1. / 60.);
+        app.world_mut().resource_mut::<LatestRenderSnapshot>().0 = Some(r.clone());
+        app.update();
+        last = Some(r);
+    }
+    let r = last.unwrap();
+    assert!(r.fighters[0].motion.travel_valid);
+    assert!(r.fighters[0].motion.travel_raw > 0);
+    assert_eq!(
+        app.world().get::<fighter::Playback>(player).unwrap().clips.len(),
+        1,
+        "only the first bundle is bound initially"
+    );
+
+    app.world_mut()
+        .resource_mut::<Assets<Gltf>>()
+        .insert(late.id(), gltf("walk", walk.clone()))
+        .unwrap();
+    app.update();
+    let world = app.world();
+    let playback = world.get::<fighter::Playback>(player).unwrap();
+    assert_eq!(playback.clips.len(), 2);
+    assert!(world.get::<fighter::Bundles>(entity).is_none());
+    let p = world.get::<AnimationPlayer>(player).unwrap();
+    let (node, active) = p.playing_animations().next().unwrap();
+    let bound = playback.clips.iter().find(|c| c.node == *node).unwrap();
+    assert_eq!(bound.name, "walk");
+    let expected = calibrated_clip_fraction(
+        "kestrel",
+        "walk",
+        &r.fighters[0].motion,
+        r.fighters[0].motion.tick as f32,
+    )
+    .unwrap();
+    assert!(close(active.seek_time() / 2., expected));
+    assert!(active.is_paused());
+}
+
+#[test]
+fn wp5_travel_lunge_blends_startup_and_contacts_on_first_active_tick() {
+    let target = 1000;
+    for tick in 0..6 {
+        let m = MotionRenderState {
+            tick,
+            travel_raw: 1000,
+            travel_target_raw: target,
+            travel_valid: true,
+            ..strike(6, 3, 6)
+        };
+        let expected = (0.5 * (tick as f32 / 6.).powi(2) + 0.5).min(0.95);
+        let k = strike_keys("box_01", false);
+        assert!(close(fraction("box_01", &m), lerp(k.windup, k.contact, expected)));
+        assert!(fraction("box_01", &m) < k.contact);
+        assert!(close(strike_extension(&m).unwrap(), expected));
+
+        // Unsupported clips, zero targets and invalid travel keep legacy timing.
+        let legacy = MotionRenderState { travel_valid: false, ..m };
+        let zero = MotionRenderState { travel_target_raw: 0, ..m };
+        assert_eq!(fraction("box_01", &zero), fraction("box_01", &legacy));
+        let u = strike_keys("unknown_clip", false);
+        assert!(close(fraction("unknown_clip", &m), lerp(u.windup, u.contact, snap(&m))));
+        let t = strike_keys("Over_Shoulder_Throw", false);
+        assert!(close(
+            fraction("Over_Shoulder_Throw", &m),
+            lerp(t.windup, t.contact, snap(&m))
+        ));
+    }
+    for clip in TRIPO_STRIKES {
+        for tick in 6..15 {
+            let m = MotionRenderState {
+                tick,
+                travel_raw: 100,
+                travel_target_raw: target,
+                travel_valid: true,
+                ..strike(6, 3, 6)
+            };
+            let legacy = MotionRenderState { travel_valid: false, ..m };
+            assert_eq!(fraction(clip, &m), fraction(clip, &legacy));
+            if tick == 6 {
+                assert_eq!(fraction(clip, &m), strike_keys(clip, false).contact);
+            }
+        }
+    }
+}
+
+#[test]
+fn wp5_travel_walking_uses_accumulated_distance_and_reverses() {
+    for phase in [MotionPhase::WalkForward, MotionPhase::WalkBack] {
+        let m = MotionRenderState {
+            walk_speed: 4000,
+            travel_raw: 36864 + 9216,
+            travel_target_raw: 36864,
+            travel_valid: true,
+            ..at(phase, 3, 0)
+        };
+        let expected = if phase == MotionPhase::WalkBack { 0.75 } else { 0.25 };
+        assert!(close(fraction("walk", &m), expected));
+        let later = MotionRenderState { tick: 30, ..m };
+        assert_eq!(fraction("walk", &later), fraction("walk", &m));
+        for id in SHIPPED_FIGHTER_IDS {
+            let stride = walk_stride_raw(id);
+            let m = MotionRenderState { travel_raw: (stride / 2) as i32, ..m };
+            let f = calibrated_clip_fraction(id, "walk", &m, 3.).unwrap();
+            assert!((f - 0.5).abs() < 1e-3, "{id}: {f}");
+        }
+    }
+}
+
+#[test]
+fn wp5_travel_contact_never_occurs_during_a_fade() {
+    for facing_right in [true, false] {
+        let mut rig = Rig::new();
+        {
+            let mut latest = rig.app.world_mut().resource_mut::<LatestRenderSnapshot>();
+            latest.0.as_mut().unwrap().fighters[0].facing_right = facing_right;
+        }
+        rig.show("idle_0", 0, MotionRenderState { serial: 1, ..at(MotionPhase::Neutral, 0, 0) });
+        let jab = |tick: i32| MotionRenderState {
+            tick,
+            serial: 2,
+            travel_raw: tick * 200,
+            travel_target_raw: 1200,
+            travel_valid: true,
+            ..strike(6, 3, 6)
+        };
+        rig.show("attack_light_punch", 0, jab(0));
+        let fade = |rig: &mut Rig| {
+            let world = rig.app.world_mut();
+            world.query::<&Motion>().iter(world).next().unwrap().weight()
+        };
+        assert!(fade(&mut rig) < 1., "startup begins with a fade");
+        assert!(strike_extension(&jab(0)).unwrap() < 1.);
+
+        // A seek straight to contact must cut any remaining fade.
+        let shown = rig.show("attack_light_punch", 0, jab(6));
+        assert_eq!(fade(&mut rig), 1.);
+        assert!(close(shown, strike_keys("box_01", false).contact), "shown {shown}");
+        let held = rig.show("attack_light_punch", 3, jab(6));
+        assert!(close(held, shown));
+
+        // A cancel that starts directly on an active frame also cuts.
+        let cancel = MotionRenderState { serial: 3, ..jab(6) };
+        let shown = rig.show("attack_light_punch", 0, cancel);
+        assert_eq!(fade(&mut rig), 1.);
+        assert!(close(shown, strike_keys("box_01", false).contact));
+    }
+}
+
+struct Wp5Sample {
+    left: Vec3,
+    right: Vec3,
+    eligible: bool,
+}
+
+/// Measures supporting-foot world X on an already loaded shipped rig, driven by the real simulation.
+fn wp5_measure_shipped_rig_travel(
+    stage: &mut Stage,
+    id: &str,
+    def: &fight_core::FighterDef,
+    height: f32,
+) {
+    use fight_core::{Direction, FighterStateMachine, Fixed, GroundMotion, InputFrame, StateHash};
+    let root = ContentPaths::repo_root();
+    let mut scenarios: Vec<String> =
+        ["walk_forward", "walk_back", "dash_forward", "dash_back"].map(String::from).to_vec();
+    scenarios.extend(def.moves.iter().map(|m| m.id.clone()));
+    let mut measured = 0;
+    let mut clock = 100_000;
+    for facing_right in [true, false] {
+        let dir = if facing_right { 1 } else { -1 };
+        let forward = if facing_right { Direction::Right } else { Direction::Left };
+        let back = if facing_right { Direction::Left } else { Direction::Right };
+        for scenario in &scenarios {
+            let walking = scenario.starts_with("walk_");
+            // Measure walking in both directions; other motions are sampled facing right.
+            if !facing_right && !walking {
+                continue;
+            }
+            let make = || MatchSimulationFactory::make(id, def, id, def, "stage1", &root).unwrap().0;
+            let mut sim = make();
+            let mut headless_sim = make();
+            let mut live = MatchSimulationFactory::match_snapshot(
+                1,
+                def,
+                def,
+                vec![id.into(), id.into()],
+            );
+            let (p1, p2) = match scenario.as_str() {
+                "walk_back" | "dash_back" => (60, 140),
+                "walk_forward" | "dash_forward" => (-150, 165),
+                _ => (-100, 165),
+            };
+            live.fighters[0].position.x = Fixed::from_pixels(dir * p1);
+            live.fighters[1].position.x = Fixed::from_pixels(dir * p2);
+            live.fighters[0].facing_right = facing_right;
+            live.fighters[1].facing_right = !facing_right;
+            clock += 1000;
+            live.tick = clock;
+            stage.builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+                app_logic::FighterDefinitionMap::keyed_by_roster_pick(id, def, id, def),
+            );
+            for settle in 0..8 {
+                if settle > 0 {
+                    live.tick += 1;
+                }
+                stage.show(&live);
+            }
+            let move_def = def.moves.iter().find(|m| &m.id == scenario);
+            if let Some(m) = move_def {
+                FighterStateMachine::begin_attack(&mut live.fighters[0], m);
+            }
+            let mut headless = live.clone();
+
+            let limit = if walking {
+                160
+            } else if let Some(m) = move_def {
+                fight_core::MovePhaseMath::total_frames(m)
+            } else {
+                40
+            };
+            let mut samples: Vec<Wp5Sample> = Vec::new();
+            let mut seen = false;
+            let mut valid = false;
+            let mut clip = String::new();
+            for i in 0..limit {
+                let stick = match scenario.as_str() {
+                    "walk_forward" => forward,
+                    "walk_back" => back,
+                    "dash_forward" if i == 0 || i == 2 => forward,
+                    "dash_back" if i == 0 || i == 2 => back,
+                    _ => Direction::Neutral,
+                };
+                // The opponent follows a retreating fighter so the camera does not stop the walk.
+                let opponent = if scenario == "walk_back" { back } else { Direction::Neutral };
+                let inputs = [InputFrame::new(stick, 0), InputFrame::new(opponent, 0)];
+                sim.step(&inputs, &mut live);
+                headless_sim.step(&inputs, &mut headless);
+                let r = stage.show(&live).clone();
+                let f = &r.fighters[0];
+                let m = f.motion;
+                assert_eq!(
+                    StateHash::canonical_bytes(&live),
+                    StateHash::canonical_bytes(&headless),
+                    "{id} {scenario}: rendering changed core state"
+                );
+                assert_eq!((f.scene_x, f.scene_y), app_logic::WorldToScene::point(live.fighters[0].position.x.raw, live.fighters[0].position.y.raw));
+                {
+                    let world = stage.app.world_mut();
+                    let t = world
+                        .query::<(&fighter::Fighter, &Transform)>()
+                        .iter(world)
+                        .find(|(rig, _)| rig.slot == 0)
+                        .unwrap()
+                        .1
+                        .translation;
+                    assert!((t.x - live.fighters[0].position.x.raw as f32 / (256. * 48.)).abs() < 1e-5);
+                }
+                let expected = match scenario.as_str() {
+                    "walk_forward" => MotionPhase::WalkForward,
+                    "walk_back" => MotionPhase::WalkBack,
+                    "dash_forward" => MotionPhase::DashForward,
+                    "dash_back" => MotionPhase::DashBack,
+                    _ => m.phase,
+                };
+                let active = if let Some(mv) = move_def {
+                    live.fighters[0].active_move_id == mv.id
+                } else {
+                    m.phase == expected
+                };
+                if !active {
+                    if seen {
+                        break;
+                    }
+                    continue;
+                }
+                seen = true;
+                valid |= m.travel_valid;
+                let manifest = &stage.app.world().resource::<MeshyManifestResource>().0;
+                if let Some(mapping) = manifest.resolve_clip(id, &f.pose_key, &f.pose_fallbacks) {
+                    clip = mapping.clip_name.clone();
+                }
+                let world = stage.app.world_mut();
+                let weight = world
+                    .query::<(&fighter::Playback, &Motion)>()
+                    .iter(world)
+                    .find(|(p, _)| p.slot == 0)
+                    .map(|(_, motion)| motion.weight())
+                    .unwrap();
+                if m.phase == MotionPhase::Strike && m.tick >= m.startup {
+                    assert_eq!(weight, 1., "{id} {scenario}: contact during fade");
+                }
+                let joints = stage.joints();
+                let teleport = move_def.is_some_and(|mv| GroundMotion::is_teleport_sample(mv, m.tick));
+                let intentional_slide = matches!(m.phase, MotionPhase::DashForward | MotionPhase::DashBack);
+                // Measure every planted interval of the move, from startup through recovery.
+                let eligible = !teleport
+                    && !intentional_slide
+                    && weight >= 1.
+                    && live.fighters[0].position.y.raw == 0
+                    && !live.fighters[0].launch_active
+                    && !m.phase.is_struck();
+                samples.push(Wp5Sample {
+                    left: joints["LeftFoot"],
+                    right: joints["RightFoot"],
+                    eligible,
+                });
+                let x = live.fighters[0].position.x.raw.abs();
+                let gap = (live.fighters[1].position.x.raw - live.fighters[0].position.x.raw).abs();
+                if walking && (x > 150 * 256 || gap < 60 * 256) {
+                    break;
+                }
+            }
+            assert!(seen, "{id} {scenario}: motion never started");
+
+            let side = if facing_right { "right" } else { "left" };
+            let support = |s: &Wp5Sample| -> Option<usize> {
+                if !s.eligible {
+                    return None;
+                }
+                let (idx, foot) = if s.left.y <= s.right.y { (0, s.left) } else { (1, s.right) };
+                (foot.y.abs() <= height * 0.2).then_some(idx)
+            };
+            let foot = |s: &Wp5Sample, idx: usize| if idx == 0 { s.left } else { s.right };
+            let mut intervals = 0;
+            let mut worst = 0f32;
+            let mut over = 0;
+            let mut start = 0;
+            while start < samples.len() {
+                let Some(idx) = support(&samples[start]) else {
+                    start += 1;
+                    continue;
+                };
+                let base_y = foot(&samples[start], idx).y;
+                let mut end = start + 1;
+                while end < samples.len()
+                    && support(&samples[end]) == Some(idx)
+                    && (foot(&samples[end], idx).y - base_y).abs() <= height * 0.025
+                {
+                    end += 1;
+                }
+                if end - start >= 2 {
+                    let xs: Vec<f32> = samples[start..end].iter().map(|s| foot(s, idx).x).collect();
+                    let px = (xs.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                        - xs.iter().copied().fold(f32::INFINITY, f32::min))
+                        * 48.;
+                    assert!(px.is_finite());
+                    intervals += 1;
+                    worst = worst.max(px);
+                    if px > 2. {
+                        over += 1;
+                    }
+                }
+                start = end;
+            }
+            let status = if intervals == 0 {
+                "unverified"
+            } else if over > 0 {
+                "exception"
+            } else {
+                "ok"
+            };
+            println!(
+                "WP5-FEET {id} {scenario} {clip} facing={side} travel_valid={valid} intervals={intervals} over_2px={over} max_px={worst:.3} status={status}"
+            );
+            if walking {
+                assert!(valid, "{id} {scenario}: walking travel invalid");
+                assert!(intervals > 0, "{id} {scenario}: no planted walking interval");
+            }
+            measured += intervals;
+        }
+    }
+    assert!(measured > 0, "{id}: no real-rig foot measurements");
 }

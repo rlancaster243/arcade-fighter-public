@@ -232,6 +232,96 @@ impl GroundMotion {
         speed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
+    /// Facing-relative exact dash velocity samples for ticks `0..dash_ticks`.
+    pub fn dash_samples(kind: FighterStateKind, def: &FighterDef) -> Vec<i32> {
+        let ticks = Self::dash_ticks(kind, def);
+        (0..ticks).map(|tick| Self::dash_speed(kind, tick, def)).collect()
+    }
+
+    /// Sum of absolute facing-relative dash samples in raw Q8 units.
+    pub fn dash_travel_target(kind: FighterStateKind, def: &FighterDef) -> i64 {
+        Self::dash_samples(kind, def)
+            .into_iter()
+            .map(|sample| i64::from(sample).abs())
+            .sum()
+    }
+
+    /// This tick's pushback slide step for `fighter`, using either its configured profile or legacy easing.
+    pub fn slide_step_for(fighter: &FighterState) -> i32 {
+        if fighter.slide_ticks_left > 0 {
+            Self::configured_slide_step(
+                fighter.pushback_remaining,
+                fighter.slide_total_ticks,
+                fighter.slide_ticks_left,
+                fighter.slide_keep_q8,
+            )
+        } else {
+            Self::slide_step(fighter.pushback_remaining)
+        }
+    }
+
+    /// Credited root travel along intended world X velocity `v`, discounting slide `s` and clipping `dx`.
+    pub fn travel_credit(v: i64, s: i64, dx: i64) -> i64 {
+        if v == 0 {
+            return 0;
+        }
+        let d = v.signum();
+        let intended = v.saturating_abs();
+        let along_dx = d.saturating_mul(dx);
+        let without_slide = d.saturating_mul(dx.saturating_sub(s));
+        intended.min(along_dx).min(without_slide).max(0)
+    }
+
+    /// True when `tick` is an isolated large X jump (`|x| > 8192` raw with zero-X neighbors).
+    pub fn is_teleport_sample(move_def: &MoveDef, tick: i32) -> bool {
+        let Some(idx) = usize::try_from(tick).ok() else {
+            return false;
+        };
+        let Some(sample) = move_def.velocities.get(idx) else {
+            return false;
+        };
+        if i64::from(sample.x).abs() <= 8192 {
+            return false;
+        }
+        let prev_zero = idx == 0 || move_def.velocities[idx - 1].x == 0;
+        let next_zero = move_def
+            .velocities
+            .get(idx + 1)
+            .map_or(true, |next| next.x == 0);
+        prev_zero && next_zero
+    }
+
+    /// Cumulative absolute authored X over `0..=startup` for a supported unidirectional grounded lunge.
+    pub fn lunge_travel_target(move_def: &MoveDef) -> Option<i64> {
+        if move_def.input_kind == MoveInputKind::ThrowMove
+            || move_def.guard_level == GuardLevel::ThrowAttack
+            || move_def.startup < 0
+        {
+            return None;
+        }
+        let mut sign: i64 = 0;
+        let mut target: i64 = 0;
+        for tick in 0..=move_def.startup {
+            let idx = tick as usize;
+            let Some(sample) = move_def.velocities.get(idx) else {
+                continue;
+            };
+            if sample.y != 0 || Self::is_teleport_sample(move_def, tick) {
+                return None;
+            }
+            let x = i64::from(sample.x);
+            if x != 0 {
+                let cur_sign = x.signum();
+                if sign != 0 && sign != cur_sign {
+                    return None;
+                }
+                sign = cur_sign;
+                target = target.checked_add(x.abs())?;
+            }
+        }
+        if target == 0 { None } else { Some(target) }
+    }
+
     fn jump_speed(command: &str, def: &FighterDef) -> i32 {
         match command {
             FighterConstants::BUILTIN_JUMP_FORWARD_COMMAND => def.movement.jump_forward_x,
@@ -584,13 +674,8 @@ impl FighterStateMachine {
     const MAX_LAUNCH_VY_RAW: i64 = 4096;
 
     fn consume_pushback_slide(fighter: &mut FighterState) -> i32 {
+        let step = GroundMotion::slide_step_for(fighter);
         if fighter.slide_ticks_left > 0 {
-            let step = GroundMotion::configured_slide_step(
-                fighter.pushback_remaining,
-                fighter.slide_total_ticks,
-                fighter.slide_ticks_left,
-                fighter.slide_keep_q8,
-            );
             fighter.pushback_remaining -= step;
             fighter.slide_ticks_left -= 1;
             if fighter.pushback_remaining == 0 || fighter.slide_ticks_left <= 0 {
@@ -598,7 +683,6 @@ impl FighterStateMachine {
             }
             step
         } else {
-            let step = GroundMotion::slide_step(fighter.pushback_remaining);
             fighter.pushback_remaining -= step;
             step
         }

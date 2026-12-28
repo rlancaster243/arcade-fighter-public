@@ -932,3 +932,32 @@ fn hit_flash_keeps_fighter_textures_readable() {
     fighter::apply_hit_flash(&mut m, authored, None, 0.);
     assert_eq!(m.emissive, authored);
 }
+
+#[test]
+fn wp5_travel_subpixel_placement_on_both_sides_of_zero() {
+    let manifest = MeshyManifest::placeholder_default();
+    let entry = manifest.fighter("kestrel").unwrap();
+    for facing_right in [true, false] {
+        for raw in [-257, -128, -1, 0, 1, 128, 257] {
+            let mut f = snapshot().fighters[0].clone();
+            f.facing_right = facing_right;
+            set_fighter_raw(&mut f, raw, -raw);
+            let (scene_x, scene_y) = app_logic::WorldToScene::point(raw, -raw);
+            assert_eq!((f.scene_x, f.scene_y), (scene_x, scene_y));
+            let t = fighter::placement(&f, None);
+            let expected = Vec3::new(raw as f32 / (256. * 48.), raw as f32 / (256. * 48.), 0.);
+            assert!((t.translation - expected).length() < 1e-7, "raw {raw}: {:?}", t.translation);
+            assert!((t.translation - arena::world_raw(raw, -raw)).length() < 1e-7);
+            let with_entry = fighter::placement(&f, Some(entry));
+            assert!(
+                (with_entry.translation - (expected + Vec3::Y * entry.feet_offset_y)).length()
+                    < 1e-7
+            );
+            assert_eq!(with_entry.scale, Vec3::splat(entry.scale));
+            assert_eq!(
+                with_entry.rotation,
+                Quat::from_rotation_y(assets_meshy::facing_yaw_rad(entry, facing_right))
+            );
+        }
+    }
+}

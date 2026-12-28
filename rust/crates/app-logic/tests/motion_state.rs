@@ -668,3 +668,335 @@ fn wp4_launch_presentation_wall_hold_mirror_serials_and_frozen_poses() {
     }
     assert!(relaunch_serial.is_some(), "expected relaunch to bump reaction serial");
 }
+
+#[cfg(test)]
+mod wp5_travel_tests {
+    use super::*;
+    use fight_core::{
+        BoxMath, FighterStateKind as Kind, FighterStateMachine, FrameVelocity, SlideProfile,
+        StageBoundsLoader,
+    };
+
+    struct Trace {
+        sim: Simulation,
+        snap: GameSnapshot,
+        builder: RenderSnapshotBuilder,
+        def: FighterDef,
+        dir: i32,
+    }
+
+    impl Trace {
+        fn new(dir: i32, gap: i32) -> Self {
+            let def = MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+            Self::with_def(def, dir, gap)
+        }
+
+        fn with_def(def: FighterDef, dir: i32, gap: i32) -> Self {
+            let root = ContentPaths::repo_root();
+            let (sim, _) =
+                MatchSimulationFactory::make("kestrel", &def, "kestrel", &def, "stage1", &root)
+                    .unwrap();
+            let mut snap = MatchSimulationFactory::match_snapshot(
+                1,
+                &def,
+                &def,
+                vec!["kestrel".into(), "kestrel".into()],
+            );
+            snap.fighters[0].position.x = Fixed::from_pixels(-dir * gap / 2);
+            snap.fighters[1].position.x = Fixed::from_pixels(dir * (gap - gap / 2));
+            snap.fighters[0].facing_right = dir > 0;
+            snap.fighters[1].facing_right = dir < 0;
+            let mut builder = RenderSnapshotBuilder::new()
+                .with_definitions(BTreeMap::from([("kestrel".to_string(), def.clone())]));
+            builder.build(&snap, "stage1", 1.0 / 60.0);
+            Self { sim, snap, builder, def, dir }
+        }
+
+        fn step(&mut self, forward: i32, buttons: u8) -> MotionRenderState {
+            let world = forward * self.dir;
+            let stick = if world > 0 {
+                Direction::Right
+            } else if world < 0 {
+                Direction::Left
+            } else {
+                Direction::Neutral
+            };
+            self.sim.step(
+                &[InputFrame::new(stick, buttons), InputFrame::new(Direction::Neutral, 0)],
+                &mut self.snap,
+            );
+            let a = self.builder.build(&self.snap, "stage1", 1.0 / 60.0);
+            let b = self.builder.build(&self.snap, "stage1", 1.0 / 60.0);
+            assert_eq!(a.fighters[0].motion, b.fighters[0].motion, "duplicate build");
+            a.fighters[0].motion
+        }
+    }
+    #[test]
+    fn wp5_travel_walk_acceleration_reverse_and_slide_only() {
+        for dir in [1, -1] {
+            let mut t = Trace::new(dir, 200);
+            let mut total = 0;
+            let mut serial = None;
+            for _ in 0..6 {
+                let before = t.snap.fighters[0].position.x.raw;
+                let m = t.step(1, 0);
+                let dx = t.snap.fighters[0].position.x.raw - before;
+                assert_eq!(m.phase, MotionPhase::WalkForward);
+                assert!(m.travel_valid);
+                total += (dx * dir).max(0);
+                assert_eq!(m.travel_raw, total);
+                serial = Some(m.serial);
+            }
+            assert!(total > 0);
+
+            let before = t.snap.fighters[0].position.x.raw;
+            let mut m = t.step(-1, 0);
+            assert_eq!(m.phase, MotionPhase::WalkBack);
+            assert_ne!(Some(m.serial), serial);
+            let dx = t.snap.fighters[0].position.x.raw - before;
+            assert_eq!(m.travel_raw, (-dx * dir).max(0));
+            for _ in 0..4 {
+                m = t.step(-1, 0);
+            }
+            assert!(m.travel_valid && m.travel_raw > 0);
+
+            // Slide-only displacement of an idle fighter is passive.
+            let mut t = Trace::new(dir, 200);
+            t.snap.fighters[0].pushback_remaining = dir * 1024;
+            let before = t.snap.fighters[0].position.x.raw;
+            let m = t.step(0, 0);
+            assert_ne!(t.snap.fighters[0].position.x.raw, before);
+            assert_eq!(m.travel_raw, 0);
+            assert!(!m.travel_valid);
+
+            // A stationary authored sample does not credit a slide during a strike.
+            let mut def = t.def.clone();
+            let idx = def.moves.iter().position(|m| m.id == "norm_lp").unwrap();
+            def.moves[idx].velocities.fill(FrameVelocity { x: 0, y: 0 });
+            let mut t = Trace::with_def(def, dir, 200);
+            FighterStateMachine::begin_attack(&mut t.snap.fighters[0], &t.def.moves[idx]);
+            t.snap.fighters[0].pushback_remaining = dir * 1024;
+            let m = t.step(0, 0);
+            assert_eq!(m.travel_raw, 0);
+        }
+    }
+
+    #[test]
+    fn wp5_travel_wall_pin_and_opposing_slide_in_builder() {
+        for dir in [1_i32, -1] {
+            for room in [32_i32, 0] {
+                for configured in [false, true] {
+                    let mut def =
+                        MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+                    let idx = def.moves.iter().position(|m| m.id == "sp_rime_lk").unwrap();
+                    def.moves[idx].velocities.fill(FrameVelocity { x: 512, y: 0 });
+                    let mut t = Trace::with_def(def, dir, 200);
+                    let (left, right) =
+                        StageBoundsLoader::play_bounds("stage1", &ContentPaths::repo_root())
+                            .unwrap();
+                    let local = BoxMath::mirror_x(t.def.pushbox, dir > 0);
+                    let wall = if dir > 0 {
+                        (right - local.x - local.w) * 256
+                    } else {
+                        (left - local.x) * 256
+                    };
+                    // Start a fresh builder at the wall so the placement is not a seek.
+                    t.snap.fighters[0].position.x = Fixed::new(wall - dir * room);
+                    t.snap.fighters[1].position.x = Fixed::new(-dir * 100 * 256);
+                    t.builder = RenderSnapshotBuilder::new().with_definitions(BTreeMap::from([
+                        ("kestrel".to_string(), t.def.clone()),
+                    ]));
+                    t.builder.build(&t.snap, "stage1", 1.0 / 60.0);
+                    FighterStateMachine::begin_attack(&mut t.snap.fighters[0], &t.def.moves[idx]);
+                    t.snap.fighters[0].pushback_remaining = -dir * 128;
+                    if configured {
+                        FighterStateMachine::set_slide_profile(
+                            &mut t.snap.fighters[0],
+                            SlideProfile { ticks: 1, keep_q8: 128 },
+                        );
+                    }
+                    // The same step away from the wall shows the unclamped displacement.
+                    let mut open = Trace::with_def(t.def.clone(), dir, 200);
+                    open.snap.fighters[0].position.x = Fixed::new(0);
+                    open.snap.fighters[1].position.x = Fixed::new(-dir * 100 * 256);
+                    open.snap.fighters[0].facing_right = dir > 0;
+                    FighterStateMachine::begin_attack(
+                        &mut open.snap.fighters[0],
+                        &open.def.moves[idx],
+                    );
+                    open.snap.fighters[0].pushback_remaining = -dir * 128;
+                    if configured {
+                        FighterStateMachine::set_slide_profile(
+                            &mut open.snap.fighters[0],
+                            SlideProfile { ticks: 1, keep_q8: 128 },
+                        );
+                    }
+                    let open_start = open.snap.fighters[0].position.x.raw;
+                    open.step(0, 0);
+                    let unclamped = open.snap.fighters[0].position.x.raw - open_start;
+                    assert_eq!(unclamped, dir * 384, "dir {dir}, configured {configured}");
+
+                    let start = t.snap.fighters[0].position.x.raw;
+                    let m = t.step(0, 0);
+                    let f = &t.snap.fighters[0];
+                    assert_eq!(f.velocity.x.raw, dir * 512);
+                    assert_eq!(f.velocity.x.raw - dir * 128, unclamped);
+                    assert_eq!(f.position.x.raw - start, dir * room);
+                    assert!(m.travel_valid);
+                    assert_eq!(m.travel_raw, room, "dir {dir}, room {room}");
+                    let pinned = t.step(0, 0);
+                    assert_eq!(pinned.travel_raw, room, "pinned fighter gains no travel");
+                }
+            }
+        }
+    }
+    #[test]
+    fn wp5_travel_cancel_freeze_resume_and_canonical_bytes() {
+        for dir in [1, -1] {
+            let mut t = Trace::new(dir, 44);
+            let root = ContentPaths::repo_root();
+            let (mut headless, _) = MatchSimulationFactory::make(
+                "kestrel", &t.def, "kestrel", &t.def, "stage1", &root,
+            )
+            .unwrap();
+            let mut other = t.snap.clone();
+            let mut frozen = 0;
+            let mut cancelled = false;
+            let mut first_serial = None;
+            let mut previous = t.builder.build(&t.snap, "stage1", 1.0 / 60.0).fighters[0].motion;
+            for tick in 0..40 {
+                let buttons = if tick == 0 {
+                    LP
+                } else if frozen > 0 && tick % 2 == 1 {
+                    LK
+                } else {
+                    0
+                };
+                let inputs = [
+                    InputFrame::new(Direction::Neutral, buttons),
+                    InputFrame::new(Direction::Neutral, 0),
+                ];
+                let was_frozen = t.snap.rules.hitstop_remaining > 0;
+                let before_x = t.snap.fighters[0].position.x.raw;
+                t.sim.step(&inputs, &mut t.snap);
+                headless.step(&inputs, &mut other);
+                let bytes = StateHash::canonical_bytes(&t.snap);
+                let r = t.builder.build(&t.snap, "stage1", 1.0 / 60.0);
+                let dup = t.builder.build(&t.snap, "stage1", 1.0 / 60.0);
+                assert_eq!(r.fighters[0].motion, dup.fighters[0].motion);
+                assert_eq!(bytes, StateHash::canonical_bytes(&t.snap));
+                assert_eq!(bytes, StateHash::canonical_bytes(&other));
+                let m = r.fighters[0].motion;
+                if tick == 0 {
+                    first_serial = Some(m.serial);
+                    assert!(m.travel_valid);
+                    assert_eq!(
+                        m.travel_raw,
+                        ((t.snap.fighters[0].position.x.raw - before_x) * dir).max(0)
+                    );
+                }
+                if was_frozen {
+                    frozen += 1;
+                    if m.serial == previous.serial {
+                        assert_eq!(m.travel_raw, previous.travel_raw);
+                    }
+                }
+                if m.phase == MotionPhase::Strike
+                    && Some(m.serial) != first_serial
+                    && t.snap.fighters[0].active_move_id == "norm_lk"
+                {
+                    cancelled = true;
+                    assert_eq!(m.tick, 0);
+                    let dx = (t.snap.fighters[0].position.x.raw - before_x) * dir;
+                    assert!(m.travel_raw <= dx.max(0));
+                    break;
+                }
+                previous = m;
+            }
+            assert!(frozen > 0, "dir {dir}: no freeze");
+            assert!(cancelled, "dir {dir}: no cancel");
+        }
+    }
+    #[test]
+    fn wp5_travel_frozen_walk_resumes_from_same_anchor() {
+        for dir in [1, -1] {
+            let mut t = Trace::new(dir, 200);
+            t.step(1, 0);
+            let moving = t.step(1, 0);
+            t.snap.rules.hitstop_remaining = 2;
+            for _ in 0..2 {
+                let m = t.step(1, 0);
+                assert_eq!(m.travel_raw, moving.travel_raw);
+                assert!(m.travel_valid);
+            }
+            let before = t.snap.fighters[0].position.x.raw;
+            let m = t.step(1, 0);
+            let dx = (t.snap.fighters[0].position.x.raw - before) * dir;
+            assert!(dx > 0);
+            assert_eq!(m.travel_raw, moving.travel_raw + dx);
+        }
+    }
+
+    #[test]
+    fn wp5_travel_seek_skip_round_roster_and_missing_definitions_rebase() {
+        for case in 0..5 {
+            let mut t = Trace::new(1, 200);
+            t.step(1, 0);
+            let good = t.step(1, 0);
+            assert!(good.travel_valid && good.travel_raw > 0);
+            let mut snap = t.snap.clone();
+            match case {
+                0 => snap.tick -= 1,
+                1 => snap.tick += 2,
+                2 => {
+                    snap.tick += 1;
+                    snap.rules.round_number += 1;
+                }
+                3 => {
+                    snap.tick += 1;
+                    snap.fighter_ids[0] = "bruno".into();
+                }
+                _ => {
+                    snap.tick += 1;
+                    snap.fighter_ids.clear();
+                }
+            }
+            snap.fighters[0].position.x.raw += 4000;
+            let r = t.builder.build(&snap, "stage1", 1.0 / 60.0);
+            assert!(!r.fighters[0].motion.travel_valid, "case {case}");
+            assert_eq!(r.fighters[0].motion.travel_raw, 0, "case {case}");
+            let again = t.builder.build(&snap, "stage1", 1.0 / 60.0);
+            assert_eq!(r.fighters[0].motion, again.fighters[0].motion);
+
+            // Restore the roster before the next motion, keeping this segment invalid.
+            if case == 3 || case == 4 {
+                snap.fighter_ids = vec!["kestrel".into(), "kestrel".into()];
+            }
+            // The next consecutive sample continues from the rebased anchor.
+            snap.tick += 1;
+            snap.fighters[0].position.x.raw += 100;
+            snap.fighters[0].state_tick += 1;
+            let r = t.builder.build(&snap, "stage1", 1.0 / 60.0);
+            assert!(!r.fighters[0].motion.travel_valid);
+            assert_eq!(r.fighters[0].motion.travel_raw, 0);
+
+            // A new motion starts valid tracking without including the old jump.
+            snap.fighter_ids = vec!["kestrel".into(), "kestrel".into()];
+            snap.tick += 1;
+            snap.fighters[0].kind = Kind::WalkBack;
+            snap.fighters[0].state_tick = 1;
+            snap.fighters[0].velocity.x = Fixed::new(-200);
+            snap.fighters[0].position.x.raw -= 200;
+            let r = t.builder.build(&snap, "stage1", 1.0 / 60.0);
+            assert!(r.fighters[0].motion.travel_valid, "case {case}");
+            assert_eq!(r.fighters[0].motion.travel_raw, 200, "case {case}");
+        }
+
+        let mut t = Trace::new(1, 200);
+        let mut bare = RenderSnapshotBuilder::new();
+        bare.build(&t.snap, "stage1", 1.0 / 60.0);
+        t.step(1, 0);
+        let r = bare.build(&t.snap, "stage1", 1.0 / 60.0);
+        assert!(!r.fighters[0].motion.travel_valid);
+    }
+}
