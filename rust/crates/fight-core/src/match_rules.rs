@@ -4,7 +4,7 @@ use crate::contracts::{
     FighterDef, FighterState, FighterStateKind, Fixed, GameEvent, GameEventKind, GameSnapshot,
     MatchDirecting, MatchRules, MoveInputKind, PlayerSlot, StrikeStrength, Vec2,
 };
-use crate::fighter::FighterConstants;
+use crate::fighter::{FighterConstants, FighterStateMachine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct MatchMoveMetadata {
@@ -239,15 +239,38 @@ impl PostMatchSettle {
             if snapshot.fighters[i].position.y.raw >= FighterConstants::GROUND_Y {
                 continue;
             }
-            let gravity = gravities.get(i).copied().unwrap_or(1).max(1);
-            let vy = snapshot.fighters[i].velocity.y.raw + gravity;
-            let y = snapshot.fighters[i].position.y.raw + vy;
+            let has_launch_gravity = snapshot.fighters[i].launch_gravity > 0;
+            let gravity = if has_launch_gravity {
+                snapshot.fighters[i].launch_gravity
+            } else {
+                gravities.get(i).copied().unwrap_or(1).max(1)
+            };
+            let (vy, y) = if has_launch_gravity {
+                let next_vy = (i64::from(snapshot.fighters[i].velocity.y.raw)
+                    + i64::from(gravity))
+                    .clamp(i64::from(i32::MIN), 4096) as i32;
+                let candidate_y =
+                    i64::from(snapshot.fighters[i].position.y.raw) + i64::from(next_vy);
+                if candidate_y < -102_400 {
+                    (if next_vy < 0 { 0 } else { next_vy }, -102_400)
+                } else {
+                    (
+                        next_vy,
+                        candidate_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    )
+                }
+            } else {
+                let vy = snapshot.fighters[i].velocity.y.raw + gravity;
+                let y = snapshot.fighters[i].position.y.raw + vy;
+                (vy, y)
+            };
             if y >= FighterConstants::GROUND_Y {
                 snapshot.fighters[i].position.y = Fixed::new(FighterConstants::GROUND_Y);
                 snapshot.fighters[i].velocity = Vec2::ZERO;
                 if snapshot.fighters[i].kind == FighterStateKind::Airborne {
                     snapshot.fighters[i].kind = FighterStateKind::Idle;
                 }
+                FighterStateMachine::clear_launch_state(&mut snapshot.fighters[i]);
             } else {
                 snapshot.fighters[i].position.y = Fixed::new(y);
                 snapshot.fighters[i].velocity.y = Fixed::new(vy);
@@ -320,9 +343,11 @@ impl RoundRules {
         }
         if snapshot.fighters[0].health <= 0 {
             snapshot.fighters[0].kind = FighterStateKind::Ko;
+            FighterStateMachine::clear_launch_state(&mut snapshot.fighters[0]);
         }
         if snapshot.fighters[1].health <= 0 {
             snapshot.fighters[1].kind = FighterStateKind::Ko;
+            FighterStateMachine::clear_launch_state(&mut snapshot.fighters[1]);
         }
     }
 
@@ -334,10 +359,14 @@ impl RoundRules {
             Some(PlayerSlot::P1) => {
                 snapshot.fighters[0].kind = FighterStateKind::Win;
                 snapshot.fighters[1].kind = FighterStateKind::Ko;
+                FighterStateMachine::clear_launch_state(&mut snapshot.fighters[0]);
+                FighterStateMachine::clear_launch_state(&mut snapshot.fighters[1]);
             }
             Some(PlayerSlot::P2) => {
                 snapshot.fighters[1].kind = FighterStateKind::Win;
                 snapshot.fighters[0].kind = FighterStateKind::Ko;
+                FighterStateMachine::clear_launch_state(&mut snapshot.fighters[0]);
+                FighterStateMachine::clear_launch_state(&mut snapshot.fighters[1]);
             }
             None => {}
         }
@@ -377,6 +406,9 @@ impl MatchDirector {
     fn finish_round(&mut self, snapshot: &mut GameSnapshot, outcome: RoundOutcome) {
         if snapshot.rules.round_over {
             return;
+        }
+        for fighter in &mut snapshot.fighters {
+            FighterStateMachine::clear_launch_state(fighter);
         }
         snapshot.rules.round_over = true;
         RoundRules::apply_round_win_states(snapshot, outcome.winner);

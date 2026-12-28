@@ -1019,3 +1019,71 @@ fn custom_length_backdash_stride_and_hop_end_at_the_last_moving_sample() {
         assert_ne!(render.fighters[0].motion.phase, MotionPhase::DashBack, "len {len} exit at N");
     }
 }
+#[test]
+fn wp4_launch_wall_hold_impact_and_falling_speed_preserve_legacy() {
+    // 1. Wall hold keeps a fixed impact clip across ticks and countdown values.
+    for (hold, tick, rise) in [(4, 0, 0), (3, 3, -512), (2, 7, 1024), (1, 12, 0)] {
+        let m = MotionRenderState {
+            phase: MotionPhase::Hitstun,
+            tick,
+            remaining: 10,
+            rise_speed: rise,
+            wall_hold_left: hold,
+            launch_active: true,
+            ..default()
+        };
+        assert_eq!(clip_fraction("hit_to_body_01", &m, tick as f32), Some(0.32));
+        assert_eq!(clip_fraction("fall", &m, tick as f32), Some(0.42));
+        assert_eq!(clip_fraction("jump", &m, tick as f32), Some(0.55));
+        assert_eq!(clip_fraction("idle", &m, tick as f32), None);
+    }
+
+    // 2. Subsequent falling pose uses actual vertical speed rather than elapsed tick.
+    let launched = |tick: i32, rise_speed: i32| MotionRenderState {
+        phase: MotionPhase::Hitstun,
+        tick,
+        remaining: 10,
+        rise_speed,
+        wall_hold_left: 0,
+        launch_active: true,
+        ..default()
+    };
+    let rising = launched(2, 1536);
+    assert_eq!(fraction("hit_to_body_01", &rising), 0.32);
+    assert_eq!(fraction("fall", &rising), 0.42);
+    assert!(fraction("jump", &rising) < 0.55);
+
+    let slow_fall = launched(3, -512);
+    let mid_fall = launched(3, -2048);
+    let mid_fall_later = launched(14, -2048);
+    let max_fall = launched(3, -4096);
+
+    for clip in ["hit_to_body_01", "fall", "jump"] {
+        let s = fraction(clip, &slow_fall);
+        let m = fraction(clip, &mid_fall);
+        let m2 = fraction(clip, &mid_fall_later);
+        let x = fraction(clip, &max_fall);
+        assert_eq!(m, m2, "{clip} depends on vertical speed, not tick");
+        assert!(s < m && m < x, "{clip}: expected {s} < {m} < {x}");
+    }
+    assert!((fraction("hit_to_body_01", &max_fall) - 0.60).abs() < 1e-6);
+    assert!((fraction("fall", &max_fall) - 0.60).abs() < 1e-6);
+
+    // 3. Legacy non-launch behavior is unchanged.
+    let leg0 = at(MotionPhase::Hitstun, 0, 14);
+    let leg4 = at(MotionPhase::Hitstun, 4, 10);
+    let leg10 = at(MotionPhase::Hitstun, 10, 4);
+    let leg10_vy = MotionRenderState { rise_speed: -2048, ..leg10 };
+    assert!((fraction("hit_to_body_01", &leg0) - 0.25).abs() < 1e-6);
+    assert!((fraction("hit_to_body_01", &leg4) - 0.32).abs() < 1e-6);
+    assert_eq!(fraction("hit_to_body_01", &leg10), fraction("hit_to_body_01", &leg10_vy));
+    assert!(fraction("hit_to_body_01", &leg10) > 0.60);
+
+    let air = MotionRenderState {
+        phase: MotionPhase::Airborne,
+        rise_speed: 1792,
+        ..default()
+    };
+    let expected_air = 0.55 - 0.07 * (1792.0 / LAUNCH_SPEED);
+    assert!((fraction("jump", &air) - expected_air).abs() < 1e-6);
+}

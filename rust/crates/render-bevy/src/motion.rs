@@ -141,6 +141,38 @@ const LAUNCH_SPEED: f32 = 3584.;
 /// `ticks` is the motion's age; see [`Motion::ticks`].
 pub(super) fn clip_fraction(clip: &str, m: &MotionRenderState, ticks: f32) -> Option<f32> {
     use MotionPhase as P;
+    if m.launch_active && m.wall_hold_left > 0 {
+        return match clip {
+            "hit_to_body_01" => Some(0.32),
+            "fall" => Some(0.42),
+            "jump" => Some(0.55),
+            _ => None,
+        };
+    }
+    if m.launch_active && m.phase == P::Hitstun {
+        return match clip {
+            "jump" => Some(0.55 - 0.07 * (m.rise_speed as f32 / 3072.).clamp(-1., 1.)),
+            "fall" => {
+                if m.rise_speed < 0 {
+                    Some(0.42 + 0.18 * (-(m.rise_speed as f32) / 4096.).clamp(0., 1.))
+                } else {
+                    Some(0.42)
+                }
+            }
+            "hit_to_body_01" => {
+                if m.rise_speed < 0 {
+                    Some(lerp(
+                        0.32,
+                        0.60,
+                        (-(m.rise_speed as f32) / 4096.).clamp(0., 1.),
+                    ))
+                } else {
+                    Some(0.32)
+                }
+            }
+            _ => None,
+        };
+    }
     Some(match (m.phase, clip) {
         (P::Strike | P::Throwing, _) if knows_frames(m) => {
             strike_fraction(m, strike_keys(clip, m.heavy))

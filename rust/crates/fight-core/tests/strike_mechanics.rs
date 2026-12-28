@@ -1407,6 +1407,7 @@ fn anti_air_trace(strength: StrikeStrength, mirrored: bool) -> Vec<GameSnapshot>
         hitstun: jab.hitstun,
         blockstun: jab.blockstun,
         hitstop: jab.hitstop,
+        launch: None,
     }];
     assert!(jab.projectile.is_none());
     let startup = jab.startup;
@@ -2389,8 +2390,8 @@ fn configured_slide_early_multihit_and_late_wall() {
             mv.frames.hit[first_idx + 1] = mv.frames.hit[first_idx];
         }
         mv.hits = vec![
-            MoveHit { active_frame: 0, damage: 30, hitstun: 14, blockstun: 10, hitstop: 6 },
-            MoveHit { active_frame: 1, damage: 60, hitstun: 18, blockstun: 14, hitstop: 10 },
+            MoveHit { active_frame: 0, damage: 30, hitstun: 14, blockstun: 10, hitstop: 6, launch: None },
+            MoveHit { active_frame: 1, damage: 60, hitstun: 18, blockstun: 14, hitstop: 10, launch: None },
         ];
     }
     let mut bout = Bout::new(&multi, &defender, 42);
@@ -2467,4 +2468,1285 @@ fn configured_slide_legacy_recoil_replaces_prior_profile() {
     assert!(bout.snap.rules.hitstop_remaining > 0);
     assert!(bout.p1().pushback_remaining < -2 * PX, "attacker must receive corner recoil");
     assert_eq!(slide(bout.p1()), (0, 0, 0));
+}
+
+#[cfg(test)]
+mod wp4_launch_tests {
+    use super::*;
+    use fight_core::{GuardLevel, LaunchProfile, LaunchVector, ProjectileSpawn, Vec2};
+
+    fn configure_test_move(
+        mv: &mut MoveDef,
+        strength: StrikeStrength,
+        hitstun: i32,
+        hitstop: i32,
+        launch: Option<LaunchProfile>,
+    ) {
+        mv.startup = 1;
+        mv.active = 1;
+        mv.recovery = 2;
+        mv.hits.clear();
+        mv.velocities.clear();
+        mv.projectile = None;
+        mv.counter = None;
+        mv.armor_hits = 0;
+        mv.guard_level = GuardLevel::Mid;
+        mv.overhead = false;
+        mv.unblockable = false;
+        mv.whiffs_vs_airborne = false;
+        mv.knockdown = false;
+        mv.strength = strength;
+        mv.damage = 10;
+        mv.hitstun = hitstun;
+        mv.pushback_hit = 10;
+        mv.hitstop = hitstop;
+        mv.slide_hit = None;
+        mv.slide_block = None;
+        mv.launch = launch;
+        mv.frames.hit = vec![Hitbox::new(-200, -500, 400, 600); 1];
+    }
+
+    fn wp4_fighter(lp_launch: Option<LaunchProfile>, lp_hitstop: i32) -> FighterDef {
+        let mut def = load("kestrel");
+        def.gravity = 256;
+        let lp = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+        configure_test_move(lp, StrikeStrength::Light, 1, lp_hitstop, lp_launch);
+        let hp = def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+        configure_test_move(hp, StrikeStrength::Heavy, 6, 0, None);
+        let lk = def.moves.iter_mut().find(|m| m.id == "norm_lk").unwrap();
+        configure_test_move(lk, StrikeStrength::Light, 1, lp_hitstop, lp_launch);
+        def
+    }
+
+    fn start_move(bout: &mut Bout, def: &FighterDef, slot: usize, move_id: &str) {
+        let mv = def
+            .moves
+            .iter()
+            .find(|m| m.id == move_id)
+            .expect("configured move");
+        FighterStateMachine::begin_attack(&mut bout.snap.fighters[slot], mv);
+        bout.snap.fighters[slot].state_tick = mv.startup - 1;
+    }
+
+    fn unfrozen_step_with(bout: &mut Bout, p1: InputFrame, p2: InputFrame) {
+        while bout.snap.rules.hitstop_remaining > 0 {
+            bout.wait(1);
+        }
+        bout.step(p1, p2);
+    }
+
+    fn unfrozen_step(bout: &mut Bout) {
+        unfrozen_step_with(bout, NEUTRAL, NEUTRAL);
+    }
+
+    fn anti_air_with_launch(launch: Option<LaunchProfile>, mirrored: bool) -> Vec<GameSnapshot> {
+        let mut def = load("kestrel");
+        def.gravity = 256;
+        let jab = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+        jab.strength = StrikeStrength::Heavy;
+        jab.knockdown = false;
+        jab.hitstun = 6;
+        jab.launch = None;
+        jab.hits = vec![MoveHit {
+            active_frame: 0,
+            damage: jab.damage,
+            hitstun: jab.hitstun,
+            blockstun: jab.blockstun,
+            hitstop: jab.hitstop,
+            launch,
+        }];
+        let startup = jab.startup;
+        let mut bout = Bout::new(&def, &def, 56);
+        if mirrored {
+            reflect_air_hit(&mut bout.snap);
+        }
+        let steps = startup + 1;
+        let defender = &mut bout.snap.fighters[1];
+        defender.kind = Kind::Airborne;
+        defender.position.y = Fixed::new(-20 * PX - def.gravity * steps * (steps + 1) / 2);
+        let mut trace = vec![bout.snap.clone()];
+        for tick in 0..steps {
+            bout.step(if tick == 0 { press(LP) } else { NEUTRAL }, NEUTRAL);
+            trace.push(bout.snap.clone());
+        }
+        let freeze = bout.snap.rules.hitstop_remaining;
+        assert!(freeze > 0);
+        for _ in 0..freeze + 21 {
+            bout.wait(1);
+            trace.push(bout.snap.clone());
+        }
+        trace
+    }
+
+    #[test]
+    fn wp4_launch_anti_air_override() {
+        // Verify both WP-1 controls remain intact.
+        let light_ctrl = checked_air_hit(StrikeStrength::Light);
+        assert_eq!(light_ctrl[6].fighters[1].kind, Kind::Airborne);
+        let heavy_ctrl = checked_air_hit(StrikeStrength::Heavy);
+        assert_eq!(heavy_ctrl[0].fighters[1].kind, Kind::Knockdown);
+        assert_eq!(heavy_ctrl[21].fighters[1].kind, Kind::Getup);
+
+        // Explicit air launch overrides Heavy automatic air knockdown.
+        let air_launch = Some(LaunchProfile {
+            air: Some(LaunchVector { x: 512, y: -1536 }),
+            gravity: Some(256),
+            ..LaunchProfile::default()
+        });
+        for mirrored in [false, true] {
+            let sign = if mirrored { -1 } else { 1 };
+            let trace = anti_air_with_launch(air_launch, mirrored);
+            let impact = trace
+                .iter()
+                .position(|s| s.rules.hitstop_remaining > 0)
+                .expect("air launch contact");
+            let contact = &trace[impact];
+            let def = &contact.fighters[1];
+            assert_eq!(def.velocity.x.raw, 512 * sign);
+            assert_eq!(def.velocity.y.raw, -1536);
+            assert!(def.launch_active);
+            assert_eq!(def.juggle_count, 1);
+            assert_eq!(def.launch_gravity, 256);
+            assert_eq!(def.kind, Kind::Hitstun);
+            assert_eq!(def.timer, 6);
+            let events: Vec<_> = contact.events.iter().map(|e| e.kind).collect();
+            assert_eq!(events, [GameEventKind::Hit]);
+            assert_eq!(
+                trace
+                    .iter()
+                    .flat_map(|s| &s.events)
+                    .filter(|e| e.kind == GameEventKind::Knockdown)
+                    .count(),
+                0
+            );
+
+            let freeze = contact.rules.hitstop_remaining as usize;
+            for step in 1..=freeze {
+                assert_eq!(trace[impact + step].fighters[1], *def);
+            }
+            let first_unfrozen = &trace[impact + freeze + 1].fighters[1];
+            assert_eq!(first_unfrozen.velocity.x.raw, 512 * sign);
+            assert_eq!(first_unfrozen.velocity.y.raw, -1280);
+            assert_eq!(first_unfrozen.position.x.raw, def.position.x.raw + 512 * sign);
+            assert_eq!(first_unfrozen.position.y.raw, def.position.y.raw - 1280);
+            assert!(first_unfrozen.launch_active);
+            assert_eq!(first_unfrozen.kind, Kind::Hitstun);
+        }
+
+        // Ground-only launch vector does not apply to an airborne defender: matches WP-1 Heavy.
+        let ground_only = Some(LaunchProfile {
+            ground: Some(LaunchVector { x: 512, y: -1536 }),
+            gravity: Some(256),
+            ..LaunchProfile::default()
+        });
+        for mirrored in [false, true] {
+            let expected = anti_air_trace(StrikeStrength::Heavy, mirrored);
+            let actual = anti_air_with_launch(ground_only, mirrored);
+            assert_eq!(actual.len(), expected.len());
+            for (e, a) in expected.iter().zip(&actual) {
+                assert_eq!(a.fighters[1], e.fighters[1]);
+                assert_eq!(a.events, e.events);
+                assert_eq!(StateHash::hash(a), StateHash::hash(e));
+            }
+        }
+    }
+
+    #[test]
+    fn wp4_launch_one_tick_hitstun_bounces_once() {
+        let launch = LaunchProfile {
+            ground: Some(LaunchVector { x: 640, y: -2048 }),
+            gravity: Some(256),
+            bounce_y: -1024,
+            ..LaunchProfile::default()
+        };
+        for hitstop in [0, 4] {
+            let def = wp4_fighter(Some(launch), hitstop);
+            let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            let x0 = bout.p2().position.x.raw;
+            assert!(bout.p1().position.x.raw < x0);
+
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.wait(1);
+
+            assert_eq!(bout.count(GameEventKind::Hit), 1, "hitstop={hitstop}");
+            assert_eq!(bout.snap.rules.hitstop_remaining, hitstop);
+            let contact = bout.p2().clone();
+            assert_eq!(contact.position.x.raw, x0);
+            assert_eq!(contact.position.y.raw, 0);
+            assert_eq!(contact.velocity.x.raw, 640);
+            assert_eq!(contact.velocity.y.raw, -2048);
+            assert_eq!(contact.kind, Kind::Hitstun);
+            assert_eq!(contact.timer, 1);
+            assert!(contact.launch_active);
+            assert_eq!(contact.juggle_count, 1);
+            assert_eq!(contact.launch_gravity, 256);
+            assert_eq!(contact.bounce_y, -1024);
+            assert!(!contact.secondary_used);
+
+            for rem in (0..hitstop).rev() {
+                bout.wait(1);
+                assert_eq!(bout.snap.rules.hitstop_remaining, rem);
+                assert_eq!(*bout.p2(), contact, "hitstop={hitstop} rem={rem}");
+            }
+
+            let mut bounce_count = 0;
+            let mut prev_x = x0;
+            for step in 1..=22 {
+                let p2_in = if step <= 21 { pad(4, 0) } else { NEUTRAL };
+                unfrozen_step_with(&mut bout, NEUTRAL, p2_in);
+                let p2 = bout.p2();
+                assert_eq!(p2.kind, Kind::Hitstun, "hitstop={hitstop} step={step}");
+                assert_eq!(p2.timer, 1, "hitstop={hitstop} step={step}");
+                assert!(p2.active_move_id.is_empty(), "hitstop={hitstop} step={step}");
+                if p2.position.y.raw == 0 && p2.velocity.y.raw < 0 {
+                    bounce_count += 1;
+                }
+                match step {
+                    1 => {
+                        assert_eq!(p2.position.x.raw - prev_x, 640);
+                        assert_eq!(p2.position.y.raw, -1792);
+                        assert_eq!(p2.velocity.y.raw, -1792);
+                        assert!(p2.launch_active);
+                    }
+                    2..=14 => {
+                        assert!(p2.position.y.raw < 0);
+                        assert!(p2.launch_active);
+                        assert!(!p2.secondary_used);
+                    }
+                    15 => {
+                        assert_eq!(p2.position.y.raw, 0);
+                        assert_eq!(p2.velocity.x.raw, 320);
+                        assert_eq!(p2.velocity.y.raw, -1024);
+                        assert!(p2.launch_active);
+                        assert!(p2.secondary_used);
+                        assert_eq!(p2.bounce_y, 0);
+                    }
+                    16 => {
+                        assert_eq!(p2.position.x.raw - prev_x, 320);
+                        assert_eq!(p2.position.y.raw, -768);
+                        assert_eq!(p2.velocity.y.raw, -768);
+                        assert!(p2.launch_active);
+                    }
+                    17..=21 => {
+                        assert!(p2.position.y.raw < 0);
+                        assert!(p2.launch_active);
+                        assert!(p2.secondary_used);
+                    }
+                    22 => {
+                        assert_eq!(p2.position.y.raw, 0);
+                        assert_eq!(p2.velocity.x.raw, 0);
+                        assert_eq!(p2.velocity.y.raw, 0);
+                        assert_eq!(p2.momentum_x, 0);
+                        assert!(!p2.launch_active);
+                        assert_eq!(p2.juggle_count, 0);
+                        assert_eq!(p2.launch_gravity, 0);
+                        assert_eq!(p2.bounce_y, 0);
+                        assert!(!p2.secondary_used);
+                    }
+                    _ => unreachable!(),
+                }
+                prev_x = p2.position.x.raw;
+            }
+            assert_eq!(bounce_count, 1, "hitstop={hitstop}");
+
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().kind, Kind::Idle, "hitstop={hitstop}");
+            assert_eq!(bout.p2().position.y.raw, 0);
+            assert!(!bout.p2().launch_active);
+            assert_eq!(bout.p2().velocity.x.raw, 0);
+            assert_eq!(bout.p2().velocity.y.raw, 0);
+        }
+    }
+
+    fn assert_launch_section2(
+        snap: &GameSnapshot,
+        slot: usize,
+        expected: (bool, i32, i32, i32, i32, i32, bool),
+    ) {
+        let actual = &snap.fighters[slot];
+        assert_eq!(
+            (
+                actual.launch_active,
+                actual.juggle_count,
+                actual.launch_gravity,
+                actual.bounce_y,
+                actual.wall_splat_ticks,
+                actual.wall_hold_left,
+                actual.secondary_used,
+            ),
+            expected
+        );
+        let bytes = StateHash::canonical_bytes(snap);
+        let idx = bytes
+            .windows(4)
+            .position(|w| w == b"AFP1")
+            .expect("expected AFP1 trailer");
+        assert_eq!(bytes[idx + 4], 2, "expected hash section 2 tag");
+        let mut clone = snap.clone();
+        let f = &mut clone.fighters[slot];
+        (
+            f.launch_active,
+            f.juggle_count,
+            f.launch_gravity,
+            f.bounce_y,
+            f.wall_splat_ticks,
+            f.wall_hold_left,
+            f.secondary_used,
+        ) = expected;
+        assert_eq!(bytes, StateHash::canonical_bytes(&clone));
+    }
+
+    fn setup_bounce_interruption(use_projectile: bool, follow_hitstop: i32) -> (FighterDef, Bout) {
+        let launch = LaunchProfile {
+            ground: Some(LaunchVector { x: 640, y: -2048 }),
+            gravity: Some(256),
+            bounce_y: -1024,
+            ..LaunchProfile::default()
+        };
+        let mut def = wp4_fighter(Some(launch), 0);
+        let hp = def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+        configure_test_move(hp, StrikeStrength::Light, 6, follow_hitstop, None);
+        let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+
+        start_move(&mut bout, &def, 0, "norm_lp");
+        bout.wait(1);
+        assert_eq!(bout.count(GameEventKind::Hit), 1);
+
+        for _ in 1..=14 {
+            unfrozen_step(&mut bout);
+        }
+        assert_eq!(bout.count(GameEventKind::Hit), 1);
+
+        if use_projectile {
+            let proj = ProjectileLogic::make_projectile(
+                1,
+                PlayerSlot::P1,
+                true,
+                ProjectileSpawn {
+                    speed: 0,
+                    lifetime: 10,
+                    hitbox: Hitbox::new(-200, -500, 400, 600),
+                    damage: 10,
+                    max_on_screen: 1,
+                    spawn_count: 1,
+                    hits_airborne: true,
+                },
+                Vec2::new(bout.p2().position.x, Fixed::ZERO),
+                ProjectileImpact {
+                    hitstun: 6,
+                    blockstun: 6,
+                    pushback_hit: 10,
+                    pushback_block: 10,
+                    hitstop: follow_hitstop,
+                    meter_gain: 0,
+                    strength: StrikeStrength::Light,
+                },
+            );
+            bout.snap.projectiles.push(proj);
+        } else {
+            start_move(&mut bout, &def, 0, "norm_hp");
+        }
+
+        bout.snap.events.clear();
+        bout.sim.motion.apply(&[NEUTRAL, NEUTRAL], &mut bout.snap);
+        bout.sim.fighter_step.step_fighters(&mut bout.snap);
+        bout.sim.collision.resolve_movement(&mut bout.snap);
+        assert_eq!(bout.p2().position.y.raw, 0);
+        assert_eq!(bout.p2().velocity.x.raw, 320);
+        assert_eq!(bout.p2().velocity.y.raw, -1024);
+        assert!(bout.p2().launch_active);
+        bout.sim.collision.resolve_hits(&mut bout.snap);
+        bout.sim.match_direct.apply_rules(&mut bout.snap);
+
+        (def, bout)
+    }
+
+    #[test]
+    fn wp4_launch_bounce_interruption() {
+        let expected_sec2 = (false, 1, 256, 0, 0, 0, true);
+        for use_projectile in [false, true] {
+            for follow_hitstop in [0, 4] {
+                let (_, mut bout) = setup_bounce_interruption(use_projectile, follow_hitstop);
+                let hits = bout
+                    .snap
+                    .events
+                    .iter()
+                    .filter(|e| e.kind == GameEventKind::Hit)
+                    .count();
+                assert_eq!(hits, 1, "proj={use_projectile} hs={follow_hitstop}");
+                assert!(
+                    bout.snap
+                        .events
+                        .iter()
+                        .all(|e| e.kind != GameEventKind::Knockdown)
+                );
+                assert_eq!(bout.snap.rules.hitstop_remaining, follow_hitstop);
+
+                let assert_interrupted = |snap: &GameSnapshot| {
+                    let p2 = &snap.fighters[1];
+                    assert_eq!(p2.kind, Kind::Hitstun);
+                    assert_eq!(p2.position.y.raw, 0);
+                    assert_eq!(p2.timer, 6);
+                    assert!(p2.pushback_remaining > 0);
+                    assert_eq!(p2.velocity.x.raw, 0);
+                    assert_eq!(p2.velocity.y.raw, 0);
+                    assert_eq!(p2.momentum_x, 0);
+                    assert_launch_section2(snap, 1, expected_sec2);
+                };
+                assert_interrupted(&bout.snap);
+                for rem in (0..follow_hitstop).rev() {
+                    bout.wait(1);
+                    assert_eq!(bout.snap.rules.hitstop_remaining, rem);
+                    assert_interrupted(&bout.snap);
+                }
+
+                let x_before = bout.p2().position.x.raw;
+                let push_before = bout.p2().pushback_remaining;
+                let expected_slide = GroundMotion::slide_step(push_before);
+                assert!(expected_slide > 0);
+                unfrozen_step(&mut bout);
+                assert_eq!(bout.p2().kind, Kind::Hitstun);
+                assert_eq!(bout.p2().timer, 5);
+                assert_eq!(bout.p2().position.y.raw, 0);
+                assert_eq!(bout.p2().velocity.x.raw, 0);
+                assert_eq!(bout.p2().velocity.y.raw, 0);
+                assert_eq!(bout.p2().position.x.raw - x_before, expected_slide);
+                assert_launch_section2(&bout.snap, 1, expected_sec2);
+
+                for expected_timer in (1..=4).rev() {
+                    unfrozen_step(&mut bout);
+                    assert_eq!(bout.p2().kind, Kind::Hitstun);
+                    assert_eq!(bout.p2().timer, expected_timer);
+                    assert_eq!(bout.p2().position.y.raw, 0);
+                    assert!(!bout.p2().launch_active);
+                    assert_eq!(bout.p2().velocity.y.raw, 0);
+                    assert_launch_section2(&bout.snap, 1, expected_sec2);
+                }
+
+                unfrozen_step(&mut bout);
+                assert_eq!(bout.p2().kind, Kind::Idle);
+                assert_eq!(bout.p2().position.y.raw, 0);
+                assert!(!bout.p2().launch_active);
+                assert_eq!(bout.p2().juggle_count, 0);
+                assert_eq!(bout.p2().launch_gravity, 0);
+                assert!(!bout.p2().secondary_used);
+                assert!(
+                    StateHash::canonical_bytes(&bout.snap)
+                        .windows(4)
+                        .all(|w| w != b"AFP1"),
+                    "section 2 must be removed on recovery"
+                );
+
+                // Branch before recovery: relaunch with the same profile.
+                let (def, mut branch) = setup_bounce_interruption(use_projectile, follow_hitstop);
+                unfrozen_step(&mut branch);
+                assert_eq!(branch.p2().kind, Kind::Hitstun);
+                assert_eq!(branch.p2().timer, 5);
+                start_move(&mut branch, &def, 0, "norm_lp");
+                branch.wait(1);
+                let p2 = branch.p2();
+                assert!(p2.launch_active);
+                assert_eq!(p2.juggle_count, 2);
+                assert_eq!(p2.launch_gravity, 288);
+                assert_eq!(p2.bounce_y, 0);
+                assert!(p2.secondary_used);
+                assert_eq!(p2.velocity.x.raw, 640);
+                assert_eq!(p2.velocity.y.raw, -2048);
+
+                let mut saw_air = false;
+                for _ in 0..30 {
+                    unfrozen_step(&mut branch);
+                    let p2 = branch.p2();
+                    if p2.position.y.raw < 0 {
+                        saw_air = true;
+                        assert!(p2.launch_active);
+                    } else {
+                        assert!(saw_air, "second launch must go airborne first");
+                        assert_eq!(p2.velocity.x.raw, 0);
+                        assert_eq!(p2.velocity.y.raw, 0);
+                        assert!(!p2.launch_active);
+                        assert_eq!(p2.juggle_count, 0);
+                        assert_eq!(p2.launch_gravity, 0);
+                        assert!(!p2.secondary_used);
+                        break;
+                    }
+                }
+                assert!(saw_air && !branch.p2().launch_active);
+            }
+        }
+    }
+
+    fn queue_projectile(
+        owner: PlayerSlot,
+        pos: Vec2,
+        damage: i32,
+        hitstop: i32,
+        meter_gain: i32,
+    ) -> fight_core::Projectile {
+        ProjectileLogic::make_projectile(
+            1,
+            owner,
+            owner == PlayerSlot::P1,
+            ProjectileSpawn {
+                speed: 0,
+                lifetime: 10,
+                hitbox: Hitbox::new(-200, -500, 400, 600),
+                damage,
+                max_on_screen: 1,
+                spawn_count: 1,
+                hits_airborne: true,
+            },
+            pos,
+            ProjectileImpact {
+                hitstun: 8,
+                blockstun: 6,
+                pushback_hit: 10,
+                pushback_block: 10,
+                hitstop,
+                meter_gain,
+                strength: StrikeStrength::Light,
+            },
+        )
+    }
+
+    #[test]
+    fn wp4_launch_queue_priority() {
+        let launch = LaunchProfile {
+            ground: Some(LaunchVector { x: 640, y: -2048 }),
+            air: Some(LaunchVector { x: 640, y: -2048 }),
+            gravity: Some(256),
+            bounce_y: -1024,
+            ..LaunchProfile::default()
+        };
+
+        // 1. Ground launch + later projectile: both slot orders, with and without freeze.
+        for (a_idx, d_idx, a_slot, sign) in [
+            (0usize, 1usize, PlayerSlot::P1, 1i32),
+            (1usize, 0usize, PlayerSlot::P2, -1i32),
+        ] {
+            for hitstop in [0, 4] {
+                let mut def = wp4_fighter(Some(launch), hitstop);
+                let lp = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+                lp.hitstun = 10;
+                lp.meter_gain = 0;
+                let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+                let hp0 = bout.snap.fighters[d_idx].health;
+                let x0 = bout.snap.fighters[d_idx].position.x.raw;
+
+                start_move(&mut bout, &def, a_idx, "norm_lp");
+                bout.snap.projectiles.push(queue_projectile(
+                    a_slot,
+                    bout.snap.fighters[d_idx].position,
+                    40,
+                    9,
+                    250,
+                ));
+                bout.wait(1);
+
+                assert_eq!(bout.count(GameEventKind::Hit), 1);
+                assert!(!bout.snap.projectiles[0].active, "projectile must stay consumed");
+                assert_eq!(bout.snap.fighters[a_idx].meter, 0, "skipped projectile adds no meter");
+                assert_eq!(bout.snap.rules.hitstop_remaining, hitstop);
+                let contact = bout.snap.fighters[d_idx].clone();
+                assert_eq!(contact.health, hp0 - 10);
+                assert_eq!(contact.kind, Kind::Hitstun);
+                assert_eq!(contact.timer, 10);
+                assert_eq!(contact.velocity.x.raw, sign * 640);
+                assert_eq!(contact.velocity.y.raw, -2048);
+                assert_eq!(contact.pushback_remaining, 0);
+                assert!(contact.launch_active);
+                assert_eq!(contact.juggle_count, 1);
+                assert_eq!(contact.launch_gravity, 256);
+                assert_eq!(contact.bounce_y, -1024);
+
+                for rem in (0..hitstop).rev() {
+                    bout.wait(1);
+                    assert_eq!(bout.snap.rules.hitstop_remaining, rem);
+                    assert_eq!(bout.snap.fighters[d_idx], contact);
+                }
+
+                unfrozen_step(&mut bout);
+                let d = &bout.snap.fighters[d_idx];
+                assert_eq!(d.position.x.raw - x0, sign * 640);
+                assert_eq!(d.position.y.raw, -1792);
+                assert_eq!(d.velocity.y.raw, -1792);
+                assert_eq!(d.juggle_count, 1);
+            }
+        }
+
+        // 2. Starting aloft at count 3 (fourth attempt) + later projectile: both slots & freeze.
+        for (a_idx, d_idx, a_slot, sign) in [
+            (0usize, 1usize, PlayerSlot::P1, 1i32),
+            (1usize, 0usize, PlayerSlot::P2, -1i32),
+        ] {
+            for hitstop in [0, 4] {
+                let mut def = wp4_fighter(Some(launch), hitstop);
+                let lp = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+                lp.meter_gain = 0;
+                let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+                {
+                    let d = &mut bout.snap.fighters[d_idx];
+                    d.kind = Kind::Hitstun;
+                    d.timer = 20;
+                    d.combo_count = 3;
+                    d.position.y = Fixed::from_pixels(-100);
+                    d.velocity = Vec2::new(Fixed::new(sign * 320), Fixed::new(-512));
+                    d.launch_active = true;
+                    d.juggle_count = 3;
+                    d.launch_gravity = 320;
+                }
+                let hp0 = bout.snap.fighters[d_idx].health;
+                let expected_dmg = ComboScaling::damage(10, 4, false);
+
+                start_move(&mut bout, &def, a_idx, "norm_lp");
+                bout.snap.projectiles.push(queue_projectile(
+                    a_slot,
+                    bout.snap.fighters[d_idx].position,
+                    40,
+                    9,
+                    250,
+                ));
+                bout.wait(1);
+
+                assert_eq!(bout.count(GameEventKind::Hit), 1);
+                assert_eq!(bout.count(GameEventKind::Knockdown), 1);
+                assert!(!bout.snap.projectiles[0].active);
+                assert_eq!(bout.snap.fighters[a_idx].meter, 0);
+                assert_eq!(bout.snap.rules.hitstop_remaining, hitstop);
+                let contact = bout.snap.fighters[d_idx].clone();
+                assert_eq!(contact.health, hp0 - expected_dmg);
+                assert_eq!(contact.kind, Kind::Knockdown);
+                assert_eq!(contact.velocity.x.raw, 0);
+                assert!(contact.velocity.y.raw >= 0, "no upward pop on 4th attempt");
+                assert!(!contact.launch_active);
+                assert_eq!(contact.bounce_y, 0);
+                assert_eq!(contact.wall_splat_ticks, 0);
+                assert_eq!(contact.wall_hold_left, 0);
+                assert_eq!(contact.launch_gravity, 320);
+
+                for rem in (0..hitstop).rev() {
+                    bout.wait(1);
+                    assert_eq!(bout.snap.rules.hitstop_remaining, rem);
+                    assert_eq!(bout.snap.fighters[d_idx], contact);
+                }
+
+                let mut landed = false;
+                for _ in 0..30 {
+                    unfrozen_step(&mut bout);
+                    let d = &bout.snap.fighters[d_idx];
+                    assert_eq!(d.kind, Kind::Knockdown);
+                    assert_eq!(d.velocity.x.raw, 0);
+                    assert!(d.velocity.y.raw >= 0);
+                    assert!(!d.launch_active);
+                    if d.position.y.raw == 0 {
+                        assert_eq!(d.juggle_count, 0);
+                        assert_eq!(d.launch_gravity, 0);
+                        assert!(!d.secondary_used);
+                        landed = true;
+                        break;
+                    }
+                }
+                assert!(landed, "fourth-attempt knockdown must settle to ground");
+            }
+        }
+
+        // 3. Opposite-slot trade with delayed recoil + skipped projectile on launched defender.
+        {
+            let mut def = wp4_fighter(Some(launch), 0);
+            def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().meter_gain = 0;
+            let hp = def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+            configure_test_move(hp, StrikeStrength::Light, 6, 0, None);
+            hp.damage = 15;
+            hp.meter_gain = 0;
+
+            let run_trade = |with_projectile: bool| {
+                let mut bout = Bout::new(&def, &def, 56);
+                bout.place_in_left_corner(56);
+                start_move(&mut bout, &def, 0, "norm_lp");
+                start_move(&mut bout, &def, 1, "norm_hp");
+                if with_projectile {
+                    bout.snap.projectiles.push(queue_projectile(
+                        PlayerSlot::P1,
+                        bout.p2().position,
+                        40,
+                        9,
+                        250,
+                    ));
+                }
+                bout.wait(1);
+                bout
+            };
+
+            let init = Bout::new(&def, &def, 56);
+            let p1_hp0 = init.p1().health;
+            let p2_hp0 = init.p2().health;
+            let control = run_trade(false);
+            let bout = run_trade(true);
+
+            assert_eq!(bout.count(GameEventKind::Hit), 2);
+            assert!(!bout.snap.projectiles[0].active);
+            assert_eq!(bout.snap.events, control.snap.events);
+            assert_eq!(bout.snap.fighters, control.snap.fighters);
+            assert_eq!(bout.p1().meter, control.p1().meter);
+            assert_eq!(bout.p2().meter, control.p2().meter);
+            assert_eq!(bout.snap.rules.hitstop_remaining, 0);
+            assert_eq!(bout.p1().kind, Kind::Hitstun);
+            assert_eq!(bout.p1().health, p1_hp0 - ComboScaling::damage(15, 1, true));
+            assert_eq!(bout.p2().health, p2_hp0 - ComboScaling::damage(10, 1, true));
+            assert!(bout.p2().launch_active);
+            assert_eq!(bout.p2().juggle_count, 1);
+            assert_eq!(bout.p2().velocity.x.raw, 640);
+            assert_eq!(bout.p2().velocity.y.raw, -2048);
+            assert!(bout.p2().pushback_remaining > 0, "trade delayed recoil preserved");
+        }
+
+        // 4. Legacy queue control: nonlaunch melee + projectile both resolve.
+        {
+            let mut def = wp4_fighter(None, 0);
+            let lp = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+            lp.hitstun = 10;
+            lp.meter_gain = 0;
+            let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            let hp0 = bout.p2().health;
+
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.snap.projectiles.push(queue_projectile(
+                PlayerSlot::P1,
+                bout.p2().position,
+                40,
+                4,
+                250,
+            ));
+            bout.wait(1);
+
+            assert_eq!(bout.count(GameEventKind::Hit), 2);
+            assert!(!bout.snap.projectiles[0].active);
+            assert_eq!(bout.p2().health, hp0 - 50);
+            assert_eq!(bout.p1().meter, 250);
+            assert_eq!(bout.snap.rules.hitstop_remaining, 4);
+            assert!(!bout.p2().launch_active);
+        }
+    }
+
+    #[test]
+    fn wp4_launch_overrides_and_exclusions() {
+        let ground_launch = LaunchProfile {
+            ground: Some(LaunchVector { x: 640, y: -2048 }),
+            air: None,
+            gravity: Some(256),
+            gravity_step: 32,
+            bounce_y: -1024,
+            wall_splat_ticks: 0,
+        };
+        let air_launch = LaunchProfile {
+            ground: None,
+            air: Some(LaunchVector { x: 320, y: -1536 }),
+            gravity: Some(256),
+            gravity_step: 32,
+            bounce_y: 0,
+            wall_splat_ticks: 0,
+        };
+
+        // 1. Air replacement + no push double-count.
+        {
+            let mut def = wp4_fighter(Some(ground_launch), 0);
+            def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().pushback_hit = 40;
+            let lk = def.moves.iter_mut().find(|m| m.id == "norm_lk").unwrap();
+            configure_test_move(lk, StrikeStrength::Light, 6, 0, Some(air_launch));
+
+            let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            bout.snap.fighters[1].pushback_remaining = 2048;
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.wait(1);
+            let x0 = bout.p2().position.x.raw;
+            assert!(bout.p2().launch_active);
+            assert_eq!(bout.p2().pushback_remaining, 0);
+            assert_eq!(bout.p2().slide_ticks_left, 0);
+            assert_eq!((bout.p2().velocity.x.raw, bout.p2().velocity.y.raw), (640, -2048));
+
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().position.x.raw - x0, 640, "no push double-count");
+            assert_eq!(bout.p2().position.y.raw, -1792);
+
+            start_move(&mut bout, &def, 0, "norm_lk");
+            bout.wait(1);
+            assert!(bout.p2().launch_active);
+            assert_eq!(bout.p2().juggle_count, 2);
+            assert_eq!(bout.p2().launch_gravity, 288);
+            assert_eq!((bout.p2().velocity.x.raw, bout.p2().velocity.y.raw), (320, -1536));
+            let x1 = bout.p2().position.x.raw;
+            let y1 = bout.p2().position.y.raw;
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().position.x.raw - x1, 320);
+            assert_eq!(bout.p2().position.y.raw - y1, -1248);
+        }
+
+        // 2. Per-hit overrides: early no-override ignores move launch; early explicit launches;
+        //    final override replaces move-level launch in full.
+        {
+            let early_launch = LaunchProfile {
+                ground: Some(LaunchVector { x: 256, y: -1280 }),
+                air: None,
+                gravity: Some(200),
+                gravity_step: 16,
+                bounce_y: 0,
+                wall_splat_ticks: 0,
+            };
+            let final_override = LaunchProfile {
+                ground: Some(LaunchVector { x: 384, y: -1408 }),
+                air: Some(LaunchVector { x: 384, y: -1408 }),
+                gravity: Some(300),
+                gravity_step: 0,
+                bounce_y: 0,
+                wall_splat_ticks: 0,
+            };
+            let make_multihit = |h0: Option<LaunchProfile>, h1: Option<LaunchProfile>| {
+                let mut def = wp4_fighter(Some(ground_launch), 0);
+                let lp = def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+                lp.active = 3;
+                lp.frames.hit = vec![Hitbox::new(-200, -500, 400, 600); 3];
+                lp.hits = vec![
+                    MoveHit { active_frame: 0, damage: 10, hitstun: 10, blockstun: 6, hitstop: 0, launch: h0 },
+                    MoveHit { active_frame: 2, damage: 10, hitstun: 10, blockstun: 6, hitstop: 0, launch: h1 },
+                ];
+                def
+            };
+
+            // (a) Early hit without override does not use move launch; final hit inherits move launch.
+            let def_a = make_multihit(None, None);
+            let mut bout_a = Bout::with_bounds(&def_a, &def_a, 56, -2000, 2000);
+            start_move(&mut bout_a, &def_a, 0, "norm_lp");
+            bout_a.wait(1);
+            assert!(!bout_a.p2().launch_active);
+            assert_eq!(bout_a.p2().juggle_count, 0);
+            assert!(bout_a.p2().pushback_remaining > 0);
+            bout_a.wait(2);
+            assert!(bout_a.p2().launch_active);
+            assert_eq!((bout_a.p2().velocity.x.raw, bout_a.p2().velocity.y.raw), (640, -2048));
+            assert_eq!(bout_a.p2().bounce_y, -1024);
+
+            // (b) Early hit with explicit launch activates immediately.
+            let def_b = make_multihit(Some(early_launch), None);
+            let mut bout_b = Bout::with_bounds(&def_b, &def_b, 56, -2000, 2000);
+            start_move(&mut bout_b, &def_b, 0, "norm_lp");
+            bout_b.wait(1);
+            assert!(bout_b.p2().launch_active);
+            assert_eq!((bout_b.p2().velocity.x.raw, bout_b.p2().velocity.y.raw), (256, -1280));
+            assert_eq!(bout_b.p2().launch_gravity, 200);
+            assert_eq!(bout_b.p2().bounce_y, 0);
+
+            // (c) Final hit override replaces move-level launch in full (clears move bounce_y & gravity).
+            let def_c = make_multihit(None, Some(final_override));
+            let mut bout_c = Bout::with_bounds(&def_c, &def_c, 56, -2000, 2000);
+            start_move(&mut bout_c, &def_c, 0, "norm_lp");
+            bout_c.wait(1);
+            assert!(!bout_c.p2().launch_active);
+            bout_c.wait(2);
+            assert!(bout_c.p2().launch_active);
+            assert_eq!((bout_c.p2().velocity.x.raw, bout_c.p2().velocity.y.raw), (384, -1408));
+            assert_eq!(bout_c.p2().launch_gravity, 300);
+            assert_eq!(bout_c.p2().bounce_y, 0);
+        }
+
+        // 3. Block, armor, throw, and projectile exclusions.
+        {
+            let def = wp4_fighter(Some(ground_launch), 0);
+
+            // Block exclusion: P2 holds back (6 = away from P1 on the left).
+            let mut blocked = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            start_move(&mut blocked, &def, 0, "norm_lp");
+            blocked.step(NEUTRAL, pad(6, 0));
+            assert_eq!(blocked.count(GameEventKind::Block), 1);
+            assert!(!blocked.p2().launch_active);
+            assert_eq!(blocked.p2().juggle_count, 0);
+
+            // Armor exclusion: P2 absorbs with armor.
+            let mut armored = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            armored.snap.fighters[1].armor_remaining = 1;
+            start_move(&mut armored, &def, 0, "norm_lp");
+            armored.wait(1);
+            assert_eq!(armored.count(GameEventKind::ArmorAbsorb), 1);
+            assert!(!armored.p2().launch_active);
+            assert_eq!(armored.p2().juggle_count, 0);
+
+            // Throw exclusion: ThrowAttack never launches even if launch is populated in memory.
+            let mut throw_def = wp4_fighter(Some(ground_launch), 0);
+            let lp = throw_def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+            lp.guard_level = GuardLevel::ThrowAttack;
+            lp.frames.throw_boxes = vec![Hitbox::new(-200, -500, 400, 600); 1];
+            let mut thrown = Bout::with_bounds(&throw_def, &throw_def, 56, -2000, 2000);
+            start_move(&mut thrown, &throw_def, 0, "norm_lp");
+            thrown.wait(1);
+            assert_eq!(thrown.count(GameEventKind::ThrowHit), 1);
+            assert_eq!(thrown.p2().kind, Kind::BeingThrown);
+            assert!(!thrown.p2().launch_active);
+
+            // Projectile exclusion: both spawned projectile and move with projectile config ignore launch.
+            let mut proj_def = wp4_fighter(Some(ground_launch), 0);
+            proj_def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().projectile =
+                Some(ProjectileSpawn {
+                    speed: 0,
+                    lifetime: 10,
+                    hitbox: Hitbox::new(-200, -500, 400, 600),
+                    damage: 10,
+                    max_on_screen: 1,
+                    spawn_count: 1,
+                    hits_airborne: true,
+                });
+            let mut proj_bout = Bout::with_bounds(&proj_def, &proj_def, 56, -2000, 2000);
+            start_move(&mut proj_bout, &proj_def, 0, "norm_lp");
+            proj_bout.wait(1);
+            assert!(proj_bout.count(GameEventKind::Hit) >= 1, "projectile case must land a hit");
+            assert!(!proj_bout.p2().launch_active);
+            assert_eq!(proj_bout.p2().juggle_count, 0);
+
+            let mut only_proj_def = proj_def.clone();
+            only_proj_def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().frames.hit.clear();
+            let mut only_proj = Bout::with_bounds(&only_proj_def, &only_proj_def, 56, -2000, 2000);
+            start_move(&mut only_proj, &only_proj_def, 0, "norm_lp");
+            only_proj.wait(1);
+            assert_eq!(only_proj.count(GameEventKind::Hit), 1);
+            assert!(only_proj.snap.events.iter().any(|e| e.kind == GameEventKind::Hit && e.move_id.starts_with("projectile_")));
+            assert!(!only_proj.p2().launch_active);
+            assert_eq!(only_proj.p2().juggle_count, 0);
+        }
+    }
+
+    #[test]
+    fn wp4_launch_walls_and_rehit() {
+        let splat_launch = LaunchProfile {
+            ground: Some(LaunchVector { x: 2048, y: -2048 }),
+            air: Some(LaunchVector { x: 2048, y: -1536 }),
+            gravity: Some(256),
+            gravity_step: 32,
+            bounce_y: 0,
+            wall_splat_ticks: 4,
+        };
+
+        // 1. Signed right wall (+X) and signed left wall (-X): exact authored unfrozen hold ticks.
+        for right_wall in [true, false] {
+            let mut def = wp4_fighter(Some(splat_launch), 2);
+            def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().hitstun = 10;
+            let mut bout = Bout::new(&def, &def, 56);
+            let (attacker, defender) = if right_wall {
+                bout.place_in_right_corner(56);
+                (0usize, 1usize)
+            } else {
+                bout.place_in_left_corner(56);
+                (1usize, 0usize)
+            };
+
+            start_move(&mut bout, &def, attacker, "norm_lp");
+            bout.wait(1);
+            let expected_vx = if right_wall { 2048 } else { -2048 };
+            assert_eq!(bout.snap.fighters[defender].velocity.x.raw, expected_vx);
+            assert_eq!(bout.snap.fighters[defender].wall_splat_ticks, 4);
+            assert_eq!(bout.snap.fighters[defender].wall_hold_left, 0);
+
+            // First unfrozen step arrives at wall, clamps, arms hold of 4 ticks.
+            unfrozen_step(&mut bout);
+            let f = &bout.snap.fighters[defender];
+            assert!(f.launch_active);
+            assert_eq!(f.wall_hold_left, 4);
+            assert_eq!(f.wall_splat_ticks, 0);
+            assert!(f.secondary_used);
+            assert_eq!(f.velocity, Vec2::ZERO);
+            assert_eq!(f.position.y.raw, -1792);
+            let hold_pos = f.position;
+            let hold_timer = f.timer;
+            assert_eq!(hold_timer, 9);
+            let box_w = bout.world_pushbox(defender);
+            if right_wall {
+                assert_eq!(box_w.right, bout.play_right_px * PX);
+            } else {
+                assert_eq!(box_w.left, bout.play_left_px * PX);
+            }
+
+            // Hold lasts exactly 4 unfrozen ticks with frozen stun timer and zero motion.
+            for expected_left in (0..4).rev() {
+                unfrozen_step(&mut bout);
+                let f = &bout.snap.fighters[defender];
+                assert_eq!(f.wall_hold_left, expected_left);
+                assert_eq!(f.position, hold_pos);
+                assert_eq!(f.velocity, Vec2::ZERO);
+                assert_eq!(f.timer, hold_timer, "timer paused during wall hold");
+            }
+
+            // Next unfrozen tick resumes gravity from rest and decrements stun timer.
+            unfrozen_step(&mut bout);
+            let f = &bout.snap.fighters[defender];
+            assert_eq!(f.wall_hold_left, 0);
+            assert_eq!(f.timer, hold_timer - 1);
+            assert_eq!(f.position.x, hold_pos.x);
+            assert_eq!(f.velocity.x.raw, 0);
+            assert_eq!(f.velocity.y.raw, 256);
+            assert_eq!(f.position.y.raw, hold_pos.y.raw + 256);
+        }
+
+        // 2. Re-hit during wall hold cancels the hold (nonlaunch and launch re-hit).
+        {
+            let mut def = wp4_fighter(Some(splat_launch), 0);
+            def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().hitstun = 10;
+            let hp = def.moves.iter_mut().find(|m| m.id == "norm_hp").unwrap();
+            configure_test_move(hp, StrikeStrength::Light, 8, 0, None);
+
+            // (a) Nonlaunch re-hit cancels hold and active launch while retaining count & used flag.
+            let mut bout = Bout::new(&def, &def, 56);
+            bout.place_in_right_corner(56);
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.wait(1);
+            unfrozen_step(&mut bout);
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().wall_hold_left, 3);
+            start_move(&mut bout, &def, 0, "norm_hp");
+            bout.wait(1);
+            assert_eq!(bout.p2().wall_hold_left, 0);
+            assert!(!bout.p2().launch_active);
+            assert_eq!(bout.p2().juggle_count, 1);
+            assert!(bout.p2().secondary_used);
+
+            // (b) Launch re-hit cancels hold, replaces velocity, and does not splat a second time.
+            let mut bout2 = Bout::new(&def, &def, 56);
+            bout2.place_in_right_corner(56);
+            start_move(&mut bout2, &def, 0, "norm_lp");
+            bout2.wait(1);
+            unfrozen_step(&mut bout2);
+            unfrozen_step(&mut bout2);
+            assert_eq!(bout2.p2().wall_hold_left, 3);
+            start_move(&mut bout2, &def, 0, "norm_lk");
+            bout2.wait(1);
+            assert_eq!(bout2.p2().wall_hold_left, 0);
+            assert!(bout2.p2().launch_active);
+            assert_eq!(bout2.p2().juggle_count, 2);
+            assert!(bout2.p2().secondary_used);
+            assert_eq!(bout2.p2().wall_splat_ticks, 0);
+            assert_eq!((bout2.p2().velocity.x.raw, bout2.p2().velocity.y.raw), (2048, -1536));
+            unfrozen_step(&mut bout2);
+            assert_eq!(bout2.p2().wall_hold_left, 0, "no second wall splat");
+            assert_eq!(bout2.p2().velocity.x.raw, 0, "outward X still stopped at wall");
+        }
+
+        // 3. Floor wins simultaneous corner crossing (step 5 crosses both right wall and Y=0).
+        {
+            let corner_launch = LaunchProfile {
+                ground: Some(LaunchVector { x: 220, y: -1024 }),
+                air: None,
+                gravity: Some(384),
+                gravity_step: 0,
+                bounce_y: 0,
+                wall_splat_ticks: 4,
+            };
+            let mut def = wp4_fighter(Some(corner_launch), 0);
+            def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().hitstun = 10;
+            let mut bout = Bout::new(&def, &def, 56);
+            bout.place_in_right_corner(56);
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.wait(1);
+
+            for _ in 0..4 {
+                unfrozen_step(&mut bout);
+            }
+            assert!(bout.p2().launch_active);
+            assert_eq!(bout.p2().position.y.raw, -256);
+            assert_eq!(bout.p2().wall_hold_left, 0);
+            assert_eq!(bout.play_right_px * PX - bout.world_pushbox(1).right, 144);
+
+            // Step 5: dx=+220 crosses wall (room 144 -> -76) AND dy=-256+896=+640 crosses floor.
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().position.y.raw, 0);
+            assert!(!bout.p2().launch_active);
+            assert_eq!(bout.p2().wall_hold_left, 0);
+            assert!(!bout.p2().secondary_used);
+            assert_eq!(bout.p2().velocity, Vec2::ZERO);
+            assert_eq!(bout.world_pushbox(1).right, bout.play_right_px * PX);
+        }
+    }
+
+    #[test]
+    fn wp4_launch_gravity_ceiling_and_resets() {
+        let launch_tuple = |f: &FighterState| {
+            (
+                f.launch_active,
+                f.juggle_count,
+                f.launch_gravity,
+                f.bounce_y,
+                f.wall_splat_ticks,
+                f.wall_hold_left,
+                f.secondary_used,
+            )
+        };
+        let cleared = (false, 0, 0, 0, 0, 0, false);
+
+        // 1. Omitted gravity clamps defender.gravity into [160, 384]; explicit overrides it.
+        let omitted_profile = LaunchProfile {
+            ground: Some(LaunchVector { x: 256, y: -1536 }),
+            air: None,
+            gravity: None,
+            gravity_step: 32,
+            bounce_y: 0,
+            wall_splat_ticks: 0,
+        };
+        for (def_g, expected_g) in [(1, 160), (159, 160), (160, 160), (384, 384), (385, 384)] {
+            let mut def = wp4_fighter(Some(omitted_profile), 0);
+            def.gravity = def_g;
+            let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.wait(1);
+            assert!(bout.p2().launch_active);
+            assert_eq!(bout.p2().launch_gravity, expected_g, "defender gravity {def_g}");
+        }
+
+        let explicit_profile = LaunchProfile {
+            ground: Some(LaunchVector { x: 256, y: -1536 }),
+            air: None,
+            gravity: Some(280),
+            gravity_step: 32,
+            bounce_y: 0,
+            wall_splat_ticks: 0,
+        };
+        let mut def_exp = wp4_fighter(Some(explicit_profile), 0);
+        def_exp.gravity = 1;
+        let mut bout_exp = Bout::with_bounds(&def_exp, &def_exp, 56, -2000, 2000);
+        start_move(&mut bout_exp, &def_exp, 0, "norm_lp");
+        bout_exp.wait(1);
+        assert_eq!(bout_exp.p2().launch_gravity, 280);
+
+        // 2. 512 gravity cap across juggle contacts 1..=3.
+        {
+            let cap_profile = LaunchProfile {
+                ground: Some(LaunchVector { x: 0, y: -2048 }),
+                air: Some(LaunchVector { x: 0, y: -2048 }),
+                gravity: Some(384),
+                gravity_step: 128,
+                bounce_y: 0,
+                wall_splat_ticks: 0,
+            };
+            let def = wp4_fighter(Some(cap_profile), 0);
+            let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            for (expected_n, expected_g) in [(1, 384), (2, 512), (3, 512)] {
+                start_move(&mut bout, &def, 0, "norm_lp");
+                bout.wait(1);
+                assert_eq!(bout.p2().juggle_count, expected_n);
+                assert_eq!(bout.p2().launch_gravity, expected_g);
+                unfrozen_step(&mut bout);
+            }
+        }
+
+        // 3. Deliberate near-ceiling relaunch clamps once at -102400 and descends.
+        {
+            let ceil_profile = LaunchProfile {
+                ground: Some(LaunchVector { x: 0, y: -2048 }),
+                air: Some(LaunchVector { x: 0, y: -3072 }),
+                gravity: Some(256),
+                gravity_step: 0,
+                bounce_y: 0,
+                wall_splat_ticks: 0,
+            };
+            let mut def = wp4_fighter(Some(ceil_profile), 0);
+            def.moves.iter_mut().find(|m| m.id == "norm_lk").unwrap().frames.hit =
+                vec![Hitbox::new(-200, -700, 400, 800); 1];
+            let mut bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            start_move(&mut bout, &def, 0, "norm_lp");
+            bout.wait(1);
+            unfrozen_step(&mut bout);
+            bout.snap.fighters[1].position.y = Fixed::new(-99_000);
+            start_move(&mut bout, &def, 0, "norm_lk");
+            bout.wait(1);
+            assert_eq!(bout.p2().position.y.raw, -100_536);
+            assert_eq!(bout.p2().velocity.y.raw, -3072);
+
+            // Clamps once at -102400 and zeroes upward speed.
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().position.y.raw, -102_400);
+            assert_eq!(bout.p2().velocity.y.raw, 0);
+
+            // Next unfrozen steps descend with positive gravity.
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().velocity.y.raw, 256);
+            assert_eq!(bout.p2().position.y.raw, -102_144);
+            unfrozen_step(&mut bout);
+            assert_eq!(bout.p2().velocity.y.raw, 512);
+            assert_eq!(bout.p2().position.y.raw, -101_632);
+        }
+
+        // 4. Legacy jump unchanged (both standard gravity and fallback gravity 1).
+        {
+            let base_def = load("kestrel");
+            let mut opted_def = base_def.clone();
+            opted_def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap().launch =
+                Some(omitted_profile);
+            let mut b_base = Bout::with_bounds(&base_def, &base_def, 80, -2000, 2000);
+            let mut b_opt = Bout::with_bounds(&opted_def, &opted_def, 80, -2000, 2000);
+            b_base.step(pad(8, 0), NEUTRAL);
+            b_opt.step(pad(8, 0), NEUTRAL);
+            for _ in 0..60 {
+                b_base.wait(1);
+                b_opt.wait(1);
+                assert_eq!(b_opt.p1().position, b_base.p1().position);
+                assert_eq!(b_opt.p1().velocity, b_base.p1().velocity);
+                assert_eq!(b_opt.p1().kind, b_base.p1().kind);
+                assert_eq!(launch_tuple(b_opt.p1()), cleared);
+            }
+
+            let mut g1_def = load("kestrel");
+            g1_def.gravity = 1;
+            let mut b_g1 = Bout::with_bounds(&g1_def, &g1_def, 80, -2000, 2000);
+            b_g1.step(pad(8, 0), NEUTRAL);
+            b_g1.until(NEUTRAL, NEUTRAL, "g1 airborne", |s| s.fighters[0].kind == Kind::Airborne);
+            let vy0 = b_g1.p1().velocity.y.raw;
+            b_g1.wait(1);
+            assert_eq!(b_g1.p1().velocity.y.raw, vy0 + 1, "legacy jump uses raw gravity 1");
+            assert_eq!(launch_tuple(b_g1.p1()), cleared);
+        }
+
+        // 5. KO, throw takeover, and round reset all clear launch state.
+        {
+            let reset_profile = LaunchProfile {
+                ground: Some(LaunchVector { x: 256, y: -2048 }),
+                air: Some(LaunchVector { x: 256, y: -1536 }),
+                gravity: Some(256),
+                gravity_step: 32,
+                bounce_y: -1024,
+                wall_splat_ticks: 0,
+            };
+            let def = wp4_fighter(Some(reset_profile), 0);
+
+            // (a) KO clears launch state.
+            let mut ko_bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            ko_bout.snap.rules.p1_rounds_won = 1;
+            start_move(&mut ko_bout, &def, 0, "norm_lp");
+            ko_bout.wait(1);
+            unfrozen_step(&mut ko_bout);
+            assert!(ko_bout.p2().launch_active);
+            ko_bout.snap.fighters[1].health = 5;
+            start_move(&mut ko_bout, &def, 0, "norm_lk");
+            ko_bout.wait(1);
+            assert_eq!(ko_bout.p2().kind, Kind::Ko);
+            assert_eq!(launch_tuple(ko_bout.p2()), cleared);
+
+            // (b) Throw takeover clears launch state.
+            let mut throw_bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            start_move(&mut throw_bout, &def, 0, "norm_lp");
+            throw_bout.wait(1);
+            assert!(throw_bout.p2().launch_active);
+            let throw_mv = def.moves.iter().find(|m| m.id == "norm_lp").unwrap();
+            let mut attacker = throw_bout.p1().clone();
+            let mut defender = throw_bout.p2().clone();
+            fight_core::ThrowLogic::begin_throw_states(&mut attacker, &mut defender, throw_mv);
+            assert_eq!(defender.kind, Kind::BeingThrown);
+            assert_eq!(launch_tuple(&defender), cleared);
+
+            // (c) Round reset clears launch state.
+            let mut rr_bout = Bout::with_bounds(&def, &def, 56, -2000, 2000);
+            start_move(&mut rr_bout, &def, 0, "norm_lp");
+            rr_bout.wait(1);
+            unfrozen_step(&mut rr_bout);
+            assert!(rr_bout.p2().launch_active);
+            rr_bout.snap.rules.round_tick = MatchRules::ROUND_TICK_LIMIT - 1;
+            rr_bout.wait(1);
+            assert_eq!(rr_bout.snap.rules.round_number, 2);
+            assert_eq!(launch_tuple(rr_bout.p1()), cleared);
+            assert_eq!(launch_tuple(rr_bout.p2()), cleared);
+        }
+    }
 }

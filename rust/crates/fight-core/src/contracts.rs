@@ -246,6 +246,47 @@ pub struct MoveFrameBoxes {
     pub throw_boxes: Vec<Hitbox>,
 }
 
+pub const DEFAULT_LAUNCH_GRAVITY_STEP: i32 = 32;
+
+const fn default_launch_gravity_step() -> i32 {
+    DEFAULT_LAUNCH_GRAVITY_STEP
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct LaunchVector {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LaunchProfile {
+    #[serde(default)]
+    pub ground: Option<LaunchVector>,
+    #[serde(default)]
+    pub air: Option<LaunchVector>,
+    #[serde(default)]
+    pub gravity: Option<i32>,
+    #[serde(default = "default_launch_gravity_step")]
+    pub gravity_step: i32,
+    #[serde(default)]
+    pub bounce_y: i32,
+    #[serde(default)]
+    pub wall_splat_ticks: i32,
+}
+
+impl Default for LaunchProfile {
+    fn default() -> Self {
+        Self {
+            ground: None,
+            air: None,
+            gravity: None,
+            gravity_step: DEFAULT_LAUNCH_GRAVITY_STEP,
+            bounce_y: 0,
+            wall_splat_ticks: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MoveHit {
     pub active_frame: i32,
@@ -253,6 +294,8 @@ pub struct MoveHit {
     pub hitstun: i32,
     pub blockstun: i32,
     pub hitstop: i32,
+    #[serde(default)]
+    pub launch: Option<LaunchProfile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -322,6 +365,32 @@ pub struct MoveDef {
     pub slide_hit: Option<SlideProfile>,
     #[serde(default)]
     pub slide_block: Option<SlideProfile>,
+    #[serde(default)]
+    pub launch: Option<LaunchProfile>,
+}
+
+impl MoveDef {
+    /// Returns whether `active_index` is the final hit of this move, matching collision resolution.
+    pub fn is_final_hit(&self, active_index: i32) -> bool {
+        self.hits.iter().all(|h| h.active_frame <= active_index)
+    }
+
+    /// Selects the effective launch profile for a hit on `active_index`.
+    /// Per-hit launch replaces the move-level launch in full; move-level launch applies on final
+    /// hits only.
+    pub fn launch_for_hit(&self, active_index: i32) -> Option<LaunchProfile> {
+        if self.hits.is_empty() {
+            return self.launch;
+        }
+        let spec = self.hits.iter().find(|h| h.active_frame == active_index)?;
+        if spec.launch.is_some() {
+            spec.launch
+        } else if self.is_final_hit(active_index) {
+            self.launch
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -520,6 +589,27 @@ pub struct FighterState {
     /// Per-tick retention factor (Q8, 128..=255) for the active configured pushback slide, or 0 for legacy decay.
     #[serde(default)]
     pub slide_keep_q8: i32,
+    /// Whether an explicit launch reaction currently owns this fighter's Hitstun/air trajectory.
+    #[serde(default)]
+    pub launch_active: bool,
+    /// Number of accepted launch contacts in the current continuous launch reaction.
+    #[serde(default)]
+    pub juggle_count: i32,
+    /// Active per-tick launch gravity (Q8 px/tick^2) retained across juggle contacts until reset.
+    #[serde(default)]
+    pub launch_gravity: i32,
+    /// Armed floor-bounce upward Y velocity (Q8 px/tick, negative), or 0 when unarmed/spent.
+    #[serde(default)]
+    pub bounce_y: i32,
+    /// Armed wall-splat hold duration in unfrozen ticks, or 0 when unarmed/spent.
+    #[serde(default)]
+    pub wall_splat_ticks: i32,
+    /// Remaining unfrozen ticks of an active wall-splat hold.
+    #[serde(default)]
+    pub wall_hold_left: i32,
+    /// Whether this launch reaction has already consumed its one secondary effect (bounce or wall splat).
+    #[serde(default)]
+    pub secondary_used: bool,
 }
 
 impl Default for FighterState {
@@ -546,6 +636,13 @@ impl Default for FighterState {
             slide_total_ticks: 0,
             slide_ticks_left: 0,
             slide_keep_q8: 0,
+            launch_active: false,
+            juggle_count: 0,
+            launch_gravity: 0,
+            bounce_y: 0,
+            wall_splat_ticks: 0,
+            wall_hold_left: 0,
+            secondary_used: false,
         }
     }
 }

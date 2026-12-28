@@ -389,6 +389,15 @@ impl SpriteSelection {
             FighterStateKind::AttackStartup => Self::move_frame(fighter, 0),
             FighterStateKind::AttackActive => Self::move_frame(fighter, 1),
             FighterStateKind::AttackRecovery => Self::move_frame(fighter, 2),
+            FighterStateKind::Hitstun if fighter.launch_active => {
+                if fighter.wall_hold_left > 0 {
+                    vec!["hit_0".to_string()]
+                } else if fighter.velocity.y.raw > 0 {
+                    vec!["jump_3".to_string(), "hit_0".to_string()]
+                } else {
+                    vec!["hit_0".to_string()]
+                }
+            }
             FighterStateKind::Hitstun => vec![
                 format!("hit_{}", (fighter.timer.max(0) / Self::HIT_RATE) % 2),
                 "hit_0".to_string(),
@@ -569,6 +578,8 @@ impl MotionTracker {
             launch_speed_raw: def.map_or(0, |d| {
                 i64::from(d.jump_velocity_y).abs().min(i64::from(i32::MAX)) as i32
             }),
+            wall_hold_left: fighter.wall_hold_left,
+            launch_active: fighter.launch_active,
         }
     }
 }
@@ -660,7 +671,11 @@ impl RenderSnapshotBuilder {
                     facing_right: f.facing_right,
                     pose_key,
                     pose_fallbacks: poses,
-                    pose_tick: f.state_tick,
+                    pose_tick: if f.launch_active && f.wall_hold_left > 0 {
+                        0
+                    } else {
+                        f.state_tick
+                    },
                     hit_flash_blend: self.hit_flash.blend(i, fx_tick),
                     health: f.health,
                     health_cap: if i == 0 { p1_cap } else { p2_cap },
