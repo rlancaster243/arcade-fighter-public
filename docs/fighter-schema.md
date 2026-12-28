@@ -276,7 +276,7 @@ The eight playable fighters use the following movement profiles. Walk caps, jump
 
 ### Shipped hurt regions
 
-Idle, both walk directions, crouch and airborne hurt sets split the original body at measured neck and hip heights and add measured arm and, where needed, foot regions. All 83 moves across the 8 playable fighters now use measured `hurtByTick` (head, torso and extended-limb regions during active ticks, and head and torso during the first half of recovery) and `whiffByRecovery` (adding the extended limb only while it protrudes), with 0 moves retained on legacy data (23 moves were added in the post-WP-8 polish, correcting the WP-8 handoff's 25-move count). Startup and late recovery fall back to the legacy selection, incoming throw queries still use legacy body selection, and legacy frame arrays and explicit invulnerability take precedence and are preserved.
+All 83 moves across the 8 playable fighters use measured `hurtByTick` and `whiffByRecovery`. A present `hurtByTick` entry wins over the legacy frame arrays. Legacy frame arrays apply only where `hurtByTick` is absent or `null`. Active ticks use head, torso, and exposed-limb regions. The first half of recovery uses head and torso regions. `whiffByRecovery` adds the protruding limb only during a whiff. Rook `sp_guard_protocol` adds one extra measured leg region on ticks 4 to 11, beside the head, torso, and exposed-limb regions. Startup and late recovery use legacy selection. Incoming throw queries still use legacy body selection. Explicit invulnerability is preserved.
 
 | Fighter | Migrated moves | Moves retained on legacy data |
 |---|---:|---|

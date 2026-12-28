@@ -1052,7 +1052,7 @@ fn wp6_multi_box_and_whiff_recovery_keep_motion_state_pure_and_deterministic() {
 }
 
 #[test]
-fn polish_shipped_presentation_keeps_canonical_state_hash_and_greybox_pure() {
+fn polish_snapshot_builder_keeps_canonical_state_hash_and_greybox_pure() {
     let root = ContentPaths::repo_root();
     for (p1, p2) in [("kestrel", "bruno"), ("greybox", "greybox")] {
         let d1 = MatchSimulationFactory::load_fighter(p1, &root);

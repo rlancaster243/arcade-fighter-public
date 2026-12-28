@@ -2713,7 +2713,7 @@ fn polish_anchor_excludes_airborne_dash_reaction_fallback_and_greybox() {
 }
 
 #[test]
-fn polish_anchor_resets_on_cancel_seek_round_facing_and_teleport() {
+fn polish_anchor_resets_on_cancel_seek_round_roster_facing_and_teleport() {
     fn setup_at_4() -> (AnchorRig, fight_core::GameSnapshot, f32) {
         let mut rig = AnchorRig::new();
         let mut snap = app_logic::MatchSimulationFactory::match_snapshot(1, &rig.def, &rig.def, vec!["kestrel".into(), "kestrel".into()]);
@@ -2726,10 +2726,11 @@ fn polish_anchor_resets_on_cancel_seek_round_facing_and_teleport() {
         }
         (rig, snap, anchor_x)
     }
-    let cases: [(&str, fn(&mut fight_core::GameSnapshot)); 5] = [
+    let cases: [(&str, fn(&mut fight_core::GameSnapshot)); 6] = [
         ("cancel", |s| { s.fighters[0].active_move_id = "norm_hp".into(); s.fighters[0].state_tick = 4; }),
         ("seek", |s| { s.fighters[0].state_tick = 2; s.fighters[0].kind = fight_core::FighterStateKind::AttackStartup; }),
         ("round", |s| { s.rules.round_number = 2; s.fighters[0].state_tick = 5; }),
+        ("roster", |s| { s.fighter_ids[0] = "bruno".into(); s.fighters[0].state_tick = 5; }),
         ("facing", |s| { s.fighters[0].facing_right = !s.fighters[0].facing_right; s.fighters[0].state_tick = 5; }),
         ("teleport", |s| { s.fighters[0].position.x = fight_core::Fixed::new(s.fighters[0].position.x.raw + 40 * 256); s.fighters[0].state_tick = 5; }),
     ];

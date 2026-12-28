@@ -1,5 +1,7 @@
 //! Overhead guard rule and the class traits promised by the new fighters' `gamePlan` text.
 
+mod common;
+
 use fight_core::{
     CollisionMatchContext, CollisionResolver, CollisionResolving, ContentPaths, FighterDef,
     FighterLoadError, FighterLoader, FighterStateKind, Fixed, GameEventKind, GameSnapshot,
@@ -801,5 +803,151 @@ fn polish_counter_and_evasion_moves_keep_rules_with_measured_hurt_regions() {
                 "{fighter_id} {move_id} must keep invulnerable_frames"
             );
         }
+    }
+}
+
+#[test]
+fn polish_fix1_low_strikes_counter_sp_guard_protocol_and_evasion_keeps_invuln() {
+    use fight_core::{Direction, HurtboxQueryKind, HurtboxSelector, InputFrame};
+
+    fn pad(stick: u8, buttons: u8) -> InputFrame {
+        InputFrame::new(Direction::from_raw(stick as i8).unwrap_or_default(), buttons)
+    }
+    let neutral = pad(0, 0);
+    const LP: u8 = 1;
+    const LK: u8 = 4;
+    const HK: u8 = 8;
+
+    let rook = common::load("rook");
+    let guard = find(&rook, "sp_guard_protocol");
+    let counter = guard.counter.as_ref().expect("counter rule");
+
+    for (attacker_id, move_id, button) in [
+        ("kestrel", "sp_rime_lk", LK),
+        ("kestrel", "sp_rime_hk", HK),
+        ("vesper", "sp_undertow_lk", LK),
+        ("vesper", "sp_undertow_hk", HK),
+    ] {
+        let attacker = common::load(attacker_id);
+        let low = find(&attacker, move_id);
+        assert!(
+            !low.frames.hit.is_empty(),
+            "{attacker_id} {move_id} has no hitboxes"
+        );
+        for t in 4..=11 {
+            let regions = guard.frames.hurt_by_tick.as_ref().unwrap()[t as usize]
+                .as_ref()
+                .unwrap_or_else(|| panic!("sp_guard_protocol tick {t} has no hurt regions"));
+            for (box_idx, strike) in low.frames.hit.iter().enumerate() {
+                let overlaps = regions.iter().any(|region| {
+                    strike.y < region.y + region.h && region.y < strike.y + strike.h
+                });
+                assert!(
+                    overlaps,
+                    "{attacker_id} {move_id} hitbox {box_idx} does not vertically overlap sp_guard_protocol on tick {t}"
+                );
+            }
+        }
+
+        let mut triggered = false;
+        for delay in 0..24 {
+            let (mut sim, mut snap) = common::roster_match(&rook, &attacker, 1);
+            snap.fighters[0].position.x = fight_core::Fixed::from_pixels(-22);
+            snap.fighters[1].position.x = fight_core::Fixed::from_pixels(22);
+            let rook_motion = [(2, 0), (1, 0), (4, LP)];
+            let low_motion = [(2, 0), (1, 0), (4, button)];
+            let mut saw_low_move = false;
+            let mut saw_counter = false;
+            let mut contact_tick = None;
+            for step in 0..80 {
+                let p1 = if step < rook_motion.len() {
+                    pad(rook_motion[step].0, rook_motion[step].1)
+                } else {
+                    neutral
+                };
+                let p2 = if step >= delay && step < delay + low_motion.len() {
+                    pad(low_motion[step - delay].0, low_motion[step - delay].1)
+                } else {
+                    neutral
+                };
+                let before_rook_tick = snap.fighters[0].state_tick;
+                let before_rook_move = snap.fighters[0].active_move_id.clone();
+                if snap.fighters[1].active_move_id == move_id {
+                    saw_low_move = true;
+                }
+                sim.step(&[p1, p2], &mut snap);
+                if snap.fighters[1].active_move_id == move_id {
+                    saw_low_move = true;
+                }
+                if before_rook_move == "sp_guard_protocol"
+                    && snap.fighters[0].active_move_id == "rook_norm_hp"
+                    && saw_low_move
+                {
+                    saw_counter = true;
+                    contact_tick = Some(before_rook_tick);
+                    break;
+                }
+            }
+            if saw_counter {
+                assert!(
+                    saw_low_move,
+                    "{attacker_id} {move_id} did not start before sp_guard_protocol counter"
+                );
+                let tick = contact_tick.unwrap();
+                assert!(
+                    tick >= counter.start_tick && tick < counter.end_tick,
+                    "{attacker_id} {move_id} counter outside window at rook tick {tick}"
+                );
+                assert_eq!(snap.fighters[0].health, rook.health, "{attacker_id} {move_id} damaged rook");
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "{attacker_id} {move_id} did not trigger the sp_guard_protocol counter");
+    }
+
+    for (fighter_id, move_id, button, invuln) in [
+        ("ilse", "sp_vesper_lk", LK, &[][..]),
+        ("ilse", "sp_vesper_hk", HK, &[][..]),
+        ("kuroi", "sp_ghostwire_lk", LK, &[1, 2, 3][..]),
+        ("kuroi", "sp_ghostwire_hk", HK, &[1, 2, 3][..]),
+        ("vesper", "sp_hollow_lk", LK, &[2, 3, 4, 5, 6][..]),
+        ("vesper", "sp_hollow_hk", HK, &[2, 3, 4, 5, 6][..]),
+    ] {
+        let def = common::load(fighter_id);
+        let m = find(&def, move_id);
+        assert_eq!(m.invulnerable_frames.as_slice(), invuln, "{fighter_id} {move_id} invulnerable_frames");
+        let (mut sim, mut snap) = common::roster_match(&def, &def, 1);
+        let motion = [(2, 0), (1, 0), (4, button)];
+        let mut started = false;
+        let mut seen = vec![false; invuln.len()];
+        for step in 0..40 {
+            let p1 = if step < motion.len() {
+                pad(motion[step].0, motion[step].1)
+            } else {
+                neutral
+            };
+            sim.step(&[p1, neutral], &mut snap);
+            if snap.fighters[0].active_move_id == move_id {
+                started = true;
+                let tick = snap.fighters[0].state_tick;
+                if let Some(i) = invuln.iter().position(|&t| t == tick) {
+                    let sel = HurtboxSelector::select(
+                        &snap.fighters[0],
+                        &def,
+                        tick,
+                        snap.fighters[0].attack_contact,
+                        HurtboxQueryKind::Strike,
+                    );
+                    assert!(
+                        sel.explicitly_invulnerable && sel.all().is_empty(),
+                        "{fighter_id} {move_id} tick {tick} lost invulnerability"
+                    );
+                    seen[i] = true;
+                }
+            }
+        }
+        assert!(started, "{fighter_id} {move_id} did not start");
+        assert!(seen.iter().all(|&v| v), "{fighter_id} {move_id} missed invulnerable ticks {seen:?}");
     }
 }

@@ -5070,3 +5070,32 @@ fn polish_23_migrated_moves_preserve_invuln_throws_whiff_and_mirroring() {
         }
     }
 }
+
+#[test]
+fn polish_fix1_recovery_hurt_regions_are_head_and_torso_for_all_83_moves() {
+    let mut moves = 0usize;
+    let mut authored = 0usize;
+    for id in SHIPPED_FIGHTER_IDS {
+        let def = load(id);
+        for m in &def.moves {
+            moves += 1;
+            let hurt = m.frames.hurt_by_tick.as_deref().unwrap_or_else(|| panic!("{id}/{} missing hurt_by_tick", m.id));
+            let whiff = m.frames.whiff_by_recovery.as_deref().unwrap_or_else(|| panic!("{id}/{} missing whiff_by_recovery", m.id));
+            let start = (m.startup + m.active) as usize;
+            let end = start + m.recovery as usize;
+            for t in start..end {
+                let Some(regions) = hurt.get(t).and_then(|e| e.as_ref()) else { continue };
+                authored += 1;
+                assert_eq!(regions.len(), 2, "{id}/{} recovery tick {t} must have exactly two regions", m.id);
+                let r = t - start;
+                if let Some(extras) = whiff.get(r) {
+                    for extra in extras {
+                        assert!(!regions.contains(extra), "{id}/{} tick {t} whiff box repeats a hurtByTick box", m.id);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(moves, 83);
+    assert!(authored > 0);
+}
