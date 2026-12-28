@@ -2088,6 +2088,16 @@ fn wider_stage_walls_exercise_extremes_dashes_swaps_air_impacts_trades_and_overl
     }
 }
 
+/// Legacy slide control: the shipped fighter with every optional slide profile removed.
+fn wp8_legacy_slide_bout(id: &str, gap: i32) -> Bout {
+    let mut def = load(id);
+    for m in &mut def.moves {
+        m.slide_hit = None;
+        m.slide_block = None;
+    }
+    Bout::new(&def, &def, gap)
+}
+
 #[test]
 fn configured_slide_kestrel_hit_and_block_match_authored_distance() {
     let mut attacker = load("kestrel");
@@ -2100,7 +2110,7 @@ fn configured_slide_kestrel_hit_and_block_match_authored_distance() {
         (0, 22, (20, 20, 224)),
         (6, 24, (18, 18, 216)),
     ] {
-        let mut legacy = Bout::mirror("kestrel", 50);
+        let mut legacy = wp8_legacy_slide_bout("kestrel", 50);
         legacy.step(press(HP), pad(guard, 0));
         legacy.until_contact(pad(guard, 0));
         let mut legacy_steps = Vec::new();
@@ -2340,7 +2350,7 @@ fn configured_slide_interrupted_by_fresh_contacts() {
     assert!(ticks_to_contact >= 1);
 
     // 2. Legacy contact replaces an active configured slide and clears profile fields.
-    let mut leg = Bout::mirror("kestrel", 44);
+    let mut leg = wp8_legacy_slide_bout("kestrel", 44);
     leg.step(press(HP), NEUTRAL);
     leg.wait((ticks_to_contact - 1) as usize);
     assert_eq!(leg.snap.rules.hitstop_remaining, 0);
@@ -2445,14 +2455,14 @@ fn configured_slide_early_multihit_and_late_wall() {
 fn configured_slide_legacy_recoil_replaces_prior_profile() {
     let slide = |f: &FighterState| (f.slide_total_ticks, f.slide_ticks_left, f.slide_keep_q8);
 
-    let mut probe = Bout::mirror("kestrel", 44);
+    let mut probe = wp8_legacy_slide_bout("kestrel", 44);
     probe.place_in_right_corner(44);
     probe.step(press(HP), NEUTRAL);
     let ticks_to_contact =
         probe.until(NEUTRAL, NEUTRAL, "hp contact", |s| s.rules.hitstop_remaining > 0);
     assert!(ticks_to_contact >= 1);
 
-    let mut bout = Bout::mirror("kestrel", 44);
+    let mut bout = wp8_legacy_slide_bout("kestrel", 44);
     bout.place_in_right_corner(44);
     bout.step(press(HP), NEUTRAL);
     bout.wait((ticks_to_contact - 1) as usize);
@@ -4550,5 +4560,375 @@ mod wp6_multi_box_and_whiff {
             CollisionResolver::resolved_attack_boxes(&rec_fighter, &p1_def).0.is_empty(),
             "hit activity never extended into recovery"
         );
+    }
+}
+
+#[test]
+fn wp8_five_corner_setups_use_every_shipped_stage_wall() {
+    let root = ContentPaths::repo_root();
+    let setups = [
+        ("combo", 43),
+        ("random string", 43),
+        ("getup placement", 44),
+        ("getup reposition", 44),
+        ("blockstring", 44),
+    ];
+    let mut checked = 0;
+    for stage in StageBoundsLoader::SHIPPED_STAGE_IDS {
+        let (left, right) = StageBoundsLoader::play_bounds(stage, &root).unwrap();
+        for id in SHIPPED_FIGHTER_IDS {
+            for (name, gap) in setups {
+                let mut r = Bout::mirror_with_bounds(id, 42, left, right);
+                let pair = r.place_in_right_corner(gap);
+                assert_eq!(
+                    pair,
+                    (right - 20 - 4 - gap, right - 20 - 4),
+                    "{stage} {id} {name}"
+                );
+                assert_eq!(
+                    right * PX - r.world_pushbox(1).right,
+                    4 * PX,
+                    "{stage} {id} {name}"
+                );
+                assert_eq!(r.p2().position.x.raw - r.p1().position.x.raw, gap * PX);
+
+                let mut l = Bout::mirror_with_bounds(id, 42, left, right);
+                let mirrored = l.place_in_left_corner(gap);
+                assert_eq!(
+                    mirrored,
+                    (left + 20 + 4, left + 20 + 4 + gap),
+                    "{stage} {id} {name}"
+                );
+                assert_eq!(
+                    l.world_pushbox(0).left - left * PX,
+                    4 * PX,
+                    "{stage} {id} {name}"
+                );
+                assert_eq!(l.p2().position.x.raw - l.p1().position.x.raw, gap * PX);
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 4 * 8 * 5);
+
+    // The loaded stage1 entry point uses the shipped walls.
+    let kestrel = load("kestrel");
+    let mut shipped = Bout::new(&kestrel, &kestrel, 42);
+    assert_eq!((shipped.play_left_px, shipped.play_right_px), (-188, 188));
+    assert_eq!(shipped.place_in_right_corner(43), (121, 164));
+    assert_eq!(shipped.place_in_right_corner(44), (120, 164));
+    assert_eq!(shipped.place_in_left_corner(43), (-164, -121));
+    assert_eq!(shipped.place_in_left_corner(44), (-164, -120));
+}
+
+/// Sorted release evidence from the real simulation. Every distance is raw Q8.
+fn wp8_release_evidence() -> serde_json::Value {
+    use fight_core::{CollisionResolver, GuardLevel, HurtboxQueryKind, HurtboxSelector};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let root = ContentPaths::repo_root();
+    let mut summaries = BTreeMap::new();
+    let mut ticks: BTreeMap<(String, String, String, String, i32), serde_json::Value> =
+        BTreeMap::new();
+    let mut movement = BTreeMap::new();
+
+    for stage in StageBoundsLoader::SHIPPED_STAGE_IDS {
+        let (left, right) = StageBoundsLoader::play_bounds(stage, &root).unwrap();
+        for id in SHIPPED_FIGHTER_IDS {
+            let def = load(id);
+            for facing_right in [true, false] {
+                let side = if facing_right { 1 } else { -1 };
+                let facing = if facing_right { "right" } else { "left" };
+                let setup = |gap: i32| {
+                    let mut b = Bout::with_bounds(&def, &def, gap, left, right);
+                    b.place(-side * (gap / 2), side * (gap - gap / 2));
+                    b.snap.fighters[0].facing_right = facing_right;
+                    b.snap.fighters[1].facing_right = !facing_right;
+                    b.snap.fighters[0].meter = MatchRules::METER_CAP;
+                    b
+                };
+
+                // Neutral jump and forward walk evidence for each profile.
+                let mut j = setup(120);
+                let start = j.p1().position;
+                let mut apex = 0;
+                let mut landed = None;
+                let mut airborne = false;
+                for t in 1..=120 {
+                    let input = if t == 1 {
+                        InputFrame::new(
+                            if facing_right { Direction::UpRight } else { Direction::UpLeft },
+                            0,
+                        )
+                    } else {
+                        NEUTRAL
+                    };
+                    j.step(input, NEUTRAL);
+                    apex = apex.max(-j.p1().position.y.raw);
+                    if j.p1().position.y.raw < 0 {
+                        airborne = true;
+                    } else if airborne {
+                        landed = Some(t);
+                        break;
+                    }
+                }
+                assert!(landed.is_some(), "{id} {stage} {facing}: jump did not land");
+                movement.insert(
+                    (id.to_string(), facing.to_string(), stage.to_string()),
+                    json!({
+                        "fighter": id, "facing": facing, "stage": stage,
+                        "forwardJumpTravelRaw": (j.p1().position.x.raw - start.x.raw) * side,
+                        "forwardJumpApexRaw": apex,
+                        "forwardJumpLandingTick": landed,
+                    }),
+                );
+
+                for m in &def.moves {
+                    let mut outcomes = BTreeMap::new();
+                    for mode in ["hit", "block", "whiff"] {
+                        let gap = if mode == "whiff" { 2 * (right - 24) } else { 44 };
+                        let mut b = setup(gap);
+                        FighterStateMachine::begin_attack(&mut b.snap.fighters[0], m);
+                        let start_x = b.p1().position.x.raw;
+                        let guard = if mode == "block" {
+                            let d = match (m.guard_level == GuardLevel::Low, facing_right) {
+                                (true, true) => Direction::DownRight,
+                                (true, false) => Direction::DownLeft,
+                                (false, true) => Direction::Right,
+                                (false, false) => Direction::Left,
+                            };
+                            InputFrame::new(d, 0)
+                        } else {
+                            NEUTRAL
+                        };
+                        let mut first_active = None;
+                        let mut last_active = None;
+                        let mut recovery = None;
+                        let mut contact = None;
+                        let mut contact_kind = String::new();
+                        let mut free_at: [Option<i32>; 2] = [None, None];
+                        let mut apex = 0;
+                        let mut launches = 0;
+                        let mut slide = 0;
+                        let mut min_wall = i32::MAX;
+                        let mut min_gap = i32::MAX;
+                        let mut vulnerable_reach: Option<i32> = None;
+                        let mut end_tick = 0;
+                        let limit = (m.startup + m.active + m.recovery + 180).max(240);
+
+                        for t in 0..=limit {
+                            let before = b.snap.fighters.clone();
+                            if t > 0 {
+                                b.step(NEUTRAL, guard);
+                            }
+                            end_tick = t;
+                            let a = b.p1().clone();
+                            let d = b.p2().clone();
+                            let own = a.active_move_id == m.id
+                                && FighterStateMachine::is_attack_state(a.kind);
+                            if own {
+                                match a.kind {
+                                    Kind::AttackActive => {
+                                        first_active.get_or_insert(t);
+                                        last_active = Some(t);
+                                    }
+                                    Kind::AttackRecovery => {
+                                        recovery.get_or_insert(t);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if t > 0 && contact.is_none() {
+                                if let Some(e) = b.snap.events.iter().find(|e| {
+                                    e.attacker == PlayerSlot::P1
+                                        && matches!(
+                                            e.kind,
+                                            GameEventKind::Hit
+                                                | GameEventKind::Block
+                                                | GameEventKind::Chip
+                                                | GameEventKind::ThrowHit
+                                        )
+                                }) {
+                                    contact = Some(t);
+                                    contact_kind = format!("{:?}", e.kind);
+                                }
+                            }
+                            if d.launch_active
+                                && (!before[1].launch_active || d.juggle_count > before[1].juggle_count)
+                            {
+                                launches += 1;
+                            }
+                            if t > 0 && before[1].pushback_remaining != 0 {
+                                slide += (d.position.x.raw - before[1].position.x.raw) * side;
+                            }
+                            apex = apex.max(-a.position.y.raw).max(-d.position.y.raw);
+                            let bodies = [0usize, 1].map(|i| {
+                                let f = &b.snap.fighters[i];
+                                BoxMath::world_box(
+                                    f.position.x.raw,
+                                    f.position.y.raw,
+                                    CollisionResolver::resolved_pushbox(f, &def),
+                                    f.facing_right,
+                                )
+                            });
+                            let mut wall = i32::MAX;
+                            for body in bodies {
+                                wall = wall
+                                    .min(body.left - left * PX)
+                                    .min(right * PX - body.right);
+                            }
+                            assert!(wall >= 0, "{id} {} {stage} {facing}: body escaped", m.id);
+                            min_wall = min_wall.min(wall);
+                            let separation = if facing_right {
+                                bodies[1].left - bodies[0].right
+                            } else {
+                                bodies[0].left - bodies[1].right
+                            };
+                            min_gap = min_gap.min(separation);
+                            let reach = HurtboxSelector::select(
+                                &a,
+                                &def,
+                                a.state_tick,
+                                a.attack_contact,
+                                HurtboxQueryKind::Strike,
+                            )
+                            .all()
+                            .into_iter()
+                            .filter(|h| h.w > 0 && h.h > 0)
+                            .map(|h| if a.facing_right { h.x + h.w } else { -h.x })
+                            .max();
+                            if own {
+                                if let Some(r) = reach {
+                                    vulnerable_reach =
+                                        Some(vulnerable_reach.map_or(r, |v| v.max(r)));
+                                }
+                            }
+                            if mode == "whiff" && (own || t == 0) {
+                                ticks.insert(
+                                    (
+                                        id.to_string(),
+                                        m.id.clone(),
+                                        facing.to_string(),
+                                        stage.to_string(),
+                                        t,
+                                    ),
+                                    json!({
+                                        "fighter": id, "move": m.id, "facing": facing,
+                                        "stage": stage, "tick": t,
+                                        "state": format!("{:?}", a.kind),
+                                        "moveTick": a.state_tick,
+                                        "travelRaw": (a.position.x.raw - start_x) * side,
+                                        "yRaw": a.position.y.raw,
+                                        "wallClearanceRaw": wall,
+                                        "pushboxGapRaw": separation,
+                                        "vulnerableReachPx": reach,
+                                    }),
+                                );
+                            }
+                            if contact.is_some() && t > contact.unwrap() {
+                                for (i, f) in [&a, &d].into_iter().enumerate() {
+                                    if is_free(f) {
+                                        free_at[i].get_or_insert(t);
+                                    }
+                                }
+                            }
+                            if t > 0
+                                && !own
+                                && is_free(&a)
+                                && (is_free(&d) || contact.is_none() && t > m.startup + m.active + m.recovery + 60)
+                                && d.pushback_remaining == 0
+                            {
+                                break;
+                            }
+                        }
+                        if mode == "hit"
+                            && m.input_kind == MoveInputKind::Normal
+                            && m.guard_level != GuardLevel::ThrowAttack
+                        {
+                            assert_eq!(
+                                contact, first_active,
+                                "{id} {} {stage} {facing}: normal must connect on its first active tick",
+                                m.id
+                            );
+                            assert!(contact.is_some());
+                        }
+                        if mode == "whiff" {
+                            assert!(
+                                contact.is_none(),
+                                "{id} {} {stage} {facing}: whiff trial made contact",
+                                m.id
+                            );
+                        }
+                        let adv = match free_at {
+                            [Some(a), Some(d)] => Some(d - a),
+                            _ => None,
+                        };
+                        outcomes.insert(
+                            mode,
+                            json!({
+                                "firstActive": first_active,
+                                "lastActive": last_active,
+                                "recovery": recovery,
+                                "contactTick": contact,
+                                "contact": contact_kind,
+                                "advantage": adv,
+                                "travelRaw": (b.p1().position.x.raw - start_x) * side,
+                                "apexRaw": apex,
+                                "defenderSlideRaw": slide,
+                                "launchCount": launches,
+                                "minWallClearanceRaw": min_wall,
+                                "minPushboxGapRaw": min_gap,
+                                "vulnerableReachPx": vulnerable_reach,
+                                "endTick": end_tick,
+                                "finalHash": format!("{:#018x}", StateHash::hash(&b.snap)),
+                            }),
+                        );
+                    }
+                    summaries.insert(
+                        (id.to_string(), m.id.clone(), facing.to_string(), stage.to_string()),
+                        json!({
+                            "fighter": id, "move": m.id, "facing": facing, "stage": stage,
+                            "migrated": m.frames.hurt_by_tick.is_some(),
+                            "outcomes": outcomes,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    json!({
+        "schemaVersion": 1,
+        "movement": movement.into_values().collect::<Vec<_>>(),
+        "moves": summaries.into_values().collect::<Vec<_>>(),
+        "ticks": ticks.into_values().collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn wp8_sorted_release_evidence_report() {
+    let report = wp8_release_evidence();
+    let moves = report["moves"].as_array().unwrap();
+    let expected: usize = SHIPPED_FIGHTER_IDS
+        .iter()
+        .map(|id| load(id).moves.len())
+        .sum::<usize>()
+        * 2
+        * 4;
+    assert_eq!(moves.len(), expected);
+    let launches: i64 = moves
+        .iter()
+        .map(|m| m["outcomes"]["hit"]["launchCount"].as_i64().unwrap())
+        .sum();
+    assert!(launches > 0, "the shipped Kestrel launcher must launch");
+    println!(
+        "WP8-EVIDENCE move_rows={} tick_rows={} launch_count={launches}",
+        moves.len(),
+        report["ticks"].as_array().unwrap().len()
+    );
+    if let Some(path) = std::env::var_os("WP8_EVIDENCE_OUT") {
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_absolute() && !path.starts_with(ContentPaths::repo_root()));
+        std::fs::write(path, serde_json::to_vec(&report).unwrap()).expect("write evidence");
     }
 }

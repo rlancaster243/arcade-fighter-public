@@ -6,6 +6,8 @@
   "height": 216,
   "texelScale": 2,
   "floorY": 32,
+  "leftBound": -16,
+  "rightBound": 400,
   "cameraBounds": {
     "left": 0,
     "right": 384

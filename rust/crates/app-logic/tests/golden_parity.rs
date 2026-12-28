@@ -280,6 +280,16 @@ fn legacy_script_frames() -> Vec<[InputFrame; 2]> {
 }
 
 fn run_scenario(scenario: &Scenario, repo_root: &Path) -> Vec<u64> {
+    run_scenario_traced(scenario, repo_root, &mut |_, _| {})
+}
+
+/// Runs the unchanged catalog scenario and observes every sample with the input that produced it.
+fn run_scenario_traced(
+    scenario: &Scenario,
+    repo_root: &Path,
+    observe: &mut dyn FnMut(&fight_core::GameSnapshot, Option<[InputFrame; 2]>),
+) -> Vec<u64> {
+    let mut last_input: Option<[InputFrame; 2]> = None;
     let p1 = FighterLoader::load_fighter(&ContentPaths::fighter_directory(
         &scenario.fighters[0],
         repo_root,
@@ -315,10 +325,13 @@ fn run_scenario(scenario: &Scenario, repo_root: &Path) -> Vec<u64> {
             let mut hashes = Vec::with_capacity(limit + 1);
             for i in 0..limit {
                 hashes.push(snap.state_hash());
+                observe(&snap, last_input);
                 let frames = fixture.input_frames(i);
+                last_input = Some(frames);
                 sim.step(&frames, &mut snap);
             }
             hashes.push(snap.state_hash());
+                observe(&snap, last_input);
             hashes
         }
         "cpu" => {
@@ -352,16 +365,19 @@ fn run_scenario(scenario: &Scenario, repo_root: &Path) -> Vec<u64> {
             let mut ticks = 0;
             while ticks < limit && !snap.rules.match_over {
                 hashes.push(snap.state_hash());
+                observe(&snap, last_input);
                 let mut rng = snap.rng;
                 let frames = [
                     ai1.inputs(PlayerSlot::P1, &snap, &mut rng),
                     ai2.inputs(PlayerSlot::P2, &snap, &mut rng),
                 ];
                 snap.rng = rng;
+                last_input = Some(frames);
                 sim.step(&frames, &mut snap);
                 ticks += 1;
             }
             hashes.push(snap.state_hash());
+                observe(&snap, last_input);
             hashes
         }
         "script" => {
@@ -399,9 +415,12 @@ fn run_scenario(scenario: &Scenario, repo_root: &Path) -> Vec<u64> {
             let mut hashes = Vec::with_capacity(frames.len() + 1);
             for tick in &frames {
                 hashes.push(snap.state_hash());
-                sim.step(tick, &mut snap);
+                observe(&snap, last_input);
+                last_input = Some(*tick);
+            sim.step(tick, &mut snap);
             }
             hashes.push(snap.state_hash());
+                observe(&snap, last_input);
             hashes
         }
         other => panic!("unknown scenario kind: {other}"),
@@ -529,6 +548,191 @@ fn balance_sim_all_16_reports_decode_and_roster_driver_is_deterministic() {
         );
     }
     assert_eq!(total_historical_matches, 2000);
+}
+
+/// Read-only evidence dump for drift attribution. It never writes the golden catalog.
+/// WP8_TRACE_ROOT optionally selects a separate content root containing a tuning trial.
+#[test]
+fn wp8_golden_trace_is_repeatable_and_greybox_replays_match() {
+    let root = ContentPaths::repo_root();
+    let content = std::env::var_os("WP8_TRACE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.clone());
+    let catalog = load_catalog(&root);
+    assert_eq!(catalog.scenarios.len(), 10);
+    let mut output = BTreeMap::new();
+    for scenario in &catalog.scenarios {
+        let mut samples = Vec::new();
+        let hashes = run_scenario_traced(scenario, &content, &mut |snap, input| {
+            samples.push(serde_json::json!({
+                "hash": format!("{:#018x}", snap.state_hash()),
+                "input": input,
+                "snapshot": snap,
+            }));
+        });
+        assert_eq!(hashes, run_scenario(scenario, &content), "{} repeat", scenario.id);
+        assert_eq!(samples.len(), hashes.len());
+        if content == root
+            && (scenario.id == "replay-greybox-idle" || scenario.id == "replay-greybox-short")
+        {
+            assert_eq!(hashes, scenario.tick_hashes, "{} must remain identical", scenario.id);
+        }
+        output.insert(
+            scenario.id.clone(),
+            serde_json::json!({
+                "kind": scenario.kind,
+                "stage": scenario.stage_id,
+                "fighters": scenario.fighters,
+                "samples": samples,
+            }),
+        );
+    }
+    if let Some(path) = std::env::var_os("WP8_TRACE_OUT") {
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_absolute(), "WP8_TRACE_OUT must be absolute");
+        assert!(
+            !path.starts_with(&root),
+            "write evidence outside the repository"
+        );
+        fs::write(path, serde_json::to_vec(&output).unwrap()).expect("write trace evidence");
+    }
+}
+
+
+/// Real input scripts for the four fighters that are outside the frozen ten-scenario catalog.
+#[test]
+fn wp8_extra_scripts_cover_solis_vance_vesper_and_kuroi() {
+    let root = ContentPaths::repo_root();
+    let catalog = load_catalog(&root);
+    let mut report = BTreeMap::new();
+    for id in ["solis", "vance", "vesper", "kuroi"] {
+        assert!(catalog.scenarios.iter().all(|s| !s.fighters.iter().any(|f| f == id)));
+        let def = FighterLoader::load_fighter(&ContentPaths::fighter_directory(id, &root)).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(
+            &fs::read(ContentPaths::fighter_directory(id, &root).join("fighter.json")).unwrap(),
+        )
+        .unwrap();
+        for stage in fight_core::StageBoundsLoader::SHIPPED_STAGE_IDS {
+            for facing_right in [true, false] {
+                let side = if facing_right { 1 } else { -1 };
+                let (left, right) = fight_core::StageBoundsLoader::play_bounds(stage, &root).unwrap();
+                for m in data["moves"].as_array().unwrap() {
+                    let move_id = m["id"].as_str().unwrap();
+                    let input = &m["input"];
+                    let button = match input["button"].as_str().unwrap() {
+                        "LP" | "P" => Button::LightPunch,
+                        "HP" => Button::HeavyPunch,
+                        "LK" | "K" => Button::LightKick,
+                        "HK" => Button::HeavyKick,
+                        "LP+LK" => Button::LightPunch,
+                        other => panic!("{id} {move_id}: unknown button {other}"),
+                    };
+                    let mut frames = match input.get("motion").and_then(|v| v.as_str()) {
+                        Some("236") => qcf(button, facing_right),
+                        Some("214") => qcb(button, facing_right),
+                        Some("623") => dp(button, facing_right),
+                        Some("236236") => super236(button, facing_right),
+                        None => vec![InputFrame::new(Direction::Neutral, 1 << (button as u8))],
+                        Some(other) => panic!("{id} {move_id}: unknown motion {other}"),
+                    };
+                    if input["button"] == "LP+LK" {
+                        frames = vec![toss()];
+                    }
+                    let run = || {
+                        let (mut sim, _) = MatchSimulationFactory::make(
+                            id, &def, id, &def, stage, &root,
+                        )
+                        .unwrap();
+                        let mut snap = MatchSimulationFactory::match_snapshot(
+                            42, &def, &def, vec![id.into(), id.into()],
+                        );
+                        snap.fighters[0].position.x = Fixed::from_pixels(-22 * side);
+                        snap.fighters[1].position.x = Fixed::from_pixels(22 * side);
+                        snap.fighters[0].facing_right = facing_right;
+                        snap.fighters[1].facing_right = !facing_right;
+                        snap.fighters[0].meter = MatchRules::METER_CAP;
+                        let mut hashes = vec![snap.state_hash()];
+                        let mut started = None;
+                        let mut contact = None;
+                        let mut events = Vec::new();
+                        for t in 1..=140 {
+                            let f = frames.get(t - 1).copied().unwrap_or_default();
+                            sim.step(&[f, InputFrame::default()], &mut snap);
+                            if snap.fighters[0].active_move_id == move_id {
+                                started.get_or_insert(t);
+                            }
+                            for e in &snap.events {
+                                if e.attacker == PlayerSlot::P1
+                                    && matches!(
+                                        e.kind,
+                                        fight_core::GameEventKind::Hit
+                                            | fight_core::GameEventKind::ThrowHit
+                                            | fight_core::GameEventKind::Block
+                                            | fight_core::GameEventKind::Chip
+                                    )
+                                {
+                                    contact.get_or_insert(t);
+                                    events.push(format!("{:?}", e.kind));
+                                }
+                            }
+                            for f in &snap.fighters {
+                                let body = fight_core::BoxMath::world_box(
+                                    f.position.x.raw,
+                                    f.position.y.raw,
+                                    fight_core::CollisionResolver::resolved_pushbox(f, &def),
+                                    f.facing_right,
+                                );
+                                assert!(
+                                    body.left >= left * Fixed::SCALE
+                                        && body.right <= right * Fixed::SCALE,
+                                    "{id} {move_id} {stage}: body escaped"
+                                );
+                            }
+                            hashes.push(snap.state_hash());
+                        }
+                        (hashes, started, contact, events, snap.fighters[1].health)
+                    };
+                    let a = run();
+                    let b = run();
+                    assert_eq!(a, b, "{id} {move_id} {stage}: script is not deterministic");
+                    let facing = if facing_right { "right" } else { "left" };
+                    assert!(
+                        a.1.is_some(),
+                        "{id} {move_id} {stage} {facing}: real input did not start the move"
+                    );
+                    report.insert(
+                        format!("{id}/{move_id}/{facing}/{stage}"),
+                        serde_json::json!({
+                            "fighter": id, "move": move_id, "facing": facing, "stage": stage,
+                            "startedTick": a.1, "contactTick": a.2, "events": a.3,
+                            "defenderHealth": a.4,
+                            "finalHash": format!("{:#018x}", a.0.last().unwrap()),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    let contacts = report.values().filter(|v| !v["contactTick"].is_null()).count();
+    println!("WP8-EXTRA-SCRIPTS scripts={} contacts={contacts}", report.len());
+    for (key, row) in &report {
+        let evasion = matches!(
+            (row["fighter"].as_str().unwrap(), row["move"].as_str().unwrap()),
+            ("vesper", "sp_hollow_lk" | "sp_hollow_hk")
+                | ("kuroi", "sp_ghostwire_lk" | "sp_ghostwire_hk")
+        );
+        assert_eq!(
+            row["contactTick"].is_null(),
+            evasion,
+            "{key}: only evasion moves may finish without contact at close range"
+        );
+    }
+    assert_eq!(contacts, report.len() - 32);
+    if let Some(path) = std::env::var_os("WP8_EXTRA_OUT") {
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_absolute() && !path.starts_with(&root));
+        fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
+    }
 }
 
 #[test]

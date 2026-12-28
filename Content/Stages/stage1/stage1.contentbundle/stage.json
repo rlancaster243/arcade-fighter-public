@@ -24,7 +24,7 @@
     }
   ],
   "floorY": 180,
-  "leftBound": 20,
-  "rightBound": 364,
+  "leftBound": 4,
+  "rightBound": 380,
   "description": "Open quarry floor with glacier walls and a distant forge glow."
 }

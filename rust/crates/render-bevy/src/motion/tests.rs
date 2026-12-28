@@ -684,10 +684,12 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
                     end += 1;
                 }
             }
+            let mut wp8_drift: Option<f32> = None;
             if end - start >= 2 {
                 let xs = (start..end).map(|tick| joint(tick, support).x);
                 let excursion = xs.clone().fold(f32::NEG_INFINITY, f32::max)
                     - xs.fold(f32::INFINITY, f32::min);
+                wp8_drift = Some(excursion * WP6_PX_PER_METER);
                 println!(
                     "{id} {} {clip}: {support} planted ticks {start}..{end} (end exclusive), world-X peak-to-peak {excursion:.5} m",
                     m.id
@@ -703,6 +705,25 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
                 joint(contact, "RightHand")
             );
             wp6_verify_shipped_rig_boxes(&def, m, &poses, snap.fighters[0].position, moves == 0);
+            let checked = wp8_verify_actual_move_boxes(&def, m, &poses, snap.fighters[0].position);
+            if std::env::var_os("WP8_RIG_EVIDENCE").is_some() {
+                println!(
+                    "WP8RIG {{\"fighter\":{id:?},\"move\":{:?},\"clip\":{clip:?},\"clipContactTick\":{contact},\"supportFoot\":{support:?},\"supportFootDriftPx\":{},\"shippedBoxTicksChecked\":{checked}}}",
+                    m.id,
+                    wp8_drift.map_or_else(|| "null".to_string(), |v| format!("{v:.4}"))
+                );
+            }
+            if std::env::var_os("WP8_RIG_DUMP").is_some() {
+                let anchor = snap.fighters[0].position;
+                for (tick, pose) in poses.iter().enumerate() {
+                    let local = wp8_collect_local_joints(pose, anchor, true);
+                    println!(
+                        "WP8MOVE {{\"fighter\":{id:?}, \"move\":{:?}, \"clip\":{clip:?}, \"tick\":{tick}, \"joints\":{}}}",
+                        m.id,
+                        wp8_joints_json(&local)
+                    );
+                }
+            }
             if clip.contains("kick") {
                 let (cocked, out) = (joint(0, "RightFoot"), right);
                 assert!(out.y > height * 0.3, "{id} {} foot at {}", m.id, out.y);
@@ -772,6 +793,7 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
             }
             assert!(cancelled, "{id} facing right={facing_right}: no cancel");
         }
+        wp8_measure_states(&mut stage, id, &def);
         wp5_measure_shipped_rig_travel(&mut stage, id, &def, height);
         fighters += 1;
     }
@@ -835,8 +857,10 @@ fn backdash_stride_and_hop_end_at_the_last_moving_sample_from_real_builder_outpu
 
     let n = samples[0].0.tick + samples[0].0.remaining;
     let l = n - 5;
-    assert_eq!(n, 16);
-    assert_eq!(l, 11);
+    let kestrel = MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+    assert_eq!(n, kestrel.movement.dash_back_pct.len() as i32);
+    assert_eq!(n, 14, "Kestrel ships the Quick backdash");
+    assert_eq!(l, 9);
     assert_eq!(samples.len(), n as usize);
     for (i, (m, ..)) in samples.iter().enumerate() {
         assert_eq!(m.tick, i as i32);
@@ -978,10 +1002,10 @@ fn custom_length_backdash_stride_and_hop_end_at_the_last_moving_sample() {
         let mut builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
             app_logic::FighterDefinitionMap::keyed_by_roster_pick(&id, &def, &id, &def),
         );
-        let mut step = |sim: &mut Simulation,
-                        snap: &mut GameSnapshot,
-                        builder: &mut app_logic::RenderSnapshotBuilder,
-                        stick: Direction| {
+        let step = |sim: &mut Simulation,
+                    snap: &mut GameSnapshot,
+                    builder: &mut app_logic::RenderSnapshotBuilder,
+                    stick: Direction| {
             let inputs = [InputFrame::new(stick, 0), InputFrame::new(Direction::Neutral, 0)];
             sim.step(&inputs, snap);
             builder.build(snap, "stage1", 1. / 60.)
@@ -1958,6 +1982,212 @@ fn wp6_verify_shipped_rig_boxes(
     }
 }
 
+/// Checks the hurtboxes actually shipped for a migrated move against the sampled real rig.
+fn wp8_verify_actual_move_boxes(
+    def: &fight_core::FighterDef,
+    m: &fight_core::MoveDef,
+    poses: &[std::collections::BTreeMap<String, Vec3>],
+    anchor: fight_core::Vec2,
+) -> usize {
+    use fight_core::{BoxMath, FighterState, FighterStateKind, HurtboxQueryKind, HurtboxSelector};
+    let Some(by_tick) = m.frames.hurt_by_tick.as_ref() else {
+        return 0;
+    };
+    let mut checked = 0;
+    for (t, pose) in poses.iter().enumerate().take(by_tick.len()) {
+        let kind = fight_core::MovePhaseMath::attack_phase(t as i32, m)
+            .map(fight_core::MovePhaseMath::attack_kind)
+            .unwrap_or(FighterStateKind::Idle);
+        let fighter = FighterState {
+            kind,
+            position: anchor,
+            active_move_id: m.id.clone(),
+            state_tick: t as i32,
+            facing_right: true,
+            ..Default::default()
+        };
+        let sel = HurtboxSelector::select(
+            &fighter,
+            def,
+            t as i32,
+            false,
+            HurtboxQueryKind::Strike,
+        );
+        if m.invulnerable_frames.contains(&(t as i32)) {
+            assert!(
+                sel.explicitly_invulnerable && sel.all().is_empty(),
+                "{} {} tick {t}: shipped invulnerability lost",
+                def.id,
+                m.id
+            );
+            continue;
+        }
+        if by_tick[t].is_none() {
+            continue;
+        }
+        let union: Vec<_> = sel
+            .all()
+            .into_iter()
+            .map(|b| BoxMath::world_box(anchor.x.raw, anchor.y.raw, b, true))
+            .collect();
+        let limb = ["LeftHand", "RightHand", "LeftFoot", "RightFoot"]
+            .into_iter()
+            .max_by(|a, b| pose[*a].x.total_cmp(&pose[*b].x))
+            .unwrap();
+        for key in ["Head", "Hips", limb] {
+            assert!(
+                wp6_joint_within_world_union(pose[key], &union, 3.0),
+                "{} {} tick {t}: {key} outside shipped hurtboxes (>3 px)",
+                def.id,
+                m.id
+            );
+        }
+        checked += 1;
+    }
+    checked
+}
+
+struct Wp8StateSample {
+    tick: usize,
+    joints: Vec<(&'static str, (f32, f32))>,
+}
+
+fn wp8_collect_local_joints(
+    joints: &std::collections::BTreeMap<String, Vec3>,
+    anchor: fight_core::Vec2,
+    facing_right: bool,
+) -> Vec<(&'static str, (f32, f32))> {
+    const NAMES: [&str; 6] = [
+        "Head",
+        "Hips",
+        "LeftHand",
+        "RightHand",
+        "LeftFoot",
+        "RightFoot",
+    ];
+    let mut out = Vec::with_capacity(NAMES.len());
+    for name in NAMES {
+        if let Some(&v) = joints.get(name) {
+            let (x, y) = wp6_joint_to_local_px(v, anchor.x.raw, anchor.y.raw, facing_right);
+            if x.is_finite() && y.is_finite() {
+                out.push((name, (x, y)));
+            }
+        }
+    }
+    out
+}
+
+fn wp8_joints_json(joints: &[(&'static str, (f32, f32))]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::from("{");
+    for (i, (name, (x, y))) in joints.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "\"{name}\":[{x:?},{y:?}]");
+    }
+    s.push('}');
+    s
+}
+
+fn wp8_measure_states(stage: &mut Stage, id: &str, def: &fight_core::FighterDef) {
+    use fight_core::{Direction, FighterStateKind, Fixed, InputFrame};
+    let root = ContentPaths::repo_root();
+    let dump = std::env::var_os("WP8_RIG_DUMP").is_some();
+    let states = [
+        ("idle", FighterStateKind::Idle, Direction::Neutral, 6usize),
+        (
+            "walkForward",
+            FighterStateKind::WalkForward,
+            Direction::Right,
+            6,
+        ),
+        ("walkBack", FighterStateKind::WalkBack, Direction::Left, 6),
+        ("crouch", FighterStateKind::Crouch, Direction::Down, 6),
+        ("airborne", FighterStateKind::Airborne, Direction::Up, 0),
+    ];
+    let mut clock = 2_000_000;
+    for (name, target, dir, skip) in states {
+        let mut sim = MatchSimulationFactory::make(id, def, id, def, "stage1", &root)
+            .unwrap()
+            .0;
+        let mut live =
+            MatchSimulationFactory::match_snapshot(1, def, def, vec![id.into(), id.into()]);
+        live.fighters[0].position.x = Fixed::from_pixels(-40);
+        live.fighters[1].position.x = Fixed::from_pixels(140);
+        live.fighters[0].facing_right = true;
+        live.fighters[1].facing_right = false;
+        live.tick = clock;
+        clock += 1000;
+        stage.builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+            app_logic::FighterDefinitionMap::keyed_by_roster_pick(id, def, id, def),
+        );
+        let mut matched = 0usize;
+        let mut samples: Vec<Wp8StateSample> = Vec::new();
+        for tick in 0..70 {
+            let stick = if target == FighterStateKind::Airborne && tick > 0 {
+                Direction::Neutral
+            } else {
+                dir
+            };
+            let inputs = [
+                InputFrame::new(stick, 0),
+                InputFrame::new(Direction::Neutral, 0),
+            ];
+            sim.step(&inputs, &mut live);
+            stage.show(&live);
+            if live.fighters[0].kind == target {
+                matched += 1;
+                if matched > skip {
+                    let joints =
+                        wp8_collect_local_joints(&stage.joints(), live.fighters[0].position, true);
+                    samples.push(Wp8StateSample { tick, joints });
+                }
+            }
+        }
+        assert!(
+            !samples.is_empty(),
+            "{id} {name}: collected no samples (matched {matched}, skip {skip})"
+        );
+        let boxes = &def
+            .hurtboxes
+            .iter()
+            .find(|h| h.state == target)
+            .unwrap_or_else(|| panic!("{id} {name}: missing hurt set"))
+            .boxes;
+        for s in &samples {
+            assert_eq!(s.joints.len(), 6, "{id} {name} tick {}: missing joints", s.tick);
+            for &(joint, (x, y)) in &s.joints {
+                assert!(
+                    boxes.iter().any(|b| {
+                        x >= (b.x - 3) as f32
+                            && x <= (b.x + b.w + 3) as f32
+                            && y >= (b.y - 3) as f32
+                            && y <= (b.y + b.h + 3) as f32
+                    }),
+                    "{id} {name} tick {}: {joint} ({x}, {y}) outside shipped hurt set",
+                    s.tick
+                );
+            }
+        }
+        if std::env::var_os("WP8_RIG_EVIDENCE").is_some() {
+            println!(
+                "WP8RIGSTATE {{\"fighter\":{id:?},\"state\":{name:?},\"samples\":{}}}",
+                samples.len()
+            );
+        }
+        if dump {
+            for s in &samples {
+                println!(
+                    "WP8STATE {{\"fighter\":{id:?}, \"state\":{name:?}, \"tick\":{}, \"joints\":{}}}",
+                    s.tick,
+                    wp8_joints_json(&s.joints)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn wp6_headless_diagnostic_grid_quantization_mirror_and_union_check() {
     use fight_core::{
@@ -2078,4 +2308,191 @@ fn wp6_headless_diagnostic_grid_quantization_mirror_and_union_check() {
             }
         }
     }
+}
+
+/// WP-7 camera gate applied to every shipped release profile on every shipped stage.
+#[test]
+fn wp8_camera_gate_frames_every_release_profile_on_every_stage() {
+    use crate::arena;
+    use fight_core::{Fixed, StageBoundsLoader};
+
+    fn apex(velocity_y: i32, gravity: i32) -> i32 {
+        let mut sum = 0;
+        let mut i = 1;
+        loop {
+            let step = -velocity_y - i * gravity;
+            if step <= 0 {
+                return -sum;
+            }
+            sum += step;
+            i += 1;
+        }
+    }
+
+    let root = ContentPaths::repo_root();
+    let px = Fixed::SCALE;
+    let placeholder = MeshyManifest::placeholder_default();
+    let loaded = MeshyManifest::load_from_dir_or_default(None).manifest;
+    let mut checked = 0usize;
+    let mut max_distance = 0.0f32;
+    let mut launch_cache: std::collections::BTreeMap<(String, String), i32> =
+        std::collections::BTreeMap::new();
+
+    for stage in StageBoundsLoader::SHIPPED_STAGE_IDS {
+        let (left, right) = StageBoundsLoader::play_bounds(stage, &root).unwrap();
+        for id in SHIPPED_FIGHTER_IDS {
+            let def = MatchSimulationFactory::load_fighter(id, &root);
+            let other = MatchSimulationFactory::load_fighter("bruno", &root);
+            let jump = apex(def.jump_velocity_y, def.gravity);
+            assert!(jump >= apex(-3584, 248), "{id}: jump exceeds the WP-8 envelope");
+            let mut heights = vec![
+                ("jump", jump),
+                ("air-pop", jump + apex(-1280, def.gravity)),
+            ];
+            for m in &def.moves {
+                if let Some(l) = m.launch {
+                    // Centered launch height does not depend on the stage walls.
+                    let highest = *launch_cache
+                        .entry((id.to_string(), m.id.clone()))
+                        .or_insert_with(|| {
+                        // Measure ground and air launches against every defender in the real simulation.
+                        let mut highest = 0;
+                        let mut air_launches = 0;
+                        for defender_id in SHIPPED_FIGHTER_IDS {
+                            let defender = MatchSimulationFactory::load_fighter(defender_id, &root);
+                            for start_px in (0..=120).step_by(4) {
+                                let (mut sim, _) = MatchSimulationFactory::make(
+                                    id, &def, defender_id, &defender, stage, &root,
+                                ).unwrap();
+                                let mut snap = MatchSimulationFactory::match_snapshot(
+                                    1, &def, &defender, vec![def.id.clone(), defender.id.clone()],
+                                );
+                                snap.fighters[0].position.x = Fixed::from_pixels(-20);
+                                snap.fighters[1].position.x = Fixed::from_pixels(20);
+                                snap.fighters[0].facing_right = true;
+                                snap.fighters[1].facing_right = false;
+                                if start_px > 0 {
+                                    snap.fighters[1].kind = fight_core::FighterStateKind::Airborne;
+                                    snap.fighters[1].position.y = Fixed::from_pixels(-start_px);
+                                }
+                                fight_core::FighterStateMachine::begin_attack(&mut snap.fighters[0], m);
+                                let mut launched = false;
+                                for _ in 0..100 {
+                                    let was_airborne = snap.fighters[1].position.y.raw < 0;
+                                    sim.step(&[fight_core::InputFrame::default(); 2], &mut snap);
+                                    let d = &snap.fighters[1];
+                                    if d.launch_active {
+                                        if !launched && was_airborne {
+                                            air_launches += 1;
+                                        }
+                                        launched = true;
+                                        highest = highest.min(d.position.y.raw);
+                                    } else if launched {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        assert!(highest < 0, "{id} {}: launcher never launched", m.id);
+                        if l.air.is_some() {
+                            assert!(air_launches > 0, "{id} {}: no air launch measured", m.id);
+                        }
+                        highest
+                        });
+                    heights.push(("launch", highest));
+                }
+            }
+            let l = left - def.pushbox.x;
+            let r = right - (def.pushbox.x + def.pushbox.w);
+            let placements = [
+                ("left-corner", l, l + 44),
+                ("right-corner", r - 44, r),
+                ("wide", l, r),
+                ("center", -52, 48),
+            ];
+            let snap = MatchSimulationFactory::match_snapshot(
+                1, &def, &other, vec![def.id.clone(), other.id.clone()],
+            );
+            let mut builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+                app_logic::FighterDefinitionMap::keyed_by_roster_pick(id, &def, "bruno", &other),
+            );
+            let base = builder.build(&snap, stage, 1. / 60.);
+
+            for (placement, x0, x1) in placements {
+                for &(height_name, height) in &heights {
+                    for slot in 0..2 {
+                        let mut s = base.clone();
+                        s.stage_id = stage.into();
+                        for (i, x) in [x0, x1].into_iter().enumerate() {
+                            let y = if i == slot { height } else { 0 };
+                            let f = &mut s.fighters[i];
+                            let (sx, sy) = app_logic::WorldToScene::point(x * px, y);
+                            f.sim_x_raw = x * px;
+                            f.sim_y_raw = y;
+                            f.scene_x = sx;
+                            f.scene_y = sy;
+                        }
+                        for (manifest_name, manifest) in [("placeholder", &placeholder), ("loaded", &loaded)] {
+                            for aspect in [1.2f32, 384.0 / 216.0, 2.4] {
+                                let label = format!(
+                                    "{stage}/{id}/{placement}/{height_name}/slot{slot}/{manifest_name}/aspect{aspect}"
+                                );
+                                s.camera.shake_x = 0.0;
+                                s.camera.shake_y = 0.0;
+                                let unshaken = arena::evaluate_camera_framing(&s, manifest, aspect);
+                                assert!(
+                                    !unshaken.clamped && unshaken.uncapped_distance <= arena::MAX_DISTANCE,
+                                    "{label}: required distance {} exceeded cap",
+                                    unshaken.uncapped_distance
+                                );
+                                max_distance = max_distance.max(unshaken.uncapped_distance);
+                                for (shake_x, shake_y) in [
+                                    (0.0, 0.0), (4.0, -2.0), (-4.0, 2.0), (4.0, 2.0), (-4.0, -2.0),
+                                ] {
+                                    s.camera.shake_x = shake_x;
+                                    s.camera.shake_y = shake_y;
+                                    let framing = arena::evaluate_camera_framing(&s, manifest, aspect);
+                                    assert!(!framing.clamped, "{label}: cap clipped shaken fit");
+                                    let cam = framing.position;
+                                    assert!(
+                                        (cam.z - unshaken.position.z).abs() < 1e-6,
+                                        "{label}: zoom pulse"
+                                    );
+                                    let half_h = (216. / crate::PIXELS_PER_METER * 0.5)
+                                        * (cam.z / arena::DISTANCE);
+                                    let half_w = half_h * aspect.clamp(1.2, 2.4);
+                                    for f in &s.fighters {
+                                        let p = arena::world_raw(f.sim_x_raw, f.sim_y_raw);
+                                        let entry = manifest.fighter(&f.fighter_id);
+                                        let model_h = entry.map_or(1.85, |e| e.model_height_m);
+                                        let feet = entry.map_or(0.0, |e| e.feet_offset_y);
+                                        assert!(
+                                            p.x - arena::HORIZONTAL_EDGE_MARGIN >= cam.x - half_w - 1e-4,
+                                            "{label}: left edge clipped"
+                                        );
+                                        assert!(
+                                            p.x + arena::HORIZONTAL_EDGE_MARGIN <= cam.x + half_w + 1e-4,
+                                            "{label}: right edge clipped"
+                                        );
+                                        assert!(
+                                            p.y + feet + model_h + arena::HEAD_CLEARANCE_M
+                                                <= cam.y + (1.0 - 2.0 * arena::HUD_TOP_FRACTION) * half_h + 1e-4,
+                                            "{label}: head clipped HUD"
+                                        );
+                                    }
+                                    assert!(
+                                        cam.y - half_h <= -arena::FLOOR_BOTTOM_MARGIN + 1e-4,
+                                        "{label}: floor clipped"
+                                    );
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("WP8-CAMERA checked_shaken_frames={checked} max_required_distance_m={max_distance:.4}");
+    assert!(checked > 0);
 }

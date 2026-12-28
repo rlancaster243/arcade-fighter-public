@@ -68,3 +68,15 @@ Any change to rules or frame data changes the golden hashes. After checking the 
 ```
 cargo test -p app-logic --test golden_parity regenerate -- --ignored
 ```
+
+## Shipped roster tuning
+
+The eight playable fighters use the movement, slide, launch and hurt-region profiles listed under "Shipped roster profiles" in [fighter-schema.md](fighter-schema.md). Greybox is unchanged.
+
+- Heavy normals spread their unchanged hit and block pushback over 20 and 18 ticks respectively. A blocked heavy can still be punished by a buffered jab.
+- Kestrel `sp_crag_lp` launches instead of knocking down. Bounce and wall splat remain disabled in shipped data.
+- Strikes against migrated moves use the per-tick anatomical regions. Throws, projectiles, counters and evasion moves without melee hitboxes retain legacy hurt selection, and explicit invulnerability still takes precedence.
+- An airborne normal extends its hitbox 34 px downward. Overlapping several hurt regions still produces one hit.
+- Corner setups place the cornered fighter 4 px from the loaded stage wall, with the opponent 43 or 44 px away.
+
+Release evidence tests cover all 64 ordered pairings on all four stages, both facings of every move, and real input scripts for Solis, Vance, Vesper and Kuroi outside the golden catalog. The ignored real-rig test checks the shipped hurt regions against sampled joints.

@@ -150,8 +150,18 @@ fn all_shipped_content_loads_and_validates() {
         let (el, er) = StageBoundsLoader::play_bounds_from_json(&embedded, stage).expect("embedded bounds");
         assert_eq!((l, r), (el, er));
     }
-    assert_eq!(StageBoundsLoader::play_bounds("stage3", &root).unwrap(), (-184, 184));
-    assert_eq!(StageBoundsLoader::play_bounds("stage4", &root).unwrap(), (-196, 196));
+    for (stage, expected) in [
+        ("stage1", (-188, 188)),
+        ("stage2", (-208, 208)),
+        ("stage3", (-200, 200)),
+        ("stage4", (-212, 212)),
+    ] {
+        assert_eq!(
+            StageBoundsLoader::play_bounds(stage, &root).unwrap(),
+            expected,
+            "{stage}"
+        );
+    }
 }
 
 #[test]
@@ -560,7 +570,12 @@ fn missing_and_explicit_legacy_movement_profiles_give_identical_defs_and_traces(
     use serde_json::json;
 
     let (dir, fighter_bytes, sheet_bytes) = load_solis_raw_files();
-    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    let mut base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    // Legacy control: remove the shipped optional movement fields.
+    base.as_object_mut().unwrap().remove("movement");
+    for field in ["forwardX", "backX", "landingTicks"] {
+        base["jump"].as_object_mut().unwrap().remove(field);
+    }
     let walk_fwd = base["walkForward"].as_i64().unwrap() as i32;
     let walk_back = base["walkBack"].as_i64().unwrap() as i32;
 
@@ -778,10 +793,10 @@ fn stage_bounds_loader_validates_wider_trials_and_rejects_invalid_inputs() {
     let root = ContentPaths::repo_root();
     // Native vs embedded shipped limits must match exactly.
     let shipped = [
-        ("stage1", (-172, 172)),
-        ("stage2", (-192, 192)),
-        ("stage3", (-184, 184)),
-        ("stage4", (-196, 196)),
+        ("stage1", (-188, 188)),
+        ("stage2", (-208, 208)),
+        ("stage3", (-200, 200)),
+        ("stage4", (-212, 212)),
     ];
     for (stage, expected) in shipped {
         let native = StageBoundsLoader::play_bounds(stage, &root).expect(stage);
@@ -1405,7 +1420,13 @@ fn wp6_hurtbox_schema_validation_native_and_embedded() {
     let dir = ContentPaths::fighter_directory("kestrel", &root);
     let fighter_bytes = std::fs::read(dir.join("fighter.json")).unwrap();
     let sheet_bytes = std::fs::read(dir.join("sheet.json")).unwrap();
-    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    let mut base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    // Build the unextended legacy control by removing the shipped WP-8 vulnerability fields.
+    for m in base["moves"].as_array_mut().unwrap() {
+        let frames = m["frames"].as_object_mut().unwrap();
+        frames.remove("hurtByTick");
+        frames.remove("whiffByRecovery");
+    }
 
     let load_both = |val: &serde_json::Value| {
         let bytes = serde_json::to_vec(val).unwrap();
@@ -1774,6 +1795,8 @@ fn wp6_pure_selector_invulnerability_throw_scope_and_degenerate_legacy() {
     // Degenerate legacy placeholder {0,0,0,0} on active frame preserves legacy invulnerability.
     let mut legacy_def = load("kestrel");
     let lp_idx = legacy_def.moves.iter().position(|m| m.id == "norm_lp").unwrap();
+    legacy_def.moves[lp_idx].frames.hurt_by_tick = None;
+    legacy_def.moves[lp_idx].frames.whiff_by_recovery = None;
     legacy_def.moves[lp_idx].frames.hurt[0] = Hitbox::new(0, 0, 0, 0);
     let legacy_stepper =
         FighterStepper::new(BTreeMap::from([(legacy_def.id.clone(), legacy_def.clone())]));
@@ -1787,4 +1810,279 @@ fn wp6_pure_selector_invulnerability_throw_scope_and_degenerate_legacy() {
     let legacy_boxes =
         MovePhaseMath::frame_boxes(&legacy_def.moves[lp_idx], legacy_def.moves[lp_idx].startup);
     assert!(MovePhaseMath::is_invulnerable_frame(&legacy_boxes));
+}
+
+#[test]
+fn wp8_all_pairings_on_all_stages_are_deterministic_and_bodies_stay_inside() {
+    use fight_core::{BoxMath, CollisionResolver};
+
+    const TICKS: usize = 600;
+    let root = ContentPaths::repo_root();
+    let defs = SHIPPED_FIGHTER_IDS.map(load);
+    let mut matches = 0usize;
+    let mismatches = 0usize;
+    let escapes = 0usize;
+    let mut saturations = 0usize;
+
+    for stage in StageBoundsLoader::SHIPPED_STAGE_IDS {
+        let (left, right) = StageBoundsLoader::play_bounds(stage, &root).expect("stage bounds");
+        for (a, p1) in defs.iter().enumerate() {
+            for (b, p2) in defs.iter().enumerate() {
+                let seed = (a * defs.len() + b + 1) as u64;
+                let (mut sim1, mut snap1) = roster_match_on_stage(p1, p2, stage, seed);
+                let (mut sim2, mut snap2) = roster_match_on_stage(p1, p2, stage, seed);
+                let mut script = SeededRNG::new(seed);
+                let case = format!("{stage}: {} vs {}", p1.id, p2.id);
+                assert_eq!(
+                    StateHash::hash(&snap1),
+                    StateHash::hash(&snap2),
+                    "{case} tick 0"
+                );
+                for tick in 0..TICKS {
+                    let frames: [InputFrame; 2] = [0usize, 1].map(|slot| {
+                        let dir = Direction::from_raw(script.next_bounded(10) as i8);
+                        let buttons = match script.next_bounded(3) {
+                            0 => script.next_bounded(16) as u8,
+                            _ => 0,
+                        };
+                        // Every fourth 100-tick window, drive both fighters outward to the walls.
+                        if (tick / 100) % 4 == 3 {
+                            let out = if slot == 0 {
+                                Direction::Left
+                            } else {
+                                Direction::Right
+                            };
+                            return InputFrame::new(out, 0);
+                        }
+                        InputFrame::new(dir.unwrap_or_default(), buttons)
+                    });
+                    sim1.step(&frames, &mut snap1);
+                    sim2.step(&frames, &mut snap2);
+                    if StateHash::hash(&snap1) != StateHash::hash(&snap2) {
+                        panic!("{case}: hash mismatch at tick {tick}");
+                    }
+                    SnapshotInvariants::check(&snap1, [p1, p2], left, right)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    for (slot, def) in [p1, p2].into_iter().enumerate() {
+                        let f = &snap1.fighters[slot];
+                        let body = BoxMath::world_box(
+                            f.position.x.raw,
+                            f.position.y.raw,
+                            CollisionResolver::resolved_pushbox(f, def),
+                            f.facing_right,
+                        );
+                        if body.left < left * Fixed::SCALE || body.right > right * Fixed::SCALE {
+                            panic!(
+                                "{case}: slot {slot} body escaped at tick {tick}: [{}, {}] outside [{left}, {right}] px",
+                                body.left, body.right
+                            );
+                        }
+                        for v in [
+                            f.position.x.raw,
+                            f.position.y.raw,
+                            f.velocity.x.raw,
+                            f.velocity.y.raw,
+                            f.momentum_x,
+                            f.pushback_remaining,
+                        ] {
+                            if v == i32::MAX || v == i32::MIN {
+                                saturations += 1;
+                            }
+                        }
+                        assert!(
+                            f.pushback_remaining.abs() <= 2048 * Fixed::SCALE,
+                            "{case}: slide exceeds 2048 px at tick {tick}"
+                        );
+                    }
+                }
+                matches += 1;
+            }
+        }
+    }
+    println!(
+        "WP8-DETERMINISM matches={matches} ticks_per_match={TICKS} runs=2 hash_mismatches={mismatches} body_escapes={escapes} saturations={saturations}"
+    );
+    assert_eq!(matches, 64 * 4);
+    assert_eq!(mismatches, 0);
+    assert_eq!(escapes, 0);
+    assert_eq!(saturations, 0);
+}
+
+#[test]
+fn wp8_shipped_roster_profiles_match_the_tuning_table() {
+    use fight_core::{GuardLevel, LaunchVector, MovementParams, SlideProfile, StrikeStrength};
+
+    let quick_f = vec![70, 100, 100, 100, 95, 90, 80, 65, 50, 35, 20, 10];
+    let quick_b = vec![80, 100, 100, 95, 85, 70, 55, 40, 25, 10, 0, 0, 0, 0];
+    let heavy_f = vec![
+        35, 65, 85, 100, 100, 100, 95, 90, 80, 70, 60, 50, 35, 25, 15, 10,
+    ];
+    let heavy_b = vec![
+        45, 75, 95, 100, 95, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0, 0, 0, 0,
+    ];
+    // id, walk acceleration, gravity, forward jump, back jump, landing ticks, dash
+    let table = [
+        ("kestrel", 160, 256, 880, 832, 3, "quick"),
+        ("bruno", 120, 272, 800, 768, 5, "heavy"),
+        ("ilse", 136, 248, 800, 792, 4, "existing"),
+        ("rook", 128, 264, 824, 784, 4, "heavy"),
+        ("solis", 152, 256, 848, 800, 3, "existing"),
+        ("vance", 128, 272, 816, 768, 5, "heavy"),
+        ("vesper", 152, 248, 856, 832, 3, "quick"),
+        ("kuroi", 176, 264, 944, 880, 2, "quick"),
+    ];
+    assert_eq!(table.len(), SHIPPED_FIGHTER_IDS.len());
+    for (id, accel, gravity, forward, back, landing, dash) in table {
+        let def = load(id);
+        assert_eq!(
+            def,
+            FighterLoader::load_embedded_fighter(id).unwrap(),
+            "{id} embedded"
+        );
+        assert_eq!(def.movement.walk_accel_q8, accel, "{id}");
+        assert_eq!(
+            (
+                def.movement.idle_keep_q8,
+                def.movement.crouch_keep_q8,
+                def.movement.attack_keep_q8,
+                def.movement.landing_keep_q8
+            ),
+            (96, 80, 128, 112),
+            "{id}"
+        );
+        assert_eq!(def.jump_velocity_y, -3584, "{id}");
+        assert_eq!(def.gravity, gravity, "{id}");
+        assert_eq!(
+            (
+                def.movement.jump_forward_x,
+                def.movement.jump_back_x,
+                def.movement.landing_ticks
+            ),
+            (forward, back, landing),
+            "{id}"
+        );
+        let (df, db) = match dash {
+            "quick" => (quick_f.clone(), quick_b.clone()),
+            "heavy" => (heavy_f.clone(), heavy_b.clone()),
+            _ => (
+                MovementParams::LEGACY_DASH_FORWARD_PCT.to_vec(),
+                MovementParams::LEGACY_DASH_BACK_PCT.to_vec(),
+            ),
+        };
+        assert_eq!(def.movement.dash_forward_pct, df, "{id}");
+        assert_eq!(def.movement.dash_back_pct, db, "{id}");
+
+        for state in [
+            Kind::Idle,
+            Kind::WalkForward,
+            Kind::WalkBack,
+            Kind::Crouch,
+            Kind::Airborne,
+        ] {
+            let set = def.hurtboxes.iter().find(|h| h.state == state).unwrap();
+            assert!(
+                set.boxes.len() >= 3,
+                "{id} {state:?} must have anatomical regions"
+            );
+        }
+
+        let mut heavies = 0;
+        for m in &def.moves {
+            let heavy_normal = m.input_kind == MoveInputKind::Normal
+                && m.strength == StrikeStrength::Heavy
+                && m.guard_level != GuardLevel::ThrowAttack;
+            if heavy_normal {
+                heavies += 1;
+                assert_eq!(
+                    m.slide_hit,
+                    Some(SlideProfile {
+                        ticks: 20,
+                        keep_q8: 224
+                    }),
+                    "{id} {}",
+                    m.id
+                );
+                assert_eq!(
+                    m.slide_block,
+                    Some(SlideProfile {
+                        ticks: 18,
+                        keep_q8: 216
+                    }),
+                    "{id} {}",
+                    m.id
+                );
+            } else {
+                assert_eq!((m.slide_hit, m.slide_block), (None, None), "{id} {}", m.id);
+            }
+            let melee = m.projectile.is_none()
+                && m.guard_level != GuardLevel::ThrowAttack
+                && m.counter.is_none()
+                && m.frames.hit.iter().any(|b| b.w > 0 && b.h > 0);
+            if melee {
+                let hurt = m
+                    .frames
+                    .hurt_by_tick
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{id} {} is a measured melee strike", m.id));
+                assert_eq!(hurt.len() as i32, m.startup + m.active + m.recovery);
+                for t in m.startup..m.startup + m.active {
+                    assert!(
+                        hurt[t as usize].as_ref().is_some_and(|b| b.len() >= 3),
+                        "{id} {} {t}",
+                        m.id
+                    );
+                }
+                assert_eq!(
+                    m.frames.whiff_by_recovery.as_ref().map(Vec::len),
+                    Some(m.recovery as usize),
+                    "{id} {}",
+                    m.id
+                );
+            } else {
+                assert!(
+                    m.frames.hurt_by_tick.is_none(),
+                    "{id} {} stays legacy",
+                    m.id
+                );
+                assert!(
+                    m.frames.whiff_by_recovery.is_none(),
+                    "{id} {} stays legacy",
+                    m.id
+                );
+            }
+            if id == "kestrel" && m.id == "sp_crag_lp" {
+                let l = m.launch.expect("Kestrel launcher");
+                assert!(!m.knockdown);
+                assert_eq!(l.ground, Some(LaunchVector { x: 640, y: -2048 }));
+                assert_eq!(l.air, Some(LaunchVector { x: 512, y: -1536 }));
+                assert_eq!((l.gravity, l.gravity_step), (Some(256), 32));
+            } else {
+                assert!(m.launch.is_none(), "{id} {}", m.id);
+            }
+            for l in m
+                .launch
+                .iter()
+                .chain(m.hits.iter().filter_map(|h| h.launch.as_ref()))
+            {
+                assert_eq!(
+                    (l.bounce_y, l.wall_splat_ticks),
+                    (0, 0),
+                    "{id} {} secondary effect",
+                    m.id
+                );
+            }
+        }
+        assert_eq!(heavies, 2, "{id}");
+    }
+
+    let grey = load("greybox");
+    assert_eq!(
+        grey.movement,
+        MovementParams::legacy(grey.walk_forward, grey.walk_back)
+    );
+    assert_eq!(grey.gravity, 256);
+    for m in &grey.moves {
+        assert!(m.slide_hit.is_none() && m.slide_block.is_none() && m.launch.is_none());
+        assert!(m.frames.hurt_by_tick.is_none() && m.frames.whiff_by_recovery.is_none());
+    }
 }
