@@ -63,7 +63,7 @@ impl Plugin for ArcadeRenderPlugin {
             )
             .add_systems(
                 PostUpdate,
-                (fighter::strip_motion, motion::blend)
+                (fighter::strip_motion, motion::blend, motion::anchor_support_foot)
                     .chain()
                     .after(AnimationSystems)
                     .before(TransformSystems::Propagate),

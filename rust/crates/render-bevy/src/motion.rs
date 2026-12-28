@@ -336,6 +336,29 @@ pub(super) fn fade_ticks(from: MotionPhase, to: &MotionRenderState, hitstop: boo
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LegSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FootAnchor {
+    fighter_id: String,
+    round_number: i32,
+    serial: u32,
+    phase: MotionPhase,
+    active_move_id: String,
+    facing_right: bool,
+    last_sim_tick: i32,
+    last_motion_tick: i32,
+    last_sim_x_raw: i32,
+    side: Option<LegSide>,
+    anchor_x: f32,
+    anchor_y: f32,
+    last_ik: Option<(Entity, Quat, Entity, Quat)>,
+}
+
 /// Per-rig animation state, on the same entity as its `AnimationPlayer`.
 #[derive(Component, Default)]
 pub(super) struct Motion {
@@ -347,6 +370,7 @@ pub(super) struct Motion {
     /// Pose on screen when the motion began. Fading from a still pose rather than from the old
     /// clip lets a move blend into another run of the same clip, and keeps interrupted fades smooth.
     from: Vec<(Entity, Transform)>,
+    foot_anchor: FootAnchor,
 }
 
 impl Motion {
@@ -429,6 +453,288 @@ pub(super) fn blend(rigs: Query<&Motion>, mut bones: Query<&mut Transform>) {
                 pose.scale = from.scale.lerp(pose.scale, weight);
             }
         }
+    }
+}
+
+pub(super) fn support_foot_weight(tick: i32, startup: i32) -> f32 {
+    let win_start = (startup - 2).max(0);
+    let win_end = startup + 2;
+    let ease_in_start = (win_start - 2).max(0);
+    let ease_out_end = win_end + 2;
+    if tick < ease_in_start || tick > ease_out_end {
+        0.0
+    } else if tick < win_start {
+        (tick - ease_in_start) as f32 / (win_start - ease_in_start).max(1) as f32
+    } else if tick <= win_end {
+        1.0
+    } else {
+        (ease_out_end - tick) as f32 / (ease_out_end - win_end) as f32
+    }
+}
+
+pub(super) fn solve_two_bone_ik(
+    parent_world_rot: Quat,
+    upleg_world_pos: Vec3,
+    upleg_world_rot: Quat,
+    leg_world_pos: Vec3,
+    leg_world_rot: Quat,
+    foot_world_pos: Vec3,
+    target_world_pos: Vec3,
+    facing_right: bool,
+) -> Option<(Quat, Quat)> {
+    let u = leg_world_pos - upleg_world_pos;
+    let v = foot_world_pos - leg_world_pos;
+    let l1 = u.length();
+    let l2 = v.length();
+    if l1 < 1e-5 || l2 < 1e-5 {
+        return None;
+    }
+    let to_t = target_world_pos - upleg_world_pos;
+    let raw_d = to_t.length();
+    if raw_d < 1e-5 {
+        return None;
+    }
+    let d = raw_d.clamp((l1 - l2).abs() + 1e-4, (l1 + l2) * 0.999);
+    let target_dir = to_t / raw_d;
+    let cross = u.cross(v);
+    let n = if cross.length_squared() > 1e-8 {
+        cross.normalize()
+    } else {
+        let fwd = if facing_right { Vec3::X } else { -Vec3::X };
+        let fb = fwd.cross(u);
+        if fb.length_squared() > 1e-8 {
+            fb.normalize()
+        } else if facing_right {
+            -Vec3::Z
+        } else {
+            Vec3::Z
+        }
+    };
+    let cur_angle = u.normalize().angle_between(v.normalize());
+    let tgt_angle = ((d * d - l1 * l1 - l2 * l2) / (2.0 * l1 * l2))
+        .clamp(-1.0, 1.0)
+        .acos();
+    // +angle around u x v increases angle from u to v
+    let r_knee = Quat::from_axis_angle(n, tgt_angle - cur_angle);
+    let new_leg_local = (upleg_world_rot.inverse() * r_knee * leg_world_rot).normalize();
+    let w_mid = u + r_knee * v;
+    if w_mid.length_squared() < 1e-8 {
+        return None;
+    }
+    let r_hip = Quat::from_rotation_arc(w_mid.normalize(), target_dir);
+    let new_upleg_local = (parent_world_rot.inverse() * r_hip * upleg_world_rot).normalize();
+    Some((new_upleg_local, new_leg_local))
+}
+
+fn is_positive_uniform_scale(s: Vec3) -> bool {
+    s.x > 1e-4
+        && s.y > 1e-4
+        && s.z > 1e-4
+        && (s.x - s.y).abs() <= 1e-3 * s.x.max(1.0)
+        && (s.y - s.z).abs() <= 1e-3 * s.y.max(1.0)
+}
+
+fn compute_world_transform(
+    entity: Entity,
+    parents: &Query<&ChildOf>,
+    transforms: &Query<&mut Transform>,
+) -> Option<GlobalTransform> {
+    let mut chain = Vec::new();
+    let mut cur = entity;
+    loop {
+        chain.push(cur);
+        match parents.get(cur) {
+            Ok(p) => cur = p.parent(),
+            Err(_) => break,
+        }
+    }
+    let mut iter = chain.into_iter().rev();
+    let first = iter.next()?;
+    let mut acc = GlobalTransform::from(*transforms.get(first).ok()?);
+    for e in iter {
+        acc = acc.mul_transform(*transforms.get(e).ok()?);
+    }
+    Some(acc)
+}
+
+pub(super) fn anchor_support_foot(
+    latest: Res<LatestRenderSnapshot>,
+    manifest: Res<MeshyManifestResource>,
+    mut rigs: Query<(&fighter::Playback, &mut Motion)>,
+    parents: Query<&ChildOf>,
+    mut transforms: Query<&mut Transform>,
+) {
+    let Some(s) = &latest.0 else { return };
+    for (playback, mut motion) in &mut rigs {
+        let Some(f) = s.fighters.iter().find(|f| f.slot == playback.slot) else {
+            continue;
+        };
+        let m = &f.motion;
+        let a = &mut motion.foot_anchor;
+        let Some(legs) = playback.legs else {
+            a.side = None;
+            a.last_ik = None;
+            continue;
+        };
+        if !(f.fighter_id != "greybox"
+            && !playback.using_fallback
+            && m.phase == MotionPhase::Strike
+            && knows_frames(m)
+            && f.sim_y_raw == 0
+            && f.scene_y <= 32
+            && !m.launch_active)
+        {
+            a.side = None;
+            a.last_ik = None;
+            continue;
+        }
+        let move_id = f.active_move_id.as_str();
+        let round_number = s.round.round_number;
+        let serial = m.serial;
+        let tick_delta = m.tick - a.last_motion_tick;
+        let max_dx = 3 * 256 * tick_delta.max(1);
+        let same_context = a.fighter_id == f.fighter_id
+            && a.round_number == round_number
+            && a.serial == serial
+            && a.phase == m.phase
+            && a.active_move_id == move_id
+            && a.facing_right == f.facing_right
+            && s.tick >= a.last_sim_tick
+            && (f.sim_x_raw - a.last_sim_x_raw).abs() <= max_dx;
+        let repeated = same_context && tick_delta == 0;
+        let stepped = same_context && tick_delta >= 1 && tick_delta <= 4;
+        if !(repeated || stepped) {
+            a.side = None;
+            a.last_ik = None;
+        }
+        a.fighter_id.clear();
+        a.fighter_id.push_str(&f.fighter_id);
+        a.round_number = round_number;
+        a.serial = serial;
+        a.phase = m.phase;
+        a.active_move_id.clear();
+        a.active_move_id.push_str(move_id);
+        a.facing_right = f.facing_right;
+        a.last_sim_tick = s.tick;
+        a.last_motion_tick = m.tick;
+        a.last_sim_x_raw = f.sim_x_raw;
+
+        let win_start = (m.startup - 2).max(0);
+        let win_end = m.startup + 2;
+        let ease_in = (win_start - 2).max(0);
+        let ease_out = win_end + 2;
+        if m.tick < ease_in || m.tick > ease_out {
+            a.side = None;
+            a.last_ik = None;
+            continue;
+        }
+        if repeated {
+            if let Some((ue, ur, le, lr)) = a.last_ik {
+                if transforms.get(ue).ok().is_some_and(|t| t.rotation == ur)
+                    && transforms.get(le).ok().is_some_and(|t| t.rotation == lr)
+                {
+                    continue;
+                }
+            }
+        }
+
+        let (Some(left_gt), Some(right_gt)) = (
+            compute_world_transform(legs.left.foot, &parents, &transforms),
+            compute_world_transform(legs.right.foot, &parents, &transforms),
+        ) else {
+            a.side = None;
+            a.last_ik = None;
+            continue;
+        };
+        let left_pos = left_gt.translation();
+        let right_pos = right_gt.translation();
+        let height = manifest
+            .0
+            .fighter(&f.fighter_id)
+            .map_or(1.75, |e| e.model_height_m);
+
+        if !repeated {
+            let (lower, lower_pos) = if left_pos.y <= right_pos.y {
+                (LegSide::Left, left_pos)
+            } else {
+                (LegSide::Right, right_pos)
+            };
+            if m.tick <= win_end {
+                if lower_pos.y.abs() > height * 0.2 {
+                    a.side = None;
+                    a.last_ik = None;
+                    continue;
+                }
+                if a.side != Some(lower) || (lower_pos.y - a.anchor_y).abs() > height * 0.025 {
+                    a.side = Some(lower);
+                    a.anchor_x = lower_pos.x;
+                    a.anchor_y = lower_pos.y;
+                }
+            } else if let Some(side) = a.side {
+                let pos = match side {
+                    LegSide::Left => left_pos,
+                    LegSide::Right => right_pos,
+                };
+                if pos.y.abs() > height * 0.25 {
+                    a.side = None;
+                    a.last_ik = None;
+                    continue;
+                }
+            }
+        }
+
+        let Some(side) = a.side else {
+            continue;
+        };
+        let w = support_foot_weight(m.tick, m.startup);
+        if w <= 0.0 {
+            continue;
+        }
+        let chain = match side {
+            LegSide::Left => legs.left,
+            LegSide::Right => legs.right,
+        };
+        let Ok(parent) = parents.get(chain.up_leg) else {
+            continue;
+        };
+        let (Some(p_gt), Some(u_gt), Some(l_gt), Some(f_gt)) = (
+            compute_world_transform(parent.parent(), &parents, &transforms),
+            compute_world_transform(chain.up_leg, &parents, &transforms),
+            compute_world_transform(chain.leg, &parents, &transforms),
+            compute_world_transform(chain.foot, &parents, &transforms),
+        ) else {
+            continue;
+        };
+        let (p_scale, p_rot, _) = p_gt.to_scale_rotation_translation();
+        let (u_scale, u_rot, u_pos) = u_gt.to_scale_rotation_translation();
+        let (l_scale, l_rot, l_pos) = l_gt.to_scale_rotation_translation();
+        if !(is_positive_uniform_scale(p_scale)
+            && is_positive_uniform_scale(u_scale)
+            && is_positive_uniform_scale(l_scale))
+        {
+            continue;
+        }
+        let f_pos = f_gt.translation();
+        let target = Vec3::new(f_pos.x + w * (a.anchor_x - f_pos.x), f_pos.y, f_pos.z);
+        let Some((new_up, new_leg)) = solve_two_bone_ik(
+            p_rot,
+            u_pos,
+            u_rot,
+            l_pos,
+            l_rot,
+            f_pos,
+            target,
+            f.facing_right,
+        ) else {
+            continue;
+        };
+        if let Ok(mut t) = transforms.get_mut(chain.up_leg) {
+            t.rotation = new_up;
+        }
+        if let Ok(mut t) = transforms.get_mut(chain.leg) {
+            t.rotation = new_leg;
+        }
+        a.last_ik = Some((chain.up_leg, new_up, chain.leg, new_leg));
     }
 }
 

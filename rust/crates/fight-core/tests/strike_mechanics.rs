@@ -4932,3 +4932,141 @@ fn wp8_sorted_release_evidence_report() {
         std::fs::write(path, serde_json::to_vec(&report).unwrap()).expect("write evidence");
     }
 }
+
+#[test]
+fn polish_23_migrated_moves_preserve_invuln_throws_whiff_and_mirroring() {
+    use fight_core::{HurtboxQueryKind, HurtboxSelector, MovePhaseMath};
+
+    let mut total_moves = 0usize;
+    for id in SHIPPED_FIGHTER_IDS {
+        let def = load(id);
+        let mut legacy_def = def.clone();
+        for m in &mut legacy_def.moves {
+            m.frames.hurt_by_tick = None;
+            m.frames.whiff_by_recovery = None;
+        }
+
+        total_moves += def.moves.len();
+        for m in &def.moves {
+            let hurt_by_tick = m
+                .frames
+                .hurt_by_tick
+                .as_deref()
+                .unwrap_or_else(|| panic!("{id}/{} missing hurt_by_tick", m.id));
+            let whiff_by_recovery = m
+                .frames
+                .whiff_by_recovery
+                .as_deref()
+                .unwrap_or_else(|| panic!("{id}/{} missing whiff_by_recovery", m.id));
+
+            for b in hurt_by_tick
+                .iter()
+                .flatten()
+                .flat_map(|boxes| boxes.iter().copied())
+                .chain(
+                    whiff_by_recovery
+                        .iter()
+                        .flat_map(|boxes| boxes.iter().copied()),
+                )
+            {
+                assert_eq!(
+                    BoxMath::world_box(0, 0, b, false),
+                    BoxMath::world_box(0, 0, Hitbox::new(-b.x - b.w, b.y, b.w, b.h), true),
+                    "{id}/{} mirroring mismatch for {b:?}",
+                    m.id
+                );
+            }
+
+            let total_frames = MovePhaseMath::total_frames(m);
+            for t in 0..total_frames {
+                let phase = MovePhaseMath::attack_phase(t, m).unwrap_or_else(|| {
+                    panic!("{id}/{} tick {t} out of attack phase range", m.id)
+                });
+                let kind = MovePhaseMath::attack_kind(phase);
+                let state = FighterState {
+                    kind,
+                    active_move_id: m.id.clone(),
+                    state_tick: t,
+                    facing_right: true,
+                    ..Default::default()
+                };
+
+                assert_eq!(
+                    HurtboxSelector::select(&state, &def, t, false, HurtboxQueryKind::Throw).all(),
+                    HurtboxSelector::select(&state, &legacy_def, t, false, HurtboxQueryKind::Throw)
+                        .all(),
+                    "{id}/{} tick {t} throw hurtbox diverged from legacy",
+                    m.id
+                );
+
+                let strike_whiff =
+                    HurtboxSelector::select(&state, &def, t, false, HurtboxQueryKind::Strike);
+                let strike_contact =
+                    HurtboxSelector::select(&state, &def, t, true, HurtboxQueryKind::Strike);
+
+                if m.invulnerable_frames.contains(&t) {
+                    assert!(
+                        strike_whiff.explicitly_invulnerable && strike_whiff.all().is_empty(),
+                        "{id}/{} tick {t} must be explicitly invulnerable on whiff strike query",
+                        m.id
+                    );
+                    assert!(
+                        strike_contact.explicitly_invulnerable && strike_contact.all().is_empty(),
+                        "{id}/{} tick {t} must be explicitly invulnerable on contact strike query",
+                        m.id
+                    );
+                }
+
+                assert!(
+                    strike_contact.whiff_extras.is_empty(),
+                    "{id}/{} tick {t} must not expose whiff_extras after attack_contact",
+                    m.id
+                );
+                if t < m.startup + m.active {
+                    assert!(
+                        strike_whiff.whiff_extras.is_empty(),
+                        "{id}/{} tick {t} must not expose whiff_extras before recovery",
+                        m.id
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(total_moves, 83, "expected 83 shipped moves across 8 fighters");
+
+    for (fighter_id, move_id, invuln_range) in [
+        ("bruno", "super_anvil", 0..=5),
+        ("kuroi", "sp_ghostwire_lk", 1..=3),
+        ("kuroi", "sp_ghostwire_hk", 1..=3),
+        ("vesper", "sp_hollow_lk", 2..=6),
+        ("vesper", "sp_hollow_hk", 2..=6),
+    ] {
+        let def = load(fighter_id);
+        let m = def
+            .moves
+            .iter()
+            .find(|m| m.id == move_id)
+            .unwrap_or_else(|| panic!("{fighter_id}/{move_id} not found"));
+        for t in invuln_range {
+            assert!(
+                m.invulnerable_frames.contains(&t),
+                "{fighter_id}/{move_id} missing invulnerable frame {t}"
+            );
+            let phase = MovePhaseMath::attack_phase(t, m).unwrap_or_else(|| {
+                panic!("{fighter_id}/{move_id} invuln tick {t} out of attack phase range")
+            });
+            let state = FighterState {
+                kind: MovePhaseMath::attack_kind(phase),
+                active_move_id: m.id.clone(),
+                state_tick: t,
+                facing_right: true,
+                ..Default::default()
+            };
+            let sel = HurtboxSelector::select(&state, &def, t, false, HurtboxQueryKind::Strike);
+            assert!(
+                sel.explicitly_invulnerable && sel.all().is_empty(),
+                "{fighter_id}/{move_id} tick {t} strike query must be invulnerable"
+            );
+        }
+    }
+}

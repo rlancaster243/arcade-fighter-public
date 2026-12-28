@@ -2014,42 +2014,25 @@ fn wp8_shipped_roster_profiles_match_the_tuning_table() {
             } else {
                 assert_eq!((m.slide_hit, m.slide_block), (None, None), "{id} {}", m.id);
             }
-            let melee = m.projectile.is_none()
-                && m.guard_level != GuardLevel::ThrowAttack
-                && m.counter.is_none()
-                && m.frames.hit.iter().any(|b| b.w > 0 && b.h > 0);
-            if melee {
-                let hurt = m
-                    .frames
-                    .hurt_by_tick
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{id} {} is a measured melee strike", m.id));
-                assert_eq!(hurt.len() as i32, m.startup + m.active + m.recovery);
-                for t in m.startup..m.startup + m.active {
-                    assert!(
-                        hurt[t as usize].as_ref().is_some_and(|b| b.len() >= 3),
-                        "{id} {} {t}",
-                        m.id
-                    );
-                }
-                assert_eq!(
-                    m.frames.whiff_by_recovery.as_ref().map(Vec::len),
-                    Some(m.recovery as usize),
-                    "{id} {}",
-                    m.id
-                );
-            } else {
+            let hurt = m
+                .frames
+                .hurt_by_tick
+                .as_ref()
+                .unwrap_or_else(|| panic!("{id} {} is missing measured hurt_by_tick", m.id));
+            assert_eq!(hurt.len() as i32, m.startup + m.active + m.recovery);
+            for t in m.startup..m.startup + m.active {
                 assert!(
-                    m.frames.hurt_by_tick.is_none(),
-                    "{id} {} stays legacy",
-                    m.id
-                );
-                assert!(
-                    m.frames.whiff_by_recovery.is_none(),
-                    "{id} {} stays legacy",
+                    hurt[t as usize].as_ref().is_some_and(|b| b.len() >= 3),
+                    "{id} {} {t}",
                     m.id
                 );
             }
+            assert_eq!(
+                m.frames.whiff_by_recovery.as_ref().map(Vec::len),
+                Some(m.recovery as usize),
+                "{id} {}",
+                m.id
+            );
             if id == "kestrel" && m.id == "sp_crag_lp" {
                 let l = m.launch.expect("Kestrel launcher");
                 assert!(!m.knockdown);

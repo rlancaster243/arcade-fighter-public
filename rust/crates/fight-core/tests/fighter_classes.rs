@@ -743,3 +743,63 @@ fn wp8_air_normal_drop_overlaps_multi_box_hurtboxes() {
         );
     }
 }
+
+#[test]
+fn polish_counter_and_evasion_moves_keep_rules_with_measured_hurt_regions() {
+    let rook = load("rook");
+    let guard_protocol = find(&rook, "sp_guard_protocol");
+    assert!(
+        guard_protocol.counter.is_some(),
+        "rook sp_guard_protocol must keep its counter rule"
+    );
+    assert!(
+        guard_protocol.frames.hurt_by_tick.as_ref().is_some_and(|v| !v.is_empty()),
+        "rook sp_guard_protocol must have measured hurt_by_tick"
+    );
+    assert!(
+        guard_protocol.frames.whiff_by_recovery.as_ref().is_some_and(|v| !v.is_empty()),
+        "rook sp_guard_protocol must have measured whiff_by_recovery"
+    );
+
+    let ilse = load("ilse");
+    let kuroi = load("kuroi");
+    let vesper = load("vesper");
+    let fighters = [(&ilse.id, &ilse), (&kuroi.id, &kuroi), (&vesper.id, &vesper)];
+
+    let evasion_cases: &[(&str, &str, Option<&[i32]>)] = &[
+        ("ilse", "sp_vesper_lk", None),
+        ("ilse", "sp_vesper_hk", None),
+        ("kuroi", "sp_ghostwire_lk", Some(&[1, 2, 3])),
+        ("kuroi", "sp_ghostwire_hk", Some(&[1, 2, 3])),
+        ("vesper", "sp_hollow_lk", Some(&[2, 3, 4, 5, 6])),
+        ("vesper", "sp_hollow_hk", Some(&[2, 3, 4, 5, 6])),
+    ];
+
+    for &(fighter_id, move_id, expected_invuln) in evasion_cases {
+        let def = fighters
+            .iter()
+            .find(|(id, _)| id.as_str() == fighter_id)
+            .map(|(_, d)| *d)
+            .unwrap();
+        let m = find(def, move_id);
+        assert!(
+            m.frames.hurt_by_tick.as_ref().is_some_and(|v| !v.is_empty()),
+            "{fighter_id} {move_id} must have measured hurt_by_tick"
+        );
+        assert!(
+            m.frames.whiff_by_recovery.as_ref().is_some_and(|v| !v.is_empty()),
+            "{fighter_id} {move_id} must have measured whiff_by_recovery"
+        );
+        assert!(
+            m.frames.hit.iter().all(|b| b.w <= 0 || b.h <= 0),
+            "{fighter_id} {move_id} must keep frames.hit zero-area"
+        );
+        if let Some(expected) = expected_invuln {
+            assert_eq!(
+                m.invulnerable_frames.as_slice(),
+                expected,
+                "{fighter_id} {move_id} must keep invulnerable_frames"
+            );
+        }
+    }
+}

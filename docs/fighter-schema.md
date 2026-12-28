@@ -276,18 +276,22 @@ The eight playable fighters use the following movement profiles. Walk caps, jump
 
 ### Shipped hurt regions
 
-Idle, both walk directions, crouch and airborne hurt sets split the original body at measured neck and hip heights and add measured arm and, where needed, foot regions. Migrated melee moves use `hurtByTick` with head, torso and extended-limb regions during active ticks, and head and torso during the first half of recovery. `whiffByRecovery` adds the extended limb only while it protrudes. Startup and late recovery fall back to the legacy selection. Legacy frame arrays and explicit invulnerability are preserved.
+Idle, both walk directions, crouch and airborne hurt sets split the original body at measured neck and hip heights and add measured arm and, where needed, foot regions. All 83 moves across the 8 playable fighters now use measured `hurtByTick` (head, torso and extended-limb regions during active ticks, and head and torso during the first half of recovery) and `whiffByRecovery` (adding the extended limb only while it protrudes), with 0 moves retained on legacy data (23 moves were added in the post-WP-8 polish, correcting the WP-8 handoff's 25-move count). Startup and late recovery fall back to the legacy selection, incoming throw queries still use legacy body selection, and legacy frame arrays and explicit invulnerability take precedence and are preserved.
 
 | Fighter | Migrated moves | Moves retained on legacy data |
 |---|---:|---|
-| kestrel | 9 | `throw_lp_lk` (throw) |
-| bruno | 4 | `sp_forge_quake` (projectile), `sp_bellows` (throw), `super_anvil` (throw), `throw_lp_lk` (throw) |
-| ilse | 4 | `sp_prayer_lp` (projectile), `sp_prayer_hp` (projectile), `sp_vesper_lk` (evasion), `sp_vesper_hk` (evasion), `super_rosary` (projectile), `ilse_throw_lp_lk` (throw) |
-| rook | 7 | `sp_guard_protocol` (counter), `rook_throw_lp_lk` (throw) |
-| solis | 9 | `sp_sunflare_lp` (projectile), `sp_sunflare_hp` (projectile), `solis_throw_lp_lk` (throw) |
-| vance | 9 | `vance_throw_lp_lk` (throw) |
-| vesper | 9 | `sp_hollow_lk` (evasion), `sp_hollow_hk` (evasion), `vesper_throw_lp_lk` (throw) |
-| kuroi | 9 | `sp_ghostwire_lk` (evasion), `sp_ghostwire_hk` (evasion), `kuroi_throw_lp_lk` (throw) |
+| kestrel | 10 | none |
+| bruno | 8 | none |
+| ilse | 10 | none |
+| rook | 9 | none |
+| solis | 12 | none |
+| vance | 10 | none |
+| vesper | 12 | none |
+| kuroi | 12 | none |
+
+### Render-only support-foot correction
+
+`render-bevy` applies two-bone leg IK on `LeftUpLeg`/`LeftLeg`/`LeftFoot` and the right-leg equivalents after `fighter::strip_motion` and `motion::blend`, before transform propagation. It anchors the supporting foot across `[startup-2, startup+2]` with ease-in and ease-out while preserving bone lengths and hips/upper body. The correction never mutates simulation state and is disabled for `greybox`, airborne frames, dashes, reactions, and fallback clips.
 
 ### Shipped stage walls
 

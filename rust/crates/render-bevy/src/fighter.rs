@@ -203,6 +203,19 @@ pub(super) struct Clip {
     pub(super) node: AnimationNodeIndex,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LegChain {
+    pub(super) up_leg: Entity,
+    pub(super) leg: Entity,
+    pub(super) foot: Entity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RigLegs {
+    pub(super) left: LegChain,
+    pub(super) right: LegChain,
+}
+
 #[derive(Component)]
 pub(super) struct Playback {
     pub(super) slot: u8,
@@ -210,6 +223,8 @@ pub(super) struct Playback {
     /// `(hips_entity, rest_up_coord, z_is_up)`: Meshy Hips are Y-up in local space;
     /// Tripo3D Mixamo Hips live under a rotated Root node so local +Z is world +Y.
     hips: Option<(Entity, f32, bool)>,
+    pub(super) legs: Option<RigLegs>,
+    pub(super) using_fallback: bool,
 }
 
 #[cfg(test)]
@@ -234,7 +249,13 @@ impl Playback {
                 node,
             })
             .collect();
-        Self { slot, clips, hips: None }
+        Self {
+            slot,
+            clips,
+            hips: None,
+            legs: None,
+            using_fallback: false,
+        }
     }
 }
 
@@ -321,6 +342,52 @@ pub(super) fn bind(
                 };
                 Some((id, rest_up, z_up))
             });
+            let mut left_up_leg = None;
+            let mut left_leg = None;
+            let mut left_foot = None;
+            let mut right_up_leg = None;
+            let mut right_leg = None;
+            let mut right_foot = None;
+            for id in children.iter_descendants(entity) {
+                let Ok((name, _)) = bones.get(id) else {
+                    continue;
+                };
+                let short = name
+                    .as_str()
+                    .strip_prefix("mixamorig:")
+                    .unwrap_or(name.as_str());
+                match short {
+                    "LeftUpLeg" => left_up_leg = Some(id),
+                    "LeftLeg" => left_leg = Some(id),
+                    "LeftFoot" => left_foot = Some(id),
+                    "RightUpLeg" => right_up_leg = Some(id),
+                    "RightLeg" => right_leg = Some(id),
+                    "RightFoot" => right_foot = Some(id),
+                    _ => {}
+                }
+            }
+            let legs = match (
+                left_up_leg,
+                left_leg,
+                left_foot,
+                right_up_leg,
+                right_leg,
+                right_foot,
+            ) {
+                (Some(lu), Some(ll), Some(lf), Some(ru), Some(rl), Some(rf)) => Some(RigLegs {
+                    left: LegChain {
+                        up_leg: lu,
+                        leg: ll,
+                        foot: lf,
+                    },
+                    right: LegChain {
+                        up_leg: ru,
+                        leg: rl,
+                        foot: rf,
+                    },
+                }),
+                _ => None,
+            };
             let mut graph = AnimationGraph::new();
             let mut clips = Vec::new();
             for (path, handle) in &ready {
@@ -343,6 +410,8 @@ pub(super) fn bind(
                     slot: rig.slot,
                     clips,
                     hips,
+                    legs,
+                    using_fallback: false,
                 },
             ));
         }
@@ -358,10 +427,10 @@ pub(super) fn sample(
     latest: Res<LatestRenderSnapshot>,
     manifest: Res<MeshyManifestResource>,
     clips: Res<Assets<AnimationClip>>,
-    mut players: Query<(&Playback, &mut AnimationPlayer, Option<&motion::Motion>)>,
+    mut players: Query<(&mut Playback, &mut AnimationPlayer, Option<&motion::Motion>)>,
 ) {
     let Some(s) = &latest.0 else { return };
-    for (playback, mut player, motion) in &mut players {
+    for (mut playback, mut player, motion) in &mut players {
         let Some(f) = s.fighters.iter().find(|f| f.slot == playback.slot) else {
             continue;
         };
@@ -371,6 +440,7 @@ pub(super) fn sample(
         else {
             continue;
         };
+        let playback = &mut *playback;
         let Some(clip) = playback
             .clips
             .iter()
@@ -388,6 +458,7 @@ pub(super) fn sample(
         let Some(asset) = clips.get(&clip.handle) else {
             continue;
         };
+        playback.using_fallback = clip.name != mapping.clip_name;
         // The timing tables describe the mapped clip, not a stand-in for one still loading.
         let synced = motion
             .filter(|_| clip.name == mapping.clip_name)
