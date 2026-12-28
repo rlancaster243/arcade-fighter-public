@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -77,6 +77,8 @@ pub enum FighterLoadError {
     InvalidSlideProfile(String),
     #[error("invalid launch profile: {0}")]
     InvalidLaunchProfile(String),
+    #[error("invalid hurtbox profile: {0}")]
+    InvalidHurtboxProfile(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,12 +156,19 @@ pub struct MoveInputJSON {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MoveFramesJSON {
     pub hit: Option<Vec<BoxJSON>>,
     pub hurt: Option<Vec<BoxJSON>>,
     pub push: Option<Vec<BoxJSON>>,
     #[serde(rename = "throw")]
     pub throw_boxes: Option<Vec<BoxJSON>>,
+    #[serde(default)]
+    pub hurt_by_tick: Option<serde_json::Value>,
+    #[serde(default)]
+    pub whiff_by_recovery: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -580,12 +589,16 @@ impl FighterValidator {
             if guard_level == GuardLevel::ThrowAttack {
                 Self::validate_box_count(throw_slice, move_json.active, &move_json.id, "throw")?;
             }
+            let (hurt_by_tick, whiff_by_recovery) =
+                Self::validate_hurtbox_profiles(&fighter.id, move_idx, move_json)?;
 
             let frames = MoveFrameBoxes {
                 hit: hit_slice.iter().map(map_box).collect(),
                 hurt: hurt_slice.iter().map(map_box).collect(),
                 push: push_slice.iter().map(map_box).collect(),
                 throw_boxes: throw_slice.iter().map(map_box).collect(),
+                hurt_by_tick,
+                whiff_by_recovery,
             };
 
             moves.push(MoveDef {
@@ -682,6 +695,171 @@ impl FighterValidator {
             )));
         }
         Ok(())
+    }
+
+    fn validate_hurtbox_profiles(
+        fighter_id: &str,
+        move_idx: usize,
+        move_json: &MoveJSON,
+    ) -> Result<(Option<Vec<Option<Vec<Hitbox>>>>, Option<Vec<Vec<Hitbox>>>), FighterLoadError> {
+        let err = |field: &str, detail: String| {
+            FighterLoadError::InvalidHurtboxProfile(format!(
+                "{fighter_id}: moves[{move_idx}] ({}): {field}: {detail}",
+                move_json.id
+            ))
+        };
+
+        if let Some(unknown_key) = move_json.frames.extra.keys().next() {
+            return Err(err(
+                &format!("frames.{unknown_key}"),
+                "unknown member".to_string(),
+            ));
+        }
+
+        let parse_strict_box =
+            |field: &str, val: &serde_json::Value| -> Result<Hitbox, FighterLoadError> {
+                let Some(obj) = val.as_object() else {
+                    return Err(err(field, "must be a box object {x,y,w,h}".to_string()));
+                };
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "x" | "y" | "w" | "h") {
+                        return Err(err(
+                            &format!("{field}.{key}"),
+                            "unknown member".to_string(),
+                        ));
+                    }
+                }
+                let parse_axis = |axis: &str, min: i64, max: i64| -> Result<i32, FighterLoadError> {
+                    let Some(v) = obj.get(axis) else {
+                        return Err(err(
+                            &format!("{field}.{axis}"),
+                            "missing required field".to_string(),
+                        ));
+                    };
+                    let Some(n) = v.as_i64() else {
+                        return Err(err(
+                            &format!("{field}.{axis}"),
+                            format!("must be an integer (got {v})"),
+                        ));
+                    };
+                    if !(min..=max).contains(&n) {
+                        return Err(err(
+                            &format!("{field}.{axis}"),
+                            format!("must be in {min}..={max} (got {n})"),
+                        ));
+                    }
+                    Ok(n as i32)
+                };
+                let x = parse_axis("x", -1024, 1024)?;
+                let y = parse_axis("y", -1024, 1024)?;
+                let w = parse_axis("w", 1, 1024)?;
+                let h = parse_axis("h", 1, 1024)?;
+                Ok(Hitbox::new(x, y, w, h))
+            };
+
+        let total = i64::from(move_json.startup)
+            + i64::from(move_json.active)
+            + i64::from(move_json.recovery);
+
+        let hurt_by_tick = match move_json.frames.hurt_by_tick.as_ref() {
+            None | Some(serde_json::Value::Null) => None,
+            Some(val) => {
+                let Some(ticks) = val.as_array() else {
+                    return Err(err("frames.hurtByTick", "must be an array".to_string()));
+                };
+                if !(1..=600).contains(&total) {
+                    return Err(err(
+                        "frames.hurtByTick",
+                        format!("move total ticks must be in 1..=600 (got {total})"),
+                    ));
+                }
+                let count = i64::try_from(ticks.len()).unwrap_or(i64::MAX);
+                if count != total {
+                    return Err(err(
+                        "frames.hurtByTick",
+                        format!("length must equal total move ticks {total} (got {count})"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(ticks.len());
+                for (tick_idx, entry) in ticks.iter().enumerate() {
+                    match entry {
+                        serde_json::Value::Null => out.push(None),
+                        serde_json::Value::Array(boxes) => {
+                            if !(1..=8).contains(&boxes.len()) {
+                                return Err(err(
+                                    &format!("frames.hurtByTick[{tick_idx}]"),
+                                    format!("must contain 1..=8 boxes (got {})", boxes.len()),
+                                ));
+                            }
+                            let mut mapped = Vec::with_capacity(boxes.len());
+                            for (box_idx, b) in boxes.iter().enumerate() {
+                                mapped.push(parse_strict_box(
+                                    &format!("frames.hurtByTick[{tick_idx}][{box_idx}]"),
+                                    b,
+                                )?);
+                            }
+                            out.push(Some(mapped));
+                        }
+                        _ => {
+                            return Err(err(
+                                &format!("frames.hurtByTick[{tick_idx}]"),
+                                "must be null or an array of 1..=8 boxes".to_string(),
+                            ));
+                        }
+                    }
+                }
+                Some(out)
+            }
+        };
+
+        let whiff_by_recovery = match move_json.frames.whiff_by_recovery.as_ref() {
+            None | Some(serde_json::Value::Null) => None,
+            Some(val) => {
+                let Some(rec_ticks) = val.as_array() else {
+                    return Err(err("frames.whiffByRecovery", "must be an array".to_string()));
+                };
+                if !(1..=600).contains(&total) {
+                    return Err(err(
+                        "frames.whiffByRecovery",
+                        format!("move total ticks must be in 1..=600 (got {total})"),
+                    ));
+                }
+                let recovery = i64::from(move_json.recovery);
+                let count = i64::try_from(rec_ticks.len()).unwrap_or(i64::MAX);
+                if count != recovery {
+                    return Err(err(
+                        "frames.whiffByRecovery",
+                        format!("length must equal recovery {recovery} (got {count})"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(rec_ticks.len());
+                for (rec_idx, entry) in rec_ticks.iter().enumerate() {
+                    let Some(boxes) = entry.as_array() else {
+                        return Err(err(
+                            &format!("frames.whiffByRecovery[{rec_idx}]"),
+                            "must be an array of 0..=4 boxes".to_string(),
+                        ));
+                    };
+                    if boxes.len() > 4 {
+                        return Err(err(
+                            &format!("frames.whiffByRecovery[{rec_idx}]"),
+                            format!("must contain 0..=4 boxes (got {})", boxes.len()),
+                        ));
+                    }
+                    let mut mapped = Vec::with_capacity(boxes.len());
+                    for (box_idx, b) in boxes.iter().enumerate() {
+                        mapped.push(parse_strict_box(
+                            &format!("frames.whiffByRecovery[{rec_idx}][{box_idx}]"),
+                            b,
+                        )?);
+                    }
+                    out.push(mapped);
+                }
+                Some(out)
+            }
+        };
+
+        Ok((hurt_by_tick, whiff_by_recovery))
     }
 
     fn validate_projectile(move_json: &MoveJSON) -> Result<Option<ProjectileSpawn>, FighterLoadError> {
@@ -1291,8 +1469,12 @@ impl FighterLoader {
         let Some((fighter_data, _)) = embedded_fighter_files(id) else {
             return Err(FighterLoadError::FileNotFound(format!("embedded fighter {id}")));
         };
-        serde_json::from_slice(fighter_data)
-            .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))
+        let fighter: FighterJSON = serde_json::from_slice(fighter_data)
+            .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))?;
+        for (move_idx, move_json) in fighter.moves.iter().enumerate() {
+            FighterValidator::validate_hurtbox_profiles(&fighter.id, move_idx, move_json)?;
+        }
+        Ok(fighter)
     }
 
     pub fn load_fighter(directory: &Path) -> Result<FighterDef, FighterLoadError> {
@@ -1338,8 +1520,12 @@ impl FighterLoader {
             let data = fs::read(&fighter_url).map_err(|e| {
                 FighterLoadError::FileNotFound(format!("{}: {e}", fighter_url.display()))
             })?;
-            serde_json::from_slice(&data)
-                .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))
+            let fighter: FighterJSON = serde_json::from_slice(&data)
+                .map_err(|e| FighterLoadError::DecodeFailed(e.to_string()))?;
+            for (move_idx, move_json) in fighter.moves.iter().enumerate() {
+                FighterValidator::validate_hurtbox_profiles(&fighter.id, move_idx, move_json)?;
+            }
+            Ok(fighter)
         }
     }
 }

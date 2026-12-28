@@ -3,7 +3,10 @@ use crate::contracts::{
     GameEventKind, GameSnapshot, GuardLevel, Hitbox, LaunchProfile, MoveDef, MoveInputKind,
     PlayerSlot, SlideProfile, StrikeStrength, Vec2,
 };
-use crate::fighter::{FighterConstants, FighterStateMachine, ThrowLogic};
+use crate::fighter::{
+    FighterConstants, FighterStateMachine, HurtboxQueryKind, HurtboxSelector, ResolvedHurtboxes,
+    ThrowLogic,
+};
 use crate::match_rules::{HitstopRules, MeterRules};
 
 #[derive(Default)]
@@ -67,15 +70,16 @@ impl BoxMath {
         facing_right: bool,
     ) -> WorldBox {
         let local = Self::mirror_x(box_, facing_right);
-        let left = anchor_x + local.x * Self::SCALE;
-        let bottom = anchor_y + local.y * Self::SCALE;
-        let right = left + local.w * Self::SCALE;
-        let top = bottom + local.h * Self::SCALE;
+        let scale = Self::SCALE as i64;
+        let left = anchor_x as i64 + local.x as i64 * scale;
+        let bottom = anchor_y as i64 + local.y as i64 * scale;
+        let right = left + local.w as i64 * scale;
+        let top = bottom + local.h as i64 * scale;
         WorldBox {
-            left,
-            right,
-            bottom,
-            top,
+            left: left as i32,
+            right: right as i32,
+            bottom: bottom as i32,
+            top: top as i32,
         }
     }
 
@@ -281,6 +285,48 @@ impl CollisionResolver {
         )
     }
 
+    pub fn resolved_pushbox(fighter: &FighterState, def: &FighterDef) -> Hitbox {
+        Self::pushbox(fighter, def)
+    }
+
+    /// Resolves live local `(hit_boxes, throw_boxes)` for `fighter` on its current tick.
+    pub fn resolved_attack_boxes(fighter: &FighterState, def: &FighterDef) -> (Vec<Hitbox>, Vec<Hitbox>) {
+        if !Self::can_attack_hit(fighter) {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(move_def) = def.moves.iter().find(|m| m.id == fighter.active_move_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let active_index = Self::active_frame_index(fighter, move_def);
+        if active_index < 0 {
+            return (Vec::new(), Vec::new());
+        }
+        if move_def.guard_level == GuardLevel::ThrowAttack {
+            let throw_boxes = move_def
+                .frames
+                .throw_boxes
+                .get(active_index as usize)
+                .copied()
+                .into_iter()
+                .collect();
+            (Vec::new(), throw_boxes)
+        } else {
+            let drop = if FighterStateMachine::is_air_normal(fighter, move_def) {
+                Self::AIR_NORMAL_DROP_PX
+            } else {
+                0
+            };
+            let hit_boxes = move_def
+                .frames
+                .hit
+                .get(active_index as usize)
+                .map(|&b| Hitbox { h: b.h + drop, ..b })
+                .into_iter()
+                .collect();
+            (hit_boxes, Vec::new())
+        }
+    }
+
     fn pushbox(fighter: &FighterState, def: &FighterDef) -> Hitbox {
         let mut body = Self::grounded_pushbox(fighter, def);
         if FighterStateMachine::is_aloft(fighter) {
@@ -302,26 +348,15 @@ impl CollisionResolver {
         def.pushbox
     }
 
-    fn hurtboxes(fighter: &FighterState, def: Option<&FighterDef>) -> Vec<Hitbox> {
+    fn select_hurtboxes(
+        fighter: &FighterState,
+        def: Option<&FighterDef>,
+        query: HurtboxQueryKind,
+    ) -> ResolvedHurtboxes {
         let Some(def) = def else {
-            return Vec::new();
+            return ResolvedHurtboxes::default();
         };
-        if FighterStateMachine::is_attack_state(fighter.kind) {
-            if let Some(move_def) = def.moves.iter().find(|m| m.id == fighter.active_move_id) {
-                let index = Self::active_frame_index(fighter, move_def);
-                if index >= 0 && (index as usize) < move_def.frames.hurt.len() {
-                    return vec![move_def.frames.hurt[index as usize]];
-                }
-            }
-        }
-        if let Some(set) = def.hurtboxes.iter().find(|s| s.state == fighter.kind) {
-            return set.boxes.clone();
-        }
-        def.hurtboxes
-            .iter()
-            .find(|s| s.state == FighterStateKind::Idle)
-            .map(|s| s.boxes.clone())
-            .unwrap_or_default()
+        HurtboxSelector::select(fighter, def, fighter.state_tick, fighter.attack_contact, query)
     }
 
     const fn can_attack_hit(fighter: &FighterState) -> bool {
@@ -375,19 +410,6 @@ impl CollisionResolver {
             GuardLevel::Low => stance == GuardStance::Crouching,
             GuardLevel::ThrowAttack => false,
         }
-    }
-
-    fn data_invulnerable(fighter: &FighterState, def: Option<&FighterDef>) -> bool {
-        let Some(def) = def else {
-            return false;
-        };
-        if !FighterStateMachine::is_attack_state(fighter.kind) {
-            return false;
-        }
-        let Some(move_def) = def.moves.iter().find(|m| m.id == fighter.active_move_id) else {
-            return false;
-        };
-        move_def.invulnerable_frames.contains(&fighter.state_tick)
     }
 
     fn counter_follow_up(
@@ -750,7 +772,6 @@ impl CollisionResolver {
                     continue;
                 }
                 let def = self.context.def(defender_slot, snapshot);
-                let hurt_boxes = Self::hurtboxes(&snapshot.fighters[d_idx], def);
                 let atk_world = BoxMath::world_box(
                     projectile.position.x.raw,
                     projectile.position.y.raw,
@@ -762,11 +783,18 @@ impl CollisionResolver {
                 {
                     continue;
                 }
-                if FighterStateMachine::is_untouchable(&snapshot.fighters[d_idx])
-                    || Self::data_invulnerable(&snapshot.fighters[d_idx], def)
-                {
+                if FighterStateMachine::is_untouchable(&snapshot.fighters[d_idx]) {
                     continue;
                 }
+                let selection = Self::select_hurtboxes(
+                    &snapshot.fighters[d_idx],
+                    def,
+                    HurtboxQueryKind::Strike,
+                );
+                if selection.explicitly_invulnerable {
+                    continue;
+                }
+                let hurt_boxes = selection.all();
                 for hurt in hurt_boxes {
                     let dx = snapshot.fighters[d_idx].position.x.raw;
                     let dy = snapshot.fighters[d_idx].position.y.raw;
@@ -933,7 +961,13 @@ impl CollisionResolving for CollisionResolver {
                     continue;
                 }
                 let def_ref = self.context.def(defender_slot, snapshot);
-                if Self::data_invulnerable(&snapshot.fighters[d_idx], def_ref) {
+                let query = if is_throw {
+                    HurtboxQueryKind::Throw
+                } else {
+                    HurtboxQueryKind::Strike
+                };
+                let selection = Self::select_hurtboxes(&snapshot.fighters[d_idx], def_ref, query);
+                if selection.explicitly_invulnerable {
                     continue;
                 }
                 if is_throw && !Self::can_be_thrown(&snapshot.fighters[d_idx]) {
@@ -948,7 +982,7 @@ impl CollisionResolving for CollisionResolver {
                     continue;
                 }
 
-                let hurt_boxes = Self::hurtboxes(&snapshot.fighters[d_idx], def_ref);
+                let hurt_boxes = selection.all();
                 let ax = snapshot.fighters[a_idx].position.x.raw;
                 let ay = snapshot.fighters[a_idx].position.y.raw;
                 let facing = snapshot.fighters[a_idx].facing_right;

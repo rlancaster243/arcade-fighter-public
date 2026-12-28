@@ -244,6 +244,10 @@ pub struct MoveFrameBoxes {
     pub hurt: Vec<Hitbox>,
     pub push: Vec<Hitbox>,
     pub throw_boxes: Vec<Hitbox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hurt_by_tick: Option<Vec<Option<Vec<Hitbox>>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whiff_by_recovery: Option<Vec<Vec<Hitbox>>>,
 }
 
 pub const DEFAULT_LAUNCH_GRAVITY_STEP: i32 = 32;

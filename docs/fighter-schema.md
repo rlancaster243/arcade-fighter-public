@@ -66,7 +66,7 @@ Integer rectangle from bottom-centre anchor, facing right: `x`, `y`, `w`, `h`.
 | `name` | string | Display |
 | `input` | object | Normal: `button` + `stance`; special: `motion` + `button`; super: `236236` + `button` |
 | `startup` / `active` / `recovery` | integer | Frame counts ≥ 0 |
-| `frames` | object | Per-phase box arrays length must match phase frame counts |
+| `frames` | object | Per-phase box arrays (`hit`, `hurt`, `push`, `throw`) whose lengths match `active`, plus optional `hurtByTick` and `whiffByRecovery`. Unknown members are rejected. See move frames |
 | `damage`, `chip`, `hitstun`, `blockstun` | integer | Combat data |
 | `pushbackHit`, `pushbackBlock` | integer | Total slide in px, eased out over about 13–18 ticks whatever the stun (slides under 12 px finish sooner). In the corner the attacker takes what the wall leaves over. Early hits of a multi-hit move use a quarter |
 | `slideHit`, `slideBlock` | object | Optional exponential slide decay profiles for final melee strikes on hit or block. Omitted or `null` uses legacy decay. Not allowed on projectile or throw moves. See slide profile |
@@ -84,6 +84,18 @@ Integer rectangle from bottom-centre anchor, facing right: `x`, `y`, `w`, `h`.
 | `whiffsVsAirborne` | boolean | Command grab: no connect against `airborne`. Only when `guard` is `throw`. Omitted means false |
 | `counter` | object | Counter window. Omitted means no counter. See counter |
 | `hits` | array | Multi-hit specs. Omitted means the move connects once per attack for its listed damage; a multi-hit move must list each hit. See hit |
+
+### move frames
+
+`moves[].frames` retains all four legacy active-phase arrays (`hit`, `hurt`, `push`, `throw`) and accepts two optional multi-box vulnerability arrays. Unknown members inside `frames` or inside any box in the new arrays are rejected, as are fractional numbers.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `hit`, `hurt`, `push`, `throw` | array of box | Legacy active-phase arrays (length equals `active`; `throw` required when `guard` is `throw`) |
+| `hurtByTick` | array of `null` or array of box | Optional. When present, total move ticks (`startup + active + recovery`) must be in `1`–`600` and length must equal total move ticks. Each entry is `null` (legacy active-override → state → idle fallback) or `1`–`8` local integer boxes `{ "x", "y", "w", "h" }` in head, torso, then limb order. Coordinates must lie in `−1024`…`1024` px and dimensions in `1`–`1024` px |
+| `whiffByRecovery` | array of array of box | Optional. When present, total move ticks must be in `1`–`600` and length must equal `recovery`. Each entry is `0`–`4` extra limb boxes appended during recovery at `stateTick − startup − active` only while `attackContact` is `false` (held air recovery holds the last sample). Same coordinate and dimension bounds as `hurtByTick`. Missing or `null` means no extras |
+
+Explicit `invulnerableFrames` takes precedence over `hurtByTick` and `whiffByRecovery`. Multi-box vulnerability and whiff extras apply to strikes and projectiles; throws remain restricted to legacy body selection.
 
 ### projectile
 
@@ -239,3 +251,4 @@ tone, tinted outline, 3/4 face). `python3 -I scripts/art/gen_fighters.py` rewrit
 - Multi-hit `activeFrame` out of range or duplicated, or negative hit damage/stun/hitstop
 - `slideHit` or `slideBlock` on a projectile or throw move, unknown member inside either object, `ticks` outside `1`–`32`, `keepQ8` outside `128`–`255`, or `pushbackHit`/`pushbackBlock` outside `0`–`512` on a slide-configured move
 - `launch` on a projectile or throw move, with nonpositive `hitstun`, or combined with an explicit final `knockdown: true`; unknown member inside `launch` or its vectors; missing both `ground` and `air`; vector `x` outside `0`–`2048` or `y` outside `−3072`…`−1024`; `gravity` outside `160`–`384`, `gravityStep` outside `0`–`128`, `bounceY` neither `0` nor in `−1536`…`−768`, `wallSplatTicks` outside `0`–`12`, or both secondary effects enabled
+- `moves[].frames` unknown member, or unknown member/fractional number inside `hurtByTick` / `whiffByRecovery` boxes; `hurtByTick` length other than `startup + active + recovery` (or total outside `1`–`600`), empty replacement set (`0` boxes), or `> 8` boxes; `whiffByRecovery` length other than `recovery` (or total outside `1`–`600`) or `> 4` boxes; any `hurtByTick` or `whiffByRecovery` box with `x`/`y` outside `−1024`…`1024` px or `w`/`h` outside `1`–`1024` px

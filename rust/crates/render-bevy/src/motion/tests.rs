@@ -702,6 +702,7 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
                 joint(contact, "LeftHand"),
                 joint(contact, "RightHand")
             );
+            wp6_verify_shipped_rig_boxes(&def, m, &poses, snap.fighters[0].position, moves == 0);
             if clip.contains("kick") {
                 let (cocked, out) = (joint(0, "RightFoot"), right);
                 assert!(out.y > height * 0.3, "{id} {} foot at {}", m.id, out.y);
@@ -1635,4 +1636,446 @@ fn wp5_measure_shipped_rig_travel(
         }
     }
     assert!(measured > 0, "{id}: no real-rig foot measurements");
+}
+
+const WP6_PX_PER_METER: f32 = 48.0;
+
+/// Converts a 3D sampled joint (after strip/blend) into fighter-local simulation pixels
+/// relative to raw anchor `(anchor_x_raw, anchor_y_raw)`, reversing facing and Y.
+fn wp6_joint_to_local_px(
+    joint: Vec3,
+    anchor_x_raw: i32,
+    anchor_y_raw: i32,
+    facing_right: bool,
+) -> (f32, f32) {
+    let anchor_x_m = anchor_x_raw as f32 / (256.0 * WP6_PX_PER_METER);
+    let anchor_y_m = -(anchor_y_raw as f32) / (256.0 * WP6_PX_PER_METER);
+    let rel_x_m = joint.x - anchor_x_m;
+    let rel_y_m = joint.y - anchor_y_m;
+    let sign = if facing_right { 1.0 } else { -1.0 };
+    (rel_x_m * WP6_PX_PER_METER * sign, -rel_y_m * WP6_PX_PER_METER)
+}
+
+/// Offline authoring quantizer: rounds measured lower edges down and upper edges up into one
+/// integer pixel `Hitbox` in local facing-right coordinates.
+fn wp6_quantize_region_box(points_local_px: &[(f32, f32)], pad_px: f32) -> fight_core::Hitbox {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in points_local_px {
+        min_x = min_x.min(x - pad_px);
+        max_x = max_x.max(x + pad_px);
+        min_y = min_y.min(y - pad_px);
+        max_y = max_y.max(y + pad_px);
+    }
+    let x = min_x.floor() as i32;
+    let y = min_y.floor() as i32;
+    let w = (max_x.ceil() as i32 - x).max(1);
+    let h = (max_y.ceil() as i32 - y).max(1);
+    fight_core::Hitbox::new(x, y, w, h)
+}
+
+/// Checks whether a 3D joint lies inside the union of `WorldBox`es within `tol_px`.
+fn wp6_joint_within_world_union(
+    joint: Vec3,
+    boxes: &[fight_core::WorldBox],
+    tol_px: f32,
+) -> bool {
+    let jx_px = joint.x * WP6_PX_PER_METER;
+    let jy_px = -joint.y * WP6_PX_PER_METER;
+    boxes.iter().any(|wb| {
+        let left = wb.left as f32 / 256.0;
+        let right = wb.right as f32 / 256.0;
+        let bottom = wb.bottom as f32 / 256.0;
+        let top = wb.top as f32 / 256.0;
+        jx_px >= left - tol_px
+            && jx_px <= right + tol_px
+            && jy_px >= bottom - tol_px
+            && jy_px <= top + tol_px
+    })
+}
+
+/// Renders a side-view ASCII diagnostic grid overlaying resolved push, hurt, whiff, throw, and hit
+/// boxes plus sampled 3D joints, reusing the live `HurtboxSelector` and `BoxMath`.
+fn wp6_render_side_view_grid(
+    slot: usize,
+    fighter: &fight_core::FighterState,
+    def: &fight_core::FighterDef,
+    joints: &std::collections::BTreeMap<String, Vec3>,
+) -> String {
+    use fight_core::{BoxMath, CollisionResolver, FighterStateKind, HurtboxQueryKind, HurtboxSelector};
+    use std::fmt::Write as _;
+
+    let ax = fighter.position.x.raw;
+    let ay = fighter.position.y.raw;
+    let facing = fighter.facing_right;
+    let to_world = |b: fight_core::Hitbox| BoxMath::world_box(ax, ay, b, facing);
+
+    let sel = HurtboxSelector::select(
+        fighter,
+        def,
+        fighter.state_tick,
+        fighter.attack_contact,
+        HurtboxQueryKind::Strike,
+    );
+    let push_box = to_world(CollisionResolver::resolved_pushbox(fighter, def));
+    let hurt_boxes: Vec<_> = sel.base.iter().copied().map(to_world).collect();
+    let whiff_boxes: Vec<_> = sel.whiff_extras.iter().copied().map(to_world).collect();
+    let (local_hits, local_throws) = CollisionResolver::resolved_attack_boxes(fighter, def);
+    let hit_boxes: Vec<_> = local_hits.iter().copied().map(to_world).collect();
+    let throw_boxes: Vec<_> = local_throws.iter().copied().map(to_world).collect();
+
+    let anchor_px_x = ax as f32 / 256.0;
+    let max_extent = |boxes: &[fight_core::WorldBox]| -> i32 {
+        boxes
+            .iter()
+            .map(|wb| {
+                if facing {
+                    (wb.right as f32 / 256.0 - anchor_px_x).round() as i32
+                } else {
+                    (anchor_px_x - wb.left as f32 / 256.0).round() as i32
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let attack_reach_px = max_extent(&hit_boxes).max(max_extent(&throw_boxes));
+    let hurt_reach_px = max_extent(&hurt_boxes).max(max_extent(&whiff_boxes));
+
+    let stun_left = if matches!(
+        fighter.kind,
+        FighterStateKind::Hitstun
+            | FighterStateKind::BlockstunStand
+            | FighterStateKind::BlockstunCrouch
+            | FighterStateKind::Knockdown
+            | FighterStateKind::BeingThrown
+            | FighterStateKind::Getup
+    ) {
+        fighter.timer
+    } else {
+        0
+    };
+
+    let move_label = if fighter.active_move_id.is_empty() {
+        "-"
+    } else {
+        fighter.active_move_id.as_str()
+    };
+
+    const COLS: usize = 72;
+    const ROWS: usize = 24;
+    const X_STEP: f32 = 3.0;
+    const Y_STEP: f32 = 5.0;
+    let x_min = anchor_px_x - 90.0;
+    let y_min = -115.0_f32;
+
+    let mut grid = vec![vec!['.'; COLS]; ROWS];
+    let mut paint = |wb: &fight_core::WorldBox, ch: char| {
+        let l = wb.left as f32 / 256.0;
+        let r = wb.right as f32 / 256.0;
+        let b = wb.bottom as f32 / 256.0;
+        let t = wb.top as f32 / 256.0;
+        for (row, line) in grid.iter_mut().enumerate() {
+            let py = y_min + (row as f32 + 0.5) * Y_STEP;
+            if py < b || py > t {
+                continue;
+            }
+            for (col, cell) in line.iter_mut().enumerate() {
+                let px = x_min + (col as f32 + 0.5) * X_STEP;
+                if px >= l && px <= r {
+                    *cell = ch;
+                }
+            }
+        }
+    };
+
+    paint(&push_box, 'P');
+    for wb in &hurt_boxes {
+        paint(wb, 'H');
+    }
+    for wb in &whiff_boxes {
+        paint(wb, 'W');
+    }
+    for wb in &throw_boxes {
+        paint(wb, 'T');
+    }
+    for wb in &hit_boxes {
+        paint(wb, 'A');
+    }
+
+    for (name, &pos) in joints {
+        let jx = pos.x * WP6_PX_PER_METER;
+        let jy = -pos.y * WP6_PX_PER_METER;
+        let col = ((jx - x_min) / X_STEP).floor() as isize;
+        let row = ((jy - y_min) / Y_STEP).floor() as isize;
+        if (0..COLS as isize).contains(&col) && (0..ROWS as isize).contains(&row) {
+            let marker = if name.contains("Head") {
+                'h'
+            } else if name.contains("Spine") || name.contains("Hips") {
+                't'
+            } else if name.starts_with("Left") {
+                'L'
+            } else if name.starts_with("Right") {
+                'R'
+            } else {
+                '*'
+            };
+            grid[row as usize][col as usize] = marker;
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "WP6-GRID slot={slot} tick={} phase={:?} move={move_label} raw_anchor=({ax},{ay}) reach={attack_reach_px}px hurt_reach={hurt_reach_px}px stun_left={stun_left}",
+        fighter.state_tick, fighter.kind
+    );
+    let _ = writeln!(
+        out,
+        "legend: P=push H=hurt W=whiff T=throw A=hit h=head t=torso L/R=limbs"
+    );
+    for row in &grid {
+        let line: String = row.iter().collect();
+        let _ = writeln!(out, "|{line}|");
+    }
+    out
+}
+
+/// Offline authoring & 3 px union containment check on real sampled joints of a shipped rig
+/// across every measured active tick and every recovery tick.
+fn wp6_verify_shipped_rig_boxes(
+    def: &fight_core::FighterDef,
+    m: &fight_core::MoveDef,
+    poses: &[std::collections::BTreeMap<String, Vec3>],
+    anchor: fight_core::Vec2,
+    print_grid: bool,
+) {
+    use fight_core::{
+        BoxMath, FighterState, FighterStateKind, HurtboxQueryKind, HurtboxSelector, MovePhaseMath,
+    };
+
+    let ax = anchor.x.raw;
+    let ay = anchor.y.raw;
+    let total = MovePhaseMath::total_frames(m) as usize;
+    let active_start = m.startup.max(0) as usize;
+    let active_end = (m.startup + m.active).max(0) as usize;
+    let rec_len = m.recovery.max(0) as usize;
+
+    let build_regions = |joints: &std::collections::BTreeMap<String, Vec3>,
+                         ax: i32,
+                         ay: i32,
+                         facing: bool|
+     -> (fight_core::Hitbox, fight_core::Hitbox, fight_core::Hitbox) {
+        let pt = |name: &str| wp6_joint_to_local_px(joints[name], ax, ay, facing);
+        let head = wp6_quantize_region_box(&[pt("Head")], 6.0);
+        let torso = wp6_quantize_region_box(&[pt("Hips"), pt("Head")], 8.0);
+        let limb_pts = [pt("LeftHand"), pt("RightHand"), pt("LeftFoot"), pt("RightFoot")];
+        let farthest = limb_pts
+            .into_iter()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        let limb = wp6_quantize_region_box(&[farthest], 6.0);
+        (head, torso, limb)
+    };
+
+    let mut authored = def.clone();
+    let mv_idx = authored.moves.iter().position(|x| x.id == m.id).unwrap();
+    let mut hurt_by_tick = vec![None; total];
+    let mut whiff_by_rec = vec![Vec::new(); rec_len];
+
+    // Author per-tick multi-box vulnerability across every measured active and recovery tick.
+    for t in active_start..active_end.min(poses.len()).min(total) {
+        let (head, torso, limb) = build_regions(&poses[t], ax, ay, true);
+        hurt_by_tick[t] = Some(vec![head, torso, limb]);
+    }
+    for rec_idx in 0..rec_len {
+        let t = active_end + rec_idx;
+        if t >= poses.len() || t >= total {
+            break;
+        }
+        let (head, torso, limb) = build_regions(&poses[t], ax, ay, true);
+        hurt_by_tick[t] = Some(vec![head, torso]);
+        whiff_by_rec[rec_idx] = vec![limb];
+    }
+    authored.moves[mv_idx].frames.hurt_by_tick = Some(hurt_by_tick);
+    authored.moves[mv_idx].frames.whiff_by_recovery = Some(whiff_by_rec);
+
+    // Verify every active tick and every recovery tick.
+    for t in active_start..total.min(poses.len()) {
+        let (kind, label) = if t < active_end {
+            (FighterStateKind::AttackActive, "active")
+        } else {
+            (FighterStateKind::AttackRecovery, "recovery")
+        };
+        let fighter = FighterState {
+            kind,
+            position: anchor,
+            active_move_id: m.id.clone(),
+            state_tick: t as i32,
+            facing_right: true,
+            attack_contact: false,
+            ..Default::default()
+        };
+        let sel = HurtboxSelector::select(
+            &fighter,
+            &authored,
+            fighter.state_tick,
+            fighter.attack_contact,
+            HurtboxQueryKind::Strike,
+        );
+        let joints = &poses[t];
+        let grid = wp6_render_side_view_grid(0, &fighter, &authored, joints);
+        if print_grid && (t == active_start || t == active_end) {
+            println!("{grid}");
+        }
+        if m.invulnerable_frames.contains(&(t as i32)) {
+            assert!(
+                sel.explicitly_invulnerable && sel.base.is_empty() && sel.whiff_extras.is_empty(),
+                "{} {} {label} tick {t}: explicit invulnerable frame must expose no boxes\n{grid}",
+                def.id,
+                m.id
+            );
+            continue;
+        }
+        let union: Vec<_> = sel
+            .all()
+            .into_iter()
+            .map(|b| BoxMath::world_box(ax, ay, b, true))
+            .collect();
+        let exposed = ["LeftHand", "RightHand", "LeftFoot", "RightFoot"]
+            .into_iter()
+            .max_by(|a, b| joints[*a].x.total_cmp(&joints[*b].x))
+            .unwrap();
+        for key in ["Head", "Hips", exposed] {
+            assert!(
+                wp6_joint_within_world_union(joints[key], &union, 3.0),
+                "{} {} {label} tick {t}: joint {key} outside authored union (>3 px)\n{grid}",
+                def.id,
+                m.id
+            );
+        }
+    }
+}
+
+#[test]
+fn wp6_headless_diagnostic_grid_quantization_mirror_and_union_check() {
+    use fight_core::{
+        BoxMath, FighterState, FighterStateKind, Fixed, HurtboxQueryKind, HurtboxSelector,
+        MovePhaseMath, Vec2,
+    };
+
+    let root = ContentPaths::repo_root();
+    let mut def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let hp_idx = def.moves.iter().position(|m| m.id == "norm_hp").unwrap();
+    let mv = &def.moves[hp_idx];
+    let total = MovePhaseMath::total_frames(mv) as usize;
+    let active_tick = mv.startup;
+    let rec_tick = mv.startup + mv.active;
+    let rec_len = mv.recovery as usize;
+
+    // Sample synthetic 3D joints in meters (48 px/m) around raw anchor (x = 12.5 px = 3200 raw, y = 0).
+    for facing_right in [true, false] {
+        let sign = if facing_right { 1.0 } else { -1.0 };
+        let anchor_x_raw = 3200; // 12.5 px
+        let anchor_y_raw = 0;
+        let anchor_x_m = anchor_x_raw as f32 / (256.0 * WP6_PX_PER_METER);
+
+        let make_joint = |local_x_px: f32, local_y_px: f32| {
+            Vec3::new(
+                anchor_x_m + (local_x_px * sign) / WP6_PX_PER_METER,
+                -local_y_px / WP6_PX_PER_METER,
+                0.0,
+            )
+        };
+        let mut joints = std::collections::BTreeMap::new();
+        joints.insert("Head".to_string(), make_joint(2.2, -88.4));
+        joints.insert("Hips".to_string(), make_joint(-1.3, -46.7));
+        joints.insert("RightHand".to_string(), make_joint(56.8, -60.2));
+        joints.insert("LeftHand".to_string(), make_joint(-8.0, -58.0));
+
+        // Convert back from 3D joints -> local px -> quantized pixel boxes (floor lower, ceil upper).
+        let head_pt = wp6_joint_to_local_px(joints["Head"], anchor_x_raw, anchor_y_raw, facing_right);
+        let hips_pt = wp6_joint_to_local_px(joints["Hips"], anchor_x_raw, anchor_y_raw, facing_right);
+        let hand_pt =
+            wp6_joint_to_local_px(joints["RightHand"], anchor_x_raw, anchor_y_raw, facing_right);
+        assert!((head_pt.0 - 2.2).abs() < 1e-3 && (head_pt.1 - -88.4).abs() < 1e-3);
+        assert!((hand_pt.0 - 56.8).abs() < 1e-3 && (hand_pt.1 - -60.2).abs() < 1e-3);
+
+        let head_box = wp6_quantize_region_box(&[head_pt], 8.0);
+        let torso_box = wp6_quantize_region_box(&[hips_pt, head_pt], 10.0);
+        let limb_box = wp6_quantize_region_box(&[hand_pt], 6.0);
+
+        // Verify -x-w mirroring occurs before widened x256.
+        let mirrored = BoxMath::mirror_x(limb_box, false);
+        assert_eq!(mirrored.x, -limb_box.x - limb_box.w);
+        let wb = BoxMath::world_box(anchor_x_raw, anchor_y_raw, limb_box, false);
+        assert_eq!(wb.left, anchor_x_raw + mirrored.x * 256);
+        assert_eq!(wb.right, wb.left + mirrored.w * 256);
+
+        let mut hurt_by_tick = vec![None; total];
+        hurt_by_tick[active_tick as usize] = Some(vec![head_box, torso_box, limb_box]);
+        hurt_by_tick[rec_tick as usize] = Some(vec![head_box, torso_box]);
+        let mut whiff_by_rec = vec![Vec::new(); rec_len];
+        whiff_by_rec[0] = vec![limb_box];
+        def.moves[hp_idx].frames.hurt_by_tick = Some(hurt_by_tick);
+        def.moves[hp_idx].frames.whiff_by_recovery = Some(whiff_by_rec);
+
+        // Check active tick and whiff recovery tick union containment within 3 px, and verify grid labels.
+        for (kind, tick) in [
+            (FighterStateKind::AttackActive, active_tick),
+            (FighterStateKind::AttackRecovery, rec_tick),
+        ] {
+            let fighter = FighterState {
+                kind,
+                position: Vec2::new(Fixed::new(anchor_x_raw), Fixed::new(anchor_y_raw)),
+                facing_right,
+                active_move_id: "norm_hp".into(),
+                state_tick: tick,
+                attack_contact: false,
+                ..Default::default()
+            };
+            let sel = HurtboxSelector::select(
+                &fighter,
+                &def,
+                tick,
+                fighter.attack_contact,
+                HurtboxQueryKind::Strike,
+            );
+            let union: Vec<_> = sel
+                .all()
+                .into_iter()
+                .map(|b| BoxMath::world_box(anchor_x_raw, anchor_y_raw, b, facing_right))
+                .collect();
+            let grid = wp6_render_side_view_grid(0, &fighter, &def, &joints);
+            println!("{grid}");
+            for label in [
+                "slot=0",
+                "tick=",
+                "phase=",
+                "move=norm_hp",
+                "raw_anchor=(3200,0)",
+                "reach=",
+                "hurt_reach=",
+                "stun_left=0",
+            ] {
+                assert!(grid.contains(label), "missing label {label} in:\n{grid}");
+            }
+            if kind == FighterStateKind::AttackActive {
+                assert!(grid.contains('A') && grid.contains('H'), "active grid missing hit/hurt:\n{grid}");
+            } else {
+                assert!(
+                    grid.contains("reach=0px"),
+                    "recovery has no active weapon hitbox, so attack reach must be 0px:\n{grid}"
+                );
+                assert!(grid.contains('W') && grid.contains('H'), "recovery grid missing whiff/hurt:\n{grid}");
+            }
+            for key in ["Head", "Hips", "RightHand"] {
+                assert!(
+                    wp6_joint_within_world_union(joints[key], &union, 3.0),
+                    "facing_right={facing_right} {kind:?} joint {key} outside union\n{grid}"
+                );
+            }
+        }
+    }
 }

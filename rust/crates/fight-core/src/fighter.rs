@@ -99,6 +99,7 @@ impl MovePhaseMath {
             hurt: pick(&move_def.frames.hurt, index),
             push: pick(&move_def.frames.push, index),
             throw_boxes: pick(&move_def.frames.throw_boxes, index),
+            ..Default::default()
         }
     }
 
@@ -111,6 +112,160 @@ impl MovePhaseMath {
 
     pub const fn armor_hits(move_def: &MoveDef) -> i32 {
         move_def.armor_hits
+    }
+}
+
+/// Which interaction is querying a fighter's hurtboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HurtboxQueryKind {
+    /// Strikes, projectiles, and diagnostics: `hurtByTick` plus `whiffByRecovery` extras.
+    Strike,
+    /// Throws: restricted to legacy body selection (active `frames.hurt` -> state -> idle).
+    Throw,
+}
+
+/// Result of [`HurtboxSelector::select`], separating base regions from whiff-recovery extras.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedHurtboxes {
+    /// True when explicit `invulnerable_frames` protects the queried tick.
+    pub explicitly_invulnerable: bool,
+    /// Base vulnerable boxes (`hurtByTick`, legacy active `frames.hurt`, state, or idle).
+    pub base: Vec<Hitbox>,
+    /// Extra limb boxes appended from `whiffByRecovery` on whiff recovery.
+    pub whiff_extras: Vec<Hitbox>,
+}
+
+impl ResolvedHurtboxes {
+    pub fn all(&self) -> Vec<Hitbox> {
+        let mut out = Vec::with_capacity(self.base.len() + self.whiff_extras.len());
+        out.extend_from_slice(&self.base);
+        out.extend_from_slice(&self.whiff_extras);
+        out
+    }
+
+    pub fn is_invulnerable(&self) -> bool {
+        self.explicitly_invulnerable
+            || (self.base.is_empty() && self.whiff_extras.is_empty())
+            || self
+                .base
+                .iter()
+                .chain(self.whiff_extras.iter())
+                .all(|b| b.w <= 0 || b.h <= 0)
+    }
+}
+
+/// Pure hurtbox selector shared by collision resolution, invulnerability checks, and diagnostics.
+pub struct HurtboxSelector;
+
+impl HurtboxSelector {
+    fn legacy_hurtboxes(
+        fighter: &FighterState,
+        def: &FighterDef,
+        move_def: Option<&MoveDef>,
+        tick: i32,
+    ) -> Vec<Hitbox> {
+        if let Some(m) = move_def {
+            if tick >= m.startup && tick < m.startup + m.active {
+                let active_idx = (tick - m.startup) as usize;
+                if active_idx < m.frames.hurt.len() {
+                    return vec![m.frames.hurt[active_idx]];
+                }
+            }
+        }
+        if let Some(set) = def.hurtboxes.iter().find(|s| s.state == fighter.kind) {
+            return set.boxes.clone();
+        }
+        def.hurtboxes
+            .iter()
+            .find(|s| s.state == FighterStateKind::Idle)
+            .map(|s| s.boxes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Selects resolved hurtboxes for `fighter` and `def` at absolute move `tick` and `attack_contact`.
+    pub fn select(
+        fighter: &FighterState,
+        def: &FighterDef,
+        tick: i32,
+        attack_contact: bool,
+        query: HurtboxQueryKind,
+    ) -> ResolvedHurtboxes {
+        let move_def = if FighterStateMachine::is_attack_state(fighter.kind) {
+            def.moves.iter().find(|m| m.id == fighter.active_move_id)
+        } else {
+            None
+        };
+
+        if let Some(m) = move_def {
+            if m.invulnerable_frames.contains(&tick) {
+                return ResolvedHurtboxes {
+                    explicitly_invulnerable: true,
+                    base: Vec::new(),
+                    whiff_extras: Vec::new(),
+                };
+            }
+        }
+
+        if query == HurtboxQueryKind::Throw {
+            return ResolvedHurtboxes {
+                explicitly_invulnerable: false,
+                base: Self::legacy_hurtboxes(fighter, def, move_def, tick),
+                whiff_extras: Vec::new(),
+            };
+        }
+
+        let Some(m) = move_def else {
+            return ResolvedHurtboxes {
+                explicitly_invulnerable: false,
+                base: Self::legacy_hurtboxes(fighter, def, None, tick),
+                whiff_extras: Vec::new(),
+            };
+        };
+
+        let base = if let Some(by_tick) = m.frames.hurt_by_tick.as_deref() {
+            let entry = if tick < 0 {
+                None
+            } else if (tick as usize) < by_tick.len() {
+                by_tick[tick as usize].as_ref()
+            } else if FighterStateMachine::is_air_normal(fighter, m) {
+                by_tick.last().and_then(Option::as_ref)
+            } else {
+                None
+            };
+            match entry {
+                Some(boxes) => boxes.clone(),
+                None => Self::legacy_hurtboxes(fighter, def, Some(m), tick),
+            }
+        } else {
+            Self::legacy_hurtboxes(fighter, def, Some(m), tick)
+        };
+
+        let mut whiff_extras = Vec::new();
+        if !attack_contact && fighter.kind == FighterStateKind::AttackRecovery {
+            let rec_idx = i64::from(tick) - i64::from(m.startup) - i64::from(m.active);
+            if rec_idx >= 0 {
+                if let Some(by_rec) = m.frames.whiff_by_recovery.as_deref() {
+                    if !by_rec.is_empty() {
+                        let idx = if (rec_idx as usize) < by_rec.len() {
+                            Some(rec_idx as usize)
+                        } else if FighterStateMachine::is_air_normal(fighter, m) {
+                            Some(by_rec.len() - 1)
+                        } else {
+                            None
+                        };
+                        if let Some(i) = idx {
+                            whiff_extras = by_rec[i].clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        ResolvedHurtboxes {
+            explicitly_invulnerable: false,
+            base,
+            whiff_extras,
+        }
     }
 }
 
@@ -941,14 +1096,17 @@ impl FighterStepper {
         let Some(def) = self.lookup_def(def_id) else {
             return false;
         };
-        let Some(move_def) = Self::current_move(fighter, def) else {
+        if Self::current_move(fighter, def).is_none() {
             return false;
-        };
-        if move_def.invulnerable_frames.contains(&fighter.state_tick) {
-            return true;
         }
-        let boxes = MovePhaseMath::frame_boxes(move_def, fighter.state_tick);
-        MovePhaseMath::is_invulnerable_frame(&boxes)
+        HurtboxSelector::select(
+            fighter,
+            def,
+            fighter.state_tick,
+            fighter.attack_contact,
+            HurtboxQueryKind::Strike,
+        )
+        .is_invulnerable()
     }
 
     fn current_move<'a>(fighter: &FighterState, def: &'a FighterDef) -> Option<&'a MoveDef> {
