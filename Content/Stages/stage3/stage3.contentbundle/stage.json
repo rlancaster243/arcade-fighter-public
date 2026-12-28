@@ -5,7 +5,7 @@
   "texelScale": 2,
   "layers": [],
   "floorY": 180,
-  "leftBound": 8,
-  "rightBound": 376,
+  "leftBound": -8,
+  "rightBound": 392,
   "description": "Rain-slicked dusk shipyard deck lined with glowing neon cranes and drydock gantries."
 }

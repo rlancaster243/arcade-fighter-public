@@ -548,7 +548,7 @@ fn wp6_multi_box_preserves_high_crouch_low_counter_and_air_normal_rules() {
         "counter follow-up triggers through multi-box hurtByTick"
     );
 
-    // 3. Air-normal drop (+34 px) still connects against multi-box hurtByTick and held air recovery holds last whiff box.
+    // 3. Held air recovery holds the last whiff box.
     let mut air_def = load("kestrel");
     let hp_idx = air_def.moves.iter().position(|m| m.id == "norm_hp").unwrap();
     let hp_rec = air_def.moves[hp_idx].recovery as usize;
@@ -570,4 +570,176 @@ fn wp6_multi_box_preserves_high_crouch_low_counter_and_air_normal_rules() {
     assert_eq!(sel.whiff_extras, vec![last_whiff]);
     let held = HurtboxSelector::select(&air_f, &air_def, total_hp + 4, false, HurtboxQueryKind::Strike);
     assert_eq!(held.whiff_extras, vec![last_whiff], "held air recovery holds last sample");
+}
+
+#[test]
+fn wp8_air_normal_drop_overlaps_multi_box_hurtboxes() {
+    use fight_core::{BoxMath, Hitbox, HurtboxQueryKind, HurtboxSelector, MovePhaseMath};
+
+    // Attacker at y=-40 with hitbox y=-60, h=10: original world y [-100, -90).
+    // The +34 px air-normal drop extends it to world y [-100, -56).
+    let head = Hitbox::new(-8, -88, 8, 12);
+    let torso = Hitbox::new(4, -76, 8, 16);
+    let below = Hitbox::new(-8, -56, 20, 10);
+    let gap = Hitbox::new(60, -88, 8, 28);
+
+    for facing_right in [true, false] {
+        let run = |regions: Vec<Hitbox>, kind: MoveInputKind, airborne: bool, immune: bool| {
+            let mut attacker = load("bruno");
+            let ai = attacker
+                .moves
+                .iter()
+                .position(|m| m.id == "norm_lp")
+                .unwrap();
+            attacker.moves[ai].input_kind = kind;
+            attacker.moves[ai].guard_level = GuardLevel::Mid;
+            // Keep the same world hitbox for the grounded control.
+            attacker.moves[ai].frames.hit[0] =
+                Hitbox::new(10, if airborne { -60 } else { -100 }, 40, 10);
+            let attack = attacker.moves[ai].clone();
+
+            let mut defender = load("kestrel");
+            let di = defender
+                .moves
+                .iter()
+                .position(|m| m.id == "norm_hp")
+                .unwrap();
+            let dm = &mut defender.moves[di];
+            let total = MovePhaseMath::total_frames(dm) as usize;
+            let dtick = dm.startup;
+            dm.frames.hurt = vec![Hitbox::new(300, -10, 4, 4); dm.active as usize];
+            dm.frames.hurt_by_tick = Some(vec![Some(regions.clone()); total]);
+            dm.frames.whiff_by_recovery = None;
+            dm.invulnerable_frames = if immune { vec![dtick] } else { Vec::new() };
+            dm.counter = None;
+            dm.armor_hits = 0;
+            // Only the attacker strikes in this direct resolver test.
+            dm.frames.hit = vec![Hitbox::new(0, 0, 0, 0); dm.frames.hit.len()];
+
+            let (mut resolver, mut snap) =
+                attack_snapshot(&attacker, &attack, 0, FighterStateKind::AttackActive);
+            resolver.context.fighter_defs[1] = defender.clone();
+            snap.fighter_ids[1] = defender.id.clone();
+            let dir = if facing_right { 1 } else { -1 };
+            snap.fighters[0].position.x = Fixed::from_pixels(-20 * dir);
+            snap.fighters[0].position.y = Fixed::from_pixels(if airborne { -40 } else { 0 });
+            snap.fighters[0].facing_right = facing_right;
+            snap.fighters[1].position.x = Fixed::from_pixels(10 * dir);
+            snap.fighters[1].position.y = Fixed::ZERO;
+            snap.fighters[1].facing_right = facing_right;
+            snap.fighters[1].active_move_id = "norm_hp".into();
+            snap.fighters[1].state_tick = dtick;
+            snap.fighters[1].health = defender.health;
+
+            let selected = HurtboxSelector::select(
+                &snap.fighters[1],
+                &defender,
+                dtick,
+                false,
+                HurtboxQueryKind::Strike,
+            );
+            if immune {
+                assert!(selected.all().is_empty());
+            } else {
+                assert_eq!(selected.all(), regions);
+            }
+            let original = BoxMath::world_box(
+                snap.fighters[0].position.x.raw,
+                snap.fighters[0].position.y.raw,
+                attack.frames.hit[0],
+                facing_right,
+            );
+            let dropped = BoxMath::world_box(
+                snap.fighters[0].position.x.raw,
+                snap.fighters[0].position.y.raw,
+                Hitbox {
+                    h: attack.frames.hit[0].h + 34,
+                    ..attack.frames.hit[0]
+                },
+                facing_right,
+            );
+            let original_overlaps = regions
+                .iter()
+                .filter(|&&b| {
+                    original.overlaps(&BoxMath::world_box(
+                        snap.fighters[1].position.x.raw,
+                        0,
+                        b,
+                        facing_right,
+                    ))
+                })
+                .count();
+            let dropped_overlaps = regions
+                .iter()
+                .filter(|&&b| {
+                    dropped.overlaps(&BoxMath::world_box(
+                        snap.fighters[1].position.x.raw,
+                        0,
+                        b,
+                        facing_right,
+                    ))
+                })
+                .count();
+            resolver.resolve_hits(&mut snap);
+            let hits = snap
+                .events
+                .iter()
+                .filter(|e| e.kind == GameEventKind::Hit)
+                .count();
+            (
+                hits,
+                defender.health - snap.fighters[1].health,
+                original_overlaps,
+                dropped_overlaps,
+                attack.damage,
+            )
+        };
+
+        let (hits, damage, original, dropped, expected) =
+            run(vec![head, torso], MoveInputKind::Normal, true, false);
+        assert_eq!(
+            original, 0,
+            "facing_right={facing_right}: original box must miss"
+        );
+        assert_eq!(
+            dropped, 2,
+            "facing_right={facing_right}: dropped box overlaps both regions"
+        );
+        assert_eq!(
+            hits, 1,
+            "facing_right={facing_right}: two regions produce one hit"
+        );
+        // The defender is in an active move, so this is a single counter hit.
+        let counter_damage = expected * 120 / 100;
+        assert_eq!(
+            damage, counter_damage,
+            "facing_right={facing_right}: damage applies once"
+        );
+
+        for region in [head, torso] {
+            let (hits, single_damage, original, dropped, _) =
+                run(vec![region], MoveInputKind::Normal, true, false);
+            assert_eq!((hits, original, dropped), (1, 0, 1));
+            assert_eq!(single_damage, damage, "one region and two regions deal equal damage");
+        }
+        // A special in the air and a grounded normal do not receive the drop.
+        assert_eq!(
+            run(vec![head, torso], MoveInputKind::Special, true, false).0,
+            0
+        );
+        assert_eq!(
+            run(vec![head, torso], MoveInputKind::Normal, false, false).0,
+            0
+        );
+        // Touching the lower edge and missing horizontally do not connect.
+        assert_eq!(
+            run(vec![below, gap], MoveInputKind::Normal, true, false).0,
+            0
+        );
+        // Explicit invulnerability still wins.
+        assert_eq!(
+            run(vec![head, torso], MoveInputKind::Normal, true, true).0,
+            0
+        );
+    }
 }

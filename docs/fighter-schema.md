@@ -252,3 +252,52 @@ tone, tinted outline, 3/4 face). `python3 -I scripts/art/gen_fighters.py` rewrit
 - `slideHit` or `slideBlock` on a projectile or throw move, unknown member inside either object, `ticks` outside `1`–`32`, `keepQ8` outside `128`–`255`, or `pushbackHit`/`pushbackBlock` outside `0`–`512` on a slide-configured move
 - `launch` on a projectile or throw move, with nonpositive `hitstun`, or combined with an explicit final `knockdown: true`; unknown member inside `launch` or its vectors; missing both `ground` and `air`; vector `x` outside `0`–`2048` or `y` outside `−3072`…`−1024`; `gravity` outside `160`–`384`, `gravityStep` outside `0`–`128`, `bounceY` neither `0` nor in `−1536`…`−768`, `wallSplatTicks` outside `0`–`12`, or both secondary effects enabled
 - `moves[].frames` unknown member, or unknown member/fractional number inside `hurtByTick` / `whiffByRecovery` boxes; `hurtByTick` length other than `startup + active + recovery` (or total outside `1`–`600`), empty replacement set (`0` boxes), or `> 8` boxes; `whiffByRecovery` length other than `recovery` (or total outside `1`–`600`) or `> 4` boxes; any `hurtByTick` or `whiffByRecovery` box with `x`/`y` outside `−1024`…`1024` px or `w`/`h` outside `1`–`1024` px
+
+## Shipped roster profiles
+
+The eight playable fighters use the following movement profiles. Walk caps, jump `velocityY` (`-3584`), move timing and move velocity arrays are unchanged. Greybox keeps its legacy profile.
+
+| Fighter | `walkAccelQ8` | `jump.gravity` | `forwardX` / `backX` | `landingTicks` | Dash |
+|---|---:|---:|---|---:|---|
+| Kestrel | 160 | 256 | 880 / 832 | 3 | Quick |
+| Bruno | 120 | 272 | 800 / 768 | 5 | Heavy |
+| Ilse | 136 | 248 | 800 / 792 | 4 | Default |
+| Rook | 128 | 264 | 824 / 784 | 4 | Heavy |
+| Solis | 152 | 256 | 848 / 800 | 3 | Default |
+| Vance | 128 | 272 | 816 / 768 | 5 | Heavy |
+| Vesper | 152 | 248 | 856 / 832 | 3 | Quick |
+| Kuroi | 176 | 264 | 944 / 880 | 2 | Quick |
+
+- Quick dash: forward `[70,100,100,100,95,90,80,65,50,35,20,10]`, back `[80,100,100,95,85,70,55,40,25,10,0,0,0,0]`.
+- Heavy dash: forward `[35,65,85,100,100,100,95,90,80,70,60,50,35,25,15,10]`, back `[45,75,95,100,95,90,80,70,60,50,40,30,20,10,0,0,0,0]`.
+- All eight use `idleKeepQ8 = 96`, `crouchKeepQ8 = 80`, `attackKeepQ8 = 128` and `landingKeepQ8 = 112`.
+- Heavy normals use `slideHit = { "ticks": 20, "keepQ8": 224 }` and `slideBlock = { "ticks": 18, "keepQ8": 216 }`, retaining the authored pushback distances.
+- Kestrel `sp_crag_lp` is the pilot launcher: `knockdown` is false, ground launch is `(640, -2048)`, air launch is `(512, -1536)`, gravity is `256` and `gravityStep` is `32`. No shipped move enables floor bounce or wall splat.
+
+### Shipped hurt regions
+
+Idle, both walk directions, crouch and airborne hurt sets split the original body at measured neck and hip heights and add measured arm and, where needed, foot regions. Migrated melee moves use `hurtByTick` with head, torso and extended-limb regions during active ticks, and head and torso during the first half of recovery. `whiffByRecovery` adds the extended limb only while it protrudes. Startup and late recovery fall back to the legacy selection. Legacy frame arrays and explicit invulnerability are preserved.
+
+| Fighter | Migrated moves | Moves retained on legacy data |
+|---|---:|---|
+| kestrel | 9 | `throw_lp_lk` (throw) |
+| bruno | 4 | `sp_forge_quake` (projectile), `sp_bellows` (throw), `super_anvil` (throw), `throw_lp_lk` (throw) |
+| ilse | 4 | `sp_prayer_lp` (projectile), `sp_prayer_hp` (projectile), `sp_vesper_lk` (evasion), `sp_vesper_hk` (evasion), `super_rosary` (projectile), `ilse_throw_lp_lk` (throw) |
+| rook | 7 | `sp_guard_protocol` (counter), `rook_throw_lp_lk` (throw) |
+| solis | 9 | `sp_sunflare_lp` (projectile), `sp_sunflare_hp` (projectile), `solis_throw_lp_lk` (throw) |
+| vance | 9 | `vance_throw_lp_lk` (throw) |
+| vesper | 9 | `sp_hollow_lk` (evasion), `sp_hollow_hk` (evasion), `vesper_throw_lp_lk` (throw) |
+| kuroi | 9 | `sp_ghostwire_lk` (evasion), `sp_ghostwire_hk` (evasion), `kuroi_throw_lp_lk` (throw) |
+
+### Shipped stage walls
+
+Simulation walls are the stored bounds minus 192 px.
+
+| Stage | Stored `leftBound` / `rightBound` | Simulation walls |
+|---|---|---|
+| stage1 | 4 / 380 | -188 / 188 |
+| stage2 | -16 / 400 | -208 / 208 |
+| stage3 | -8 / 392 | -200 / 200 |
+| stage4 | -20 / 404 | -212 / 212 |
+
+To roll back a tuning trial, remove the individual optional fields and restore the previous required values, hurt sets or stage bounds.

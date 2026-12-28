@@ -161,7 +161,15 @@ fn dashes_and_walks_are_told_apart_and_carry_their_timing() {
     assert_eq!(dash.walk_speed, 0);
     let mut last = dash;
     while last.phase == MotionPhase::DashForward {
-        assert_eq!(last.tick + last.remaining, GroundMotion::DASH_FORWARD_TICKS);
+        assert_eq!(
+            bout.def.movement.dash_forward_pct.len(),
+            12,
+            "Kestrel ships the Quick dash"
+        );
+        assert_eq!(
+            last.tick + last.remaining,
+            bout.def.movement.dash_forward_pct.len() as i32
+        );
         assert_eq!(last.serial, dash.serial);
         last = bout.step(Direction::Neutral, 0).0;
     }
