@@ -93,14 +93,38 @@ impl StateHash {
         let has_slide_profile = snapshot.fighters.iter().any(|f| {
             f.slide_total_ticks != 0 || f.slide_ticks_left != 0 || f.slide_keep_q8 != 0
         });
-        if has_slide_profile {
+        let has_launch_state = snapshot.fighters.iter().any(|f| {
+            f.launch_active
+                || f.juggle_count != 0
+                || f.launch_gravity != 0
+                || f.bounce_y != 0
+                || f.wall_splat_ticks != 0
+                || f.wall_hold_left != 0
+                || f.secondary_used
+        });
+        if has_slide_profile || has_launch_state {
             bytes.extend_from_slice(b"AFP1");
-            bytes.push(1);
-            Self::append_varint_i32(snapshot.fighters.len() as i32, &mut bytes);
-            for f in &snapshot.fighters {
-                Self::append_varint_i32(f.slide_total_ticks, &mut bytes);
-                Self::append_varint_i32(f.slide_ticks_left, &mut bytes);
-                Self::append_varint_i32(f.slide_keep_q8, &mut bytes);
+            if has_slide_profile {
+                bytes.push(1);
+                Self::append_varint_i32(snapshot.fighters.len() as i32, &mut bytes);
+                for f in &snapshot.fighters {
+                    Self::append_varint_i32(f.slide_total_ticks, &mut bytes);
+                    Self::append_varint_i32(f.slide_ticks_left, &mut bytes);
+                    Self::append_varint_i32(f.slide_keep_q8, &mut bytes);
+                }
+            }
+            if has_launch_state {
+                bytes.push(2);
+                Self::append_varint_i32(snapshot.fighters.len() as i32, &mut bytes);
+                for f in &snapshot.fighters {
+                    bytes.push(u8::from(f.launch_active));
+                    Self::append_varint_i32(f.juggle_count, &mut bytes);
+                    Self::append_varint_i32(f.launch_gravity, &mut bytes);
+                    Self::append_varint_i32(f.bounce_y, &mut bytes);
+                    Self::append_varint_i32(f.wall_splat_ticks, &mut bytes);
+                    Self::append_varint_i32(f.wall_hold_left, &mut bytes);
+                    bytes.push(u8::from(f.secondary_used));
+                }
             }
         }
         bytes

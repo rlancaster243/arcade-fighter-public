@@ -379,6 +379,17 @@ impl FighterStateMachine {
         fighter.slide_keep_q8 = profile.keep_q8;
     }
 
+    /// Resets all launch-reaction runtime fields to their defaults without touching attack state.
+    pub fn clear_launch_state(fighter: &mut FighterState) {
+        fighter.launch_active = false;
+        fighter.juggle_count = 0;
+        fighter.launch_gravity = 0;
+        fighter.bounce_y = 0;
+        fighter.wall_splat_ticks = 0;
+        fighter.wall_hold_left = 0;
+        fighter.secondary_used = false;
+    }
+
     fn enter(fighter: &mut FighterState, kind: FighterStateKind) {
         fighter.kind = kind;
         fighter.timer = 0;
@@ -463,6 +474,12 @@ impl FighterStateMachine {
     }
 
     pub fn advance_timer_states(fighter: &mut FighterState) {
+        if fighter.launch_active && fighter.kind == FighterStateKind::Hitstun {
+            if fighter.wall_hold_left <= 0 {
+                fighter.timer = fighter.timer.saturating_sub(1).max(1);
+            }
+            return;
+        }
         if !matches!(
             fighter.kind,
             FighterStateKind::Hitstun
@@ -562,14 +579,12 @@ impl FighterStateMachine {
         );
     }
 
-    /// Moves the fighter one tick. `free_fall` is false while an attack authors its own height.
-    fn integrate_position(fighter: &mut FighterState, gravity: i32, free_fall: bool) {
-        let falling = free_fall
-            && (fighter.kind == FighterStateKind::Airborne || Self::is_aloft(fighter));
-        if falling {
-            fighter.velocity.y = Fixed::new(fighter.velocity.y.raw.wrapping_add(gravity));
-        }
-        let slide = if fighter.slide_ticks_left > 0 {
+    const MAX_WORLD_X_RAW: i64 = 8192 * (Fixed::SCALE as i64);
+    const MIN_LAUNCH_Y_RAW: i64 = -400 * (Fixed::SCALE as i64);
+    const MAX_LAUNCH_VY_RAW: i64 = 4096;
+
+    fn consume_pushback_slide(fighter: &mut FighterState) -> i32 {
+        if fighter.slide_ticks_left > 0 {
             let step = GroundMotion::configured_slide_step(
                 fighter.pushback_remaining,
                 fighter.slide_total_ticks,
@@ -586,14 +601,86 @@ impl FighterStateMachine {
             let step = GroundMotion::slide_step(fighter.pushback_remaining);
             fighter.pushback_remaining -= step;
             step
+        }
+    }
+
+    /// Integrates a launch-owned fighter for one unfrozen tick, bypassing ground drive.
+    fn integrate_launch_position(fighter: &mut FighterState) {
+        if fighter.wall_hold_left > 0 {
+            fighter.velocity = Vec2::ZERO;
+            fighter.wall_hold_left -= 1;
+            return;
+        }
+
+        let vy = (i64::from(fighter.velocity.y.raw) + i64::from(fighter.launch_gravity))
+            .min(Self::MAX_LAUNCH_VY_RAW);
+        fighter.velocity.y = Fixed::new(vy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+
+        let slide = Self::consume_pushback_slide(fighter);
+        let next_x = (i64::from(fighter.position.x.raw)
+            + i64::from(fighter.velocity.x.raw)
+            + i64::from(slide))
+        .clamp(-Self::MAX_WORLD_X_RAW, Self::MAX_WORLD_X_RAW);
+        fighter.position.x = Fixed::new(next_x as i32);
+
+        let next_y = i64::from(fighter.position.y.raw) + vy;
+        if next_y < Self::MIN_LAUNCH_Y_RAW {
+            fighter.position.y = Fixed::new(Self::MIN_LAUNCH_Y_RAW as i32);
+            fighter.velocity.y = Fixed::ZERO;
+        } else if next_y >= i64::from(FighterConstants::GROUND_Y) {
+            fighter.position.y = Fixed::new(FighterConstants::GROUND_Y);
+            if fighter.bounce_y < 0 && !fighter.secondary_used {
+                fighter.velocity.y = Fixed::new(fighter.bounce_y);
+                fighter.velocity.x = Fixed::new((i64::from(fighter.velocity.x.raw) / 2) as i32);
+                fighter.secondary_used = true;
+                fighter.bounce_y = 0;
+            } else {
+                fighter.velocity = Vec2::ZERO;
+                fighter.momentum_x = 0;
+                Self::clear_launch_state(fighter);
+            }
+        } else {
+            fighter.position.y = Fixed::new(next_y as i32);
+        }
+    }
+
+    /// Moves the fighter one tick. `free_fall` is false while an attack authors its own height.
+    fn integrate_position(fighter: &mut FighterState, gravity: i32, free_fall: bool) {
+        let falling = free_fall
+            && (fighter.kind == FighterStateKind::Airborne || Self::is_aloft(fighter));
+        if falling {
+            if fighter.launch_gravity > 0 {
+                let next_vy = (i64::from(fighter.velocity.y.raw) + i64::from(gravity))
+                    .clamp(i64::from(i32::MIN), 4096) as i32;
+                fighter.velocity.y = Fixed::new(next_vy);
+            } else {
+                fighter.velocity.y = Fixed::new(fighter.velocity.y.raw.wrapping_add(gravity));
+            }
+        }
+        let slide = Self::consume_pushback_slide(fighter);
+
+        let next_x = fighter
+            .position
+            .x
+            .raw
+            .wrapping_add(fighter.velocity.x.raw)
+            .wrapping_add(slide);
+        let next_y = if falling && fighter.launch_gravity > 0 {
+            let candidate_y =
+                i64::from(fighter.position.y.raw) + i64::from(fighter.velocity.y.raw);
+            if candidate_y < -102_400 {
+                if fighter.velocity.y.raw < 0 {
+                    fighter.velocity.y = Fixed::ZERO;
+                }
+                -102_400
+            } else {
+                candidate_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            }
+        } else {
+            fighter.position.y.raw.wrapping_add(fighter.velocity.y.raw)
         };
 
-        fighter.position = Vec2::new(
-            Fixed::new(
-                fighter.position.x.raw.wrapping_add(fighter.velocity.x.raw).wrapping_add(slide),
-            ),
-            Fixed::new(fighter.position.y.raw.wrapping_add(fighter.velocity.y.raw)),
-        );
+        fighter.position = Vec2::new(Fixed::new(next_x), Fixed::new(next_y));
 
         if fighter.position.y.raw >= FighterConstants::GROUND_Y {
             fighter.position.y = Fixed::new(FighterConstants::GROUND_Y);
@@ -703,6 +790,7 @@ impl ThrowLogic {
 
         FighterStateMachine::clear_attack(defender);
         FighterStateMachine::clear_buffer(defender);
+        FighterStateMachine::clear_launch_state(defender);
         defender.kind = FighterStateKind::BeingThrown;
         defender.timer = move_def.hitstun;
         defender.velocity = Vec2::ZERO;
@@ -732,6 +820,7 @@ impl ThrowLogic {
     pub fn break_throw(fighter: &mut FighterState, away: i32) {
         FighterStateMachine::clear_attack(fighter);
         FighterStateMachine::clear_buffer(fighter);
+        FighterStateMachine::clear_launch_state(fighter);
         fighter.kind = FighterStateKind::BlockstunStand;
         fighter.timer = Self::BREAK_TICKS;
         fighter.velocity = Vec2::ZERO;
@@ -829,15 +918,52 @@ impl FighterStepper {
         FighterStateMachine::advance_dash(fighter, def);
         FighterStateMachine::advance_timer_states(fighter);
 
-        let air_normal = attack.is_some_and(|m| FighterStateMachine::is_air_normal(fighter, m));
-        if !air_normal {
-            FighterStateMachine::drive(fighter, def, attack);
+        if !fighter.launch_active
+            && (fighter.juggle_count != 0 || fighter.launch_gravity != 0 || fighter.secondary_used)
+        {
+            let free = FighterStateMachine::can_start_move(fighter.kind)
+                || matches!(
+                    fighter.kind,
+                    FighterStateKind::Airborne
+                        | FighterStateKind::JumpStartup
+                        | FighterStateKind::Landing
+                        | FighterStateKind::Ko
+                        | FighterStateKind::Win
+                        | FighterStateKind::BeingThrown
+                )
+                || FighterStateMachine::is_attack_state(fighter.kind);
+            if free {
+                FighterStateMachine::clear_launch_state(fighter);
+            }
         }
-        FighterStateMachine::integrate_position(
-            fighter,
-            def.gravity,
-            attack.is_none() || air_normal,
-        );
+
+        let was_aloft_before_integration = FighterStateMachine::is_aloft(fighter);
+        if fighter.launch_active {
+            FighterStateMachine::integrate_launch_position(fighter);
+        } else {
+            let air_normal = attack.is_some_and(|m| FighterStateMachine::is_air_normal(fighter, m));
+            if !air_normal {
+                FighterStateMachine::drive(fighter, def, attack);
+            }
+            FighterStateMachine::integrate_position(
+                fighter,
+                if fighter.launch_gravity > 0 { fighter.launch_gravity } else { def.gravity },
+                attack.is_none() || air_normal,
+            );
+        }
+
+        if !fighter.launch_active
+            && fighter.position.y.raw >= FighterConstants::GROUND_Y
+            && fighter.kind == FighterStateKind::Knockdown
+        {
+            FighterStateMachine::clear_launch_state(fighter);
+        }
+        if !fighter.launch_active
+            && was_aloft_before_integration
+            && fighter.position.y.raw >= FighterConstants::GROUND_Y
+        {
+            FighterStateMachine::clear_launch_state(fighter);
+        }
 
         if fighter.buffer_ticks > 0 {
             fighter.buffer_ticks -= 1;
@@ -874,7 +1000,7 @@ impl FighterStepper {
     /// Runs the buffered command if the fighter is free, or if the current attack can cancel into it.
     /// Returns whether a new state began. A command that cannot come out yet stays buffered.
     fn try_buffered_command(fighter: &mut FighterState, def: &FighterDef) -> bool {
-        if fighter.buffered_move_id.is_empty() {
+        if fighter.launch_active || fighter.buffered_move_id.is_empty() {
             return false;
         }
         let free = FighterStateMachine::can_start_move(fighter.kind);

@@ -105,6 +105,12 @@ pub struct MotionRenderState {
     /// Magnitude of jump launch speed in Q8 px per tick; 0 means legacy 3584.
     #[serde(default)]
     pub launch_speed_raw: i32,
+    /// Remaining wall-splat hold ticks while pinned to the stage edge; 0 when not held.
+    #[serde(default)]
+    pub wall_hold_left: i32,
+    /// True while an active launch reaction owns the fighter motion.
+    #[serde(default)]
+    pub launch_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -109,6 +109,7 @@ fn every_hit_of_a_multi_hit_overhead_follows_the_overhead_rule() {
             hitstun: 12,
             blockstun: 8,
             hitstop: 4,
+            launch: None,
         })
         .to_vec();
     let m = vesper.moves[index].clone();
@@ -372,4 +373,136 @@ fn shipped_sprite_sheets_are_rgba_pngs_that_cover_every_frame() {
             assert!(Some(be(16)) >= extent("x", "w") && Some(be(20)) >= extent("y", "h"), "{name}");
         }
     }
+}
+
+#[test]
+fn wp4_launch_per_hit_mapping() {
+    use fight_core::{DEFAULT_LAUNCH_GRAVITY_STEP, LaunchProfile, LaunchVector};
+
+    let (base_json, sheet) = fighter_json("solis");
+    let load_with = |final_hit_launch: Option<Value>| -> FighterDef {
+        let mut json = base_json.clone();
+        let moves = json["moves"].as_array_mut().unwrap();
+        let m = moves.iter_mut().find(|m| m["id"] == "super_zenith").unwrap();
+        m["knockdown"] = json!(false);
+        m["launch"] = json!({
+            "ground": {"x": 384, "y": -1792},
+            "air": {"x": 512, "y": -1536},
+            "gravity": 256,
+            "gravityStep": 48,
+            "bounceY": -1024
+        });
+        let hits = m["hits"].as_array_mut().unwrap();
+        hits[0]["launch"] = json!({
+            "ground": {"x": 640, "y": -2048},
+            "wallSplatTicks": 8
+        });
+        if let Some(final_launch) = final_hit_launch {
+            hits[4]["launch"] = final_launch;
+        }
+        FighterLoader::load_fighter_from_slices(
+            &serde_json::to_vec(&json).unwrap(),
+            &sheet,
+            None,
+        )
+        .expect("load solis with per-hit launch")
+    };
+
+    let expected_move = LaunchProfile {
+        ground: Some(LaunchVector { x: 384, y: -1792 }),
+        air: Some(LaunchVector { x: 512, y: -1536 }),
+        gravity: Some(256),
+        gravity_step: 48,
+        bounce_y: -1024,
+        wall_splat_ticks: 0,
+    };
+    let expected_hit0 = LaunchProfile {
+        ground: Some(LaunchVector { x: 640, y: -2048 }),
+        air: None,
+        gravity: None,
+        gravity_step: DEFAULT_LAUNCH_GRAVITY_STEP,
+        bounce_y: 0,
+        wall_splat_ticks: 8,
+    };
+
+    // Variant A: earlier hit overrides in full, middle hits get None, final hit inherits move launch.
+    let solis_a = load_with(None);
+    let zenith_a = find(&solis_a, "super_zenith");
+    assert_eq!(zenith_a.launch, Some(expected_move));
+    assert_eq!(zenith_a.hits[0].launch, Some(expected_hit0));
+    assert_eq!(zenith_a.hits[1].launch, None);
+    assert_eq!(zenith_a.hits[4].launch, None);
+    assert_eq!(zenith_a.launch_for_hit(0), Some(expected_hit0));
+    assert_eq!(zenith_a.launch_for_hit(2), None);
+    assert_eq!(zenith_a.launch_for_hit(10), Some(expected_move));
+
+    // Resolve hit 0 grounded -> uses hit 0 profile (full replacement: wallSplatTicks=8, bounceY=0).
+    let (mut resolver, mut snap) =
+        attack_snapshot(&solis_a, zenith_a, 0, FighterStateKind::Idle);
+    resolver.resolve_hits(&mut snap);
+    assert!(snap.fighters[1].launch_active);
+    assert_eq!(snap.fighters[1].velocity.x.raw, 640);
+    assert_eq!(snap.fighters[1].velocity.y.raw, -2048);
+    assert_eq!(snap.fighters[1].wall_splat_ticks, 8);
+    assert_eq!(snap.fighters[1].bounce_y, 0);
+
+    // Resolve hit 0 airborne -> does NOT inherit move-level air vector; falls back to legacy reaction.
+    let (mut resolver, mut snap) =
+        attack_snapshot(&solis_a, zenith_a, 0, FighterStateKind::Airborne);
+    snap.fighters[1].position.y = Fixed::from_pixels(-40);
+    resolver.resolve_hits(&mut snap);
+    assert_eq!(snap.events.first().map(|e| e.kind), Some(GameEventKind::Hit));
+    assert!(!snap.fighters[1].launch_active);
+
+    // Resolve non-final hit 2 grounded -> move-level launch applies on final hits only.
+    let (mut resolver, mut snap) =
+        attack_snapshot(&solis_a, zenith_a, 2, FighterStateKind::Idle);
+    resolver.resolve_hits(&mut snap);
+    assert_eq!(snap.events.first().map(|e| e.kind), Some(GameEventKind::Hit));
+    assert!(!snap.fighters[1].launch_active);
+
+    // Resolve final hit 10 grounded -> inherits move-level launch.
+    let (mut resolver, mut snap) =
+        attack_snapshot(&solis_a, zenith_a, 10, FighterStateKind::Idle);
+    resolver.resolve_hits(&mut snap);
+    assert!(snap.fighters[1].launch_active);
+    assert_eq!(snap.fighters[1].velocity.x.raw, 384);
+    assert_eq!(snap.fighters[1].velocity.y.raw, -1792);
+    assert_eq!(snap.fighters[1].launch_gravity, 256);
+    assert_eq!(snap.fighters[1].bounce_y, -1024);
+
+    // Variant B: final hit per-hit launch replaces move-level launch in full (air-only).
+    let solis_b = load_with(Some(json!({
+        "air": {"x": 768, "y": -2560},
+        "gravity": 320
+    })));
+    let zenith_b = find(&solis_b, "super_zenith");
+    let expected_hit4 = LaunchProfile {
+        ground: None,
+        air: Some(LaunchVector { x: 768, y: -2560 }),
+        gravity: Some(320),
+        gravity_step: DEFAULT_LAUNCH_GRAVITY_STEP,
+        bounce_y: 0,
+        wall_splat_ticks: 0,
+    };
+    assert_eq!(zenith_b.hits[4].launch, Some(expected_hit4));
+    assert_eq!(zenith_b.launch_for_hit(10), Some(expected_hit4));
+
+    // Grounded final hit has no ground vector in the replacing profile -> no launch.
+    let (mut resolver, mut snap) =
+        attack_snapshot(&solis_b, zenith_b, 10, FighterStateKind::Idle);
+    resolver.resolve_hits(&mut snap);
+    assert_eq!(snap.events.first().map(|e| e.kind), Some(GameEventKind::Hit));
+    assert!(!snap.fighters[1].launch_active);
+
+    // Airborne final hit uses the replacing profile with bounce_y=0 and gravity=320.
+    let (mut resolver, mut snap) =
+        attack_snapshot(&solis_b, zenith_b, 10, FighterStateKind::Airborne);
+    snap.fighters[1].position.y = Fixed::from_pixels(-40);
+    resolver.resolve_hits(&mut snap);
+    assert!(snap.fighters[1].launch_active);
+    assert_eq!(snap.fighters[1].velocity.x.raw, 768);
+    assert_eq!(snap.fighters[1].velocity.y.raw, -2560);
+    assert_eq!(snap.fighters[1].launch_gravity, 320);
+    assert_eq!(snap.fighters[1].bounce_y, 0);
 }

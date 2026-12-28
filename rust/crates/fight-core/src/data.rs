@@ -6,9 +6,10 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::contracts::{
-    CounterWindow, Direction, FighterDef, FighterStateKind, FrameVelocity, GuardLevel, Hitbox,
-    InputFrame, MoveDef, MoveFrameBoxes, MoveHit, MoveInputKind, MovementParams, ProjectileSpawn,
-    SlideProfile, StrikeStrength,
+    CounterWindow, DEFAULT_LAUNCH_GRAVITY_STEP, Direction, FighterDef, FighterStateKind,
+    FrameVelocity, GuardLevel, Hitbox, InputFrame, LaunchProfile, LaunchVector, MoveDef,
+    MoveFrameBoxes, MoveHit, MoveInputKind, MovementParams, ProjectileSpawn, SlideProfile,
+    StrikeStrength,
 };
 use crate::simulation::{Simulation, SimulationBootstrap};
 
@@ -74,6 +75,8 @@ pub enum FighterLoadError {
     InvalidMovement(String),
     #[error("invalid slide profile: {0}")]
     InvalidSlideProfile(String),
+    #[error("invalid launch profile: {0}")]
+    InvalidLaunchProfile(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +197,8 @@ pub struct HitJSON {
     pub hitstun: i32,
     pub blockstun: i32,
     pub hitstop: i32,
+    #[serde(default)]
+    pub launch: Option<LaunchProfileJSON>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +237,8 @@ pub struct MoveJSON {
     pub slide_hit: Option<SlideProfileJSON>,
     #[serde(default)]
     pub slide_block: Option<SlideProfileJSON>,
+    #[serde(default)]
+    pub launch: Option<LaunchProfileJSON>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +246,30 @@ pub struct MoveJSON {
 pub struct SlideProfileJSON {
     pub ticks: i32,
     pub keep_q8: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchVectorJSON {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchProfileJSON {
+    #[serde(default)]
+    pub ground: Option<LaunchVectorJSON>,
+    #[serde(default)]
+    pub air: Option<LaunchVectorJSON>,
+    #[serde(default)]
+    pub gravity: Option<i32>,
+    #[serde(default)]
+    pub gravity_step: Option<i32>,
+    #[serde(default)]
+    pub bounce_y: Option<i32>,
+    #[serde(default)]
+    pub wall_splat_ticks: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -512,11 +543,20 @@ impl FighterValidator {
             let projectile = Self::validate_projectile(move_json)?;
             let velocities = Self::validate_velocities(move_json)?;
             let invulnerable_frames = Self::validate_invulnerable_frames(move_json)?;
-            let hits = Self::validate_hits(move_json)?;
-            let counter = Self::validate_counter_window(move_json)?;
             let input_kind = classify_move_input(&move_json.input);
+            let hits =
+                Self::validate_hits(&fighter.id, move_idx, move_json, guard_level, input_kind)?;
+            let counter = Self::validate_counter_window(move_json)?;
             let (slide_hit, slide_block) =
                 Self::validate_slide_profiles(&fighter.id, move_idx, move_json, guard_level, input_kind)?;
+            let launch = Self::validate_move_launch(
+                &fighter.id,
+                move_idx,
+                move_json,
+                guard_level,
+                input_kind,
+                &hits,
+            )?;
 
             let hit_slice = move_json.frames.hit.as_deref().unwrap_or(&[]);
             let hurt_slice = move_json.frames.hurt.as_deref().unwrap_or(&[]);
@@ -567,6 +607,7 @@ impl FighterValidator {
                 knockdown: move_json.knockdown.unwrap_or(false),
                 slide_hit,
                 slide_block,
+                launch,
             });
         }
 
@@ -721,12 +762,19 @@ impl FighterValidator {
         }))
     }
 
-    fn validate_hits(move_json: &MoveJSON) -> Result<Vec<MoveHit>, FighterLoadError> {
+    fn validate_hits(
+        fighter_id: &str,
+        move_idx: usize,
+        move_json: &MoveJSON,
+        guard_level: GuardLevel,
+        input_kind: MoveInputKind,
+    ) -> Result<Vec<MoveHit>, FighterLoadError> {
         let Some(hits) = &move_json.hits else {
             return Ok(Vec::new());
         };
         let mut seen = HashSet::new();
-        for h in hits {
+        let mut mapped = Vec::with_capacity(hits.len());
+        for (hit_idx, h) in hits.iter().enumerate() {
             if h.active_frame < 0
                 || h.active_frame >= move_json.active
                 || !seen.insert(h.active_frame)
@@ -736,17 +784,209 @@ impl FighterValidator {
             if h.damage < 0 || h.hitstun < 0 || h.blockstun < 0 || h.hitstop < 0 {
                 return Err(FighterLoadError::InvalidMultiHit(move_json.id.clone()));
             }
-        }
-        Ok(hits
-            .iter()
-            .map(|h| MoveHit {
+            let launch = match h.launch.as_ref() {
+                Some(raw) => {
+                    let field = format!("hits[{hit_idx}].launch");
+                    let profile = Self::validate_launch_profile(
+                        fighter_id,
+                        move_idx,
+                        move_json,
+                        guard_level,
+                        input_kind,
+                        &field,
+                        raw,
+                    )?;
+                    if h.hitstun <= 0 {
+                        return Err(FighterLoadError::InvalidLaunchProfile(format!(
+                            "{fighter_id}: moves[{move_idx}] ({}): hits[{hit_idx}].hitstun: must be > 0 for launch-configured hits (got {})",
+                            move_json.id, h.hitstun
+                        )));
+                    }
+                    Some(profile)
+                }
+                None => None,
+            };
+            mapped.push(MoveHit {
                 active_frame: h.active_frame,
                 damage: h.damage,
                 hitstun: h.hitstun,
                 blockstun: h.blockstun,
                 hitstop: h.hitstop,
-            })
-            .collect())
+                launch,
+            });
+        }
+        Ok(mapped)
+    }
+
+    fn validate_launch_profile(
+        fighter_id: &str,
+        move_idx: usize,
+        move_json: &MoveJSON,
+        guard_level: GuardLevel,
+        input_kind: MoveInputKind,
+        field: &str,
+        raw: &LaunchProfileJSON,
+    ) -> Result<LaunchProfile, FighterLoadError> {
+        let err = |sub: &str, detail: String| {
+            FighterLoadError::InvalidLaunchProfile(format!(
+                "{fighter_id}: moves[{move_idx}] ({}): {sub}: {detail}",
+                move_json.id
+            ))
+        };
+        if move_json.projectile.is_some() {
+            return Err(err(
+                field,
+                "launch profiles are not allowed on projectile moves".to_string(),
+            ));
+        }
+        if guard_level == GuardLevel::ThrowAttack || input_kind == MoveInputKind::ThrowMove {
+            return Err(err(
+                field,
+                "launch profiles are not allowed on throw moves".to_string(),
+            ));
+        }
+        if raw.ground.is_none() && raw.air.is_none() {
+            return Err(err(
+                field,
+                "must specify at least one of ground or air".to_string(),
+            ));
+        }
+        let check_vec = |name: &str, v: Option<&LaunchVectorJSON>| -> Result<Option<LaunchVector>, FighterLoadError> {
+            let Some(v) = v else {
+                return Ok(None);
+            };
+            if !(0..=2048).contains(&v.x) {
+                return Err(err(
+                    &format!("{field}.{name}.x"),
+                    format!("must be in 0..=2048 (got {})", v.x),
+                ));
+            }
+            if !(-3072..=-1024).contains(&v.y) {
+                return Err(err(
+                    &format!("{field}.{name}.y"),
+                    format!("must be in -3072..=-1024 (got {})", v.y),
+                ));
+            }
+            Ok(Some(LaunchVector { x: v.x, y: v.y }))
+        };
+        let ground = check_vec("ground", raw.ground.as_ref())?;
+        let air = check_vec("air", raw.air.as_ref())?;
+        if let Some(g) = raw.gravity {
+            if !(160..=384).contains(&g) {
+                return Err(err(
+                    &format!("{field}.gravity"),
+                    format!("must be in 160..=384 (got {g})"),
+                ));
+            }
+        }
+        let gravity_step = raw.gravity_step.unwrap_or(DEFAULT_LAUNCH_GRAVITY_STEP);
+        if !(0..=128).contains(&gravity_step) {
+            return Err(err(
+                &format!("{field}.gravityStep"),
+                format!("must be in 0..=128 (got {gravity_step})"),
+            ));
+        }
+        let bounce_y = raw.bounce_y.unwrap_or(0);
+        if bounce_y != 0 && !(-1536..=-768).contains(&bounce_y) {
+            return Err(err(
+                &format!("{field}.bounceY"),
+                format!("must be 0 or in -1536..=-768 (got {bounce_y})"),
+            ));
+        }
+        let wall_splat_ticks = raw.wall_splat_ticks.unwrap_or(0);
+        if !(0..=12).contains(&wall_splat_ticks) {
+            return Err(err(
+                &format!("{field}.wallSplatTicks"),
+                format!("must be in 0..=12 (got {wall_splat_ticks})"),
+            ));
+        }
+        if bounce_y != 0 && wall_splat_ticks != 0 {
+            return Err(err(
+                field,
+                "at most one secondary effect (bounceY or wallSplatTicks) may be nonzero".to_string(),
+            ));
+        }
+        Ok(LaunchProfile {
+            ground,
+            air,
+            gravity: raw.gravity,
+            gravity_step,
+            bounce_y,
+            wall_splat_ticks,
+        })
+    }
+
+    fn validate_move_launch(
+        fighter_id: &str,
+        move_idx: usize,
+        move_json: &MoveJSON,
+        guard_level: GuardLevel,
+        input_kind: MoveInputKind,
+        hits: &[MoveHit],
+    ) -> Result<Option<LaunchProfile>, FighterLoadError> {
+        let err = |field: &str, detail: String| {
+            FighterLoadError::InvalidLaunchProfile(format!(
+                "{fighter_id}: moves[{move_idx}] ({}): {field}: {detail}",
+                move_json.id
+            ))
+        };
+        let move_launch = match move_json.launch.as_ref() {
+            Some(raw) => Some(Self::validate_launch_profile(
+                fighter_id,
+                move_idx,
+                move_json,
+                guard_level,
+                input_kind,
+                "launch",
+                raw,
+            )?),
+            None => None,
+        };
+        let knockdown = move_json.knockdown.unwrap_or(false);
+        if hits.is_empty() {
+            if move_launch.is_some() {
+                if move_json.hitstun <= 0 {
+                    return Err(err(
+                        "hitstun",
+                        format!("must be > 0 for launch-configured moves (got {})", move_json.hitstun),
+                    ));
+                }
+                if knockdown {
+                    return Err(err(
+                        "knockdown",
+                        "cannot combine launch with explicit final knockdown: true".to_string(),
+                    ));
+                }
+            }
+        } else {
+            let max_active = hits.iter().map(|h| h.active_frame).max().unwrap();
+            let (final_idx, final_hit) = hits
+                .iter()
+                .enumerate()
+                .find(|(_, h)| h.active_frame == max_active)
+                .unwrap();
+            if final_hit.launch.is_none() && move_launch.is_some() && final_hit.hitstun <= 0 {
+                return Err(err(
+                    &format!("hits[{final_idx}].hitstun"),
+                    format!(
+                        "must be > 0 for launch-configured final hit (got {})",
+                        final_hit.hitstun
+                    ),
+                ));
+            }
+            if (final_hit.launch.is_some() || move_launch.is_some()) && knockdown {
+                let field = if final_hit.launch.is_some() {
+                    format!("hits[{final_idx}].launch")
+                } else {
+                    "launch".to_string()
+                };
+                return Err(err(
+                    &field,
+                    "cannot combine launch with explicit final knockdown: true".to_string(),
+                ));
+            }
+        }
+        Ok(move_launch)
     }
 
     fn validate_slide_profiles(

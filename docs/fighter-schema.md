@@ -70,6 +70,7 @@ Integer rectangle from bottom-centre anchor, facing right: `x`, `y`, `w`, `h`.
 | `damage`, `chip`, `hitstun`, `blockstun` | integer | Combat data |
 | `pushbackHit`, `pushbackBlock` | integer | Total slide in px, eased out over about 13–18 ticks whatever the stun (slides under 12 px finish sooner). In the corner the attacker takes what the wall leaves over. Early hits of a multi-hit move use a quarter |
 | `slideHit`, `slideBlock` | object | Optional exponential slide decay profiles for final melee strikes on hit or block. Omitted or `null` uses legacy decay. Not allowed on projectile or throw moves. See slide profile |
+| `launch` | object | Optional launch profile for unblocked, unarmored final melee strikes. Omitted or `null` uses legacy reaction. Not allowed on projectile or throw moves, nonpositive `hitstun`, or combined with explicit `knockdown: true`. See launch profile |
 | `meterGain` | integer | Per hit; half on block |
 | `hitstop` | integer | Freeze on a clean hit. Blocks use three quarters, counter-hits add 2–5 ticks |
 | `strength` | string | `light`, `medium`, `heavy`, `special`, `super`. Omitted means by input: LP light, LK medium, HP/HK heavy. Sets chain order and hitstop bonuses |
@@ -122,6 +123,7 @@ A non-throw strike that connects inside the window is negated. `followUpMoveID` 
 |-------|------|-------|
 | `activeFrame` | integer | Index within the active window. Must be unique and in `0 ..< active` |
 | `damage`, `hitstun`, `blockstun`, `hitstop` | integer | Must be ≥ 0 |
+| `launch` | object | Optional per-hit launch profile; replaces `moves[].launch` in full and may opt in on early hits. See launch profile |
 
 When `hits` is non-empty, active frames that are not listed do not connect.
 
@@ -135,6 +137,21 @@ Optional objects on `moves[].slideHit` and `moves[].slideBlock`. Both fields ins
 | `keepQ8` | integer | Per-tick integer retention factor in Q8, `128`–`255` (larger values decay more slowly) |
 
 Applies only to the final hit of a melee strike; early multi-hit contacts, throws, throw breaks, and projectile impacts keep legacy decay. When either profile is present on a move, `pushbackHit` and `pushbackBlock` must be in `0`–`512` px. Profiles freeze during hitstop, continue past stun expiry, preserve corner recoil transfer (combined balance capped at ±2048 px), and drain the exact distance over integer weights `w[0] = 65536`, `w[i + 1] = max(1, floor(w[i] * keepQ8 / 256))`.
+
+### launch profile
+
+Optional objects on `moves[].launch` and `moves[].hits[].launch` using the same shape. Unknown members are rejected, and `AFP1` hash section 2 is omitted when all launch runtime state is default.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `ground` | object | Optional launch vector `{ "x", "y" }` used when defender is grounded (`y == 0`) before impact. `x` in `0`–`2048` raw away from attacker; `y` in `−3072`…`−1024` raw |
+| `air` | object | Optional launch vector `{ "x", "y" }` used when defender is airborne (`y < 0`) before impact. Same ranges as `ground`. At least one of `ground` and `air` is required |
+| `gravity` | integer | Optional base launch gravity in `160`–`384` raw. When omitted, resolves to `clamp(defender.gravity, 160, 384)` without modifying legacy jumps |
+| `gravityStep` | integer | Optional per-juggle gravity increment in `0`–`128` raw. Defaults to `32` |
+| `bounceY` | integer | Optional floor-bounce vertical velocity in `−1536`…`−768` raw, or `0` (default, disabled) |
+| `wallSplatTicks` | integer | Optional wall-splat hold duration in `0`–`12` unfrozen ticks. Defaults to `0` (disabled) |
+
+A per-hit `launch` object replaces `moves[].launch` in full; move-level `launch` applies only on final hits while explicit hit entries may opt in earlier. At most one secondary effect (`bounceY != 0` or `wallSplatTicks > 0`) is allowed. If the height-selected vector is absent, the hit follows legacy push/pop/knockdown rules. Launches freeze during hitstop, bypass ground drive on the first unfrozen step, clamp altitude at `−102400` raw (`−400` px), and scale gravity over contacts `n = 1..3` as `clamp(base + (n − 1) * gravityStep, 160, 512)`. A fourth launch attempt applies damage and a terminal untouchable knockdown with zero X, nonnegative Y velocity, and no pop or secondary effect. Floor bounce fires at most once (halving X toward zero; floor wins simultaneous corner crossings), and an ordinary hit on the bounce floor tick cancels the pending relaunch while retaining juggle count and used-secondary state until actionable recovery.
 
 ## sheet.json
 
@@ -198,3 +215,4 @@ tone, tinted outline, 3/4 face). `python3 -I scripts/art/gen_fighters.py` rewrit
 - Counter window outside the move, or `followUpMoveID` missing
 - Multi-hit `activeFrame` out of range or duplicated, or negative hit damage/stun/hitstop
 - `slideHit` or `slideBlock` on a projectile or throw move, unknown member inside either object, `ticks` outside `1`–`32`, `keepQ8` outside `128`–`255`, or `pushbackHit`/`pushbackBlock` outside `0`–`512` on a slide-configured move
+- `launch` on a projectile or throw move, with nonpositive `hitstun`, or combined with an explicit final `knockdown: true`; unknown member inside `launch` or its vectors; missing both `ground` and `air`; vector `x` outside `0`–`2048` or `y` outside `−3072`…`−1024`; `gravity` outside `160`–`384`, `gravityStep` outside `0`–`128`, `bounceY` neither `0` nor in `−1536`…`−768`, `wallSplatTicks` outside `0`–`12`, or both secondary effects enabled

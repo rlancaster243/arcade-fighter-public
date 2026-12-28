@@ -1099,3 +1099,299 @@ fn state_hash_slide_trailer_and_round_trip() {
     let decoded: GameSnapshot = serde_json::from_value(v).unwrap();
     assert_eq!(StateHash::canonical_bytes(&decoded), base_bytes);
 }
+
+#[test]
+fn wp4_launch_state_hash_section2() {
+    let base = SimulationBootstrap::greybox_match(11);
+    let base_bytes = StateHash::canonical_bytes(&base);
+    let base_hash = StateHash::hash(&base);
+    assert!(!base_bytes.windows(4).any(|w| w == b"AFP1"));
+
+    // Byte sensitivity to each of the 7 launch fields across both slots, plus round-trip and reset.
+    let mut seen_hashes = std::collections::HashSet::from([base_hash]);
+    for slot in [0usize, 1] {
+        for field in 0..7 {
+            let mut s = base.clone();
+            match field {
+                0 => s.fighters[slot].launch_active = true,
+                1 => s.fighters[slot].juggle_count = 1,
+                2 => s.fighters[slot].launch_gravity = 256,
+                3 => s.fighters[slot].bounce_y = -1024,
+                4 => s.fighters[slot].wall_splat_ticks = 10,
+                5 => s.fighters[slot].wall_hold_left = 5,
+                _ => s.fighters[slot].secondary_used = true,
+            }
+            let bytes = StateHash::canonical_bytes(&s);
+            assert!(bytes.starts_with(&base_bytes), "prefix changed");
+            assert_eq!(&bytes[base_bytes.len()..base_bytes.len() + 5], b"AFP1\x02");
+            let h = StateHash::hash(&s);
+            assert!(seen_hashes.insert(h), "collision for slot={slot} field={field}");
+
+            let round: GameSnapshot =
+                serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(round, s);
+            assert_eq!(StateHash::hash(&round), h);
+
+            s.fighters[slot].launch_active = false;
+            s.fighters[slot].juggle_count = 0;
+            s.fighters[slot].launch_gravity = 0;
+            s.fighters[slot].bounce_y = 0;
+            s.fighters[slot].wall_splat_ticks = 0;
+            s.fighters[slot].wall_hold_left = 0;
+            s.fighters[slot].secondary_used = false;
+            assert_eq!(StateHash::canonical_bytes(&s), base_bytes);
+            assert_eq!(StateHash::hash(&s), base_hash);
+        }
+    }
+
+    // Exact section 2 encoding (tag 2, count 2, slot 0 populated, slot 1 default).
+    let mut sec2 = base.clone();
+    sec2.fighters[0].launch_active = true;
+    sec2.fighters[0].juggle_count = 2;
+    sec2.fighters[0].launch_gravity = 256;
+    sec2.fighters[0].bounce_y = -1024;
+    sec2.fighters[0].wall_splat_ticks = 10;
+    sec2.fighters[0].wall_hold_left = 5;
+    sec2.fighters[0].secondary_used = true;
+    let sec2_trailer: Vec<u8> = vec![
+        b'A', b'F', b'P', b'1',
+        2, 2,
+        1, 2, 0x80, 0x02, 0x80, 0xF8, 10, 5, 1,
+        0, 0, 0, 0, 0, 0, 0,
+    ];
+    let sec2_bytes = StateHash::canonical_bytes(&sec2);
+    assert_eq!(&sec2_bytes[base_bytes.len()..], sec2_trailer.as_slice());
+
+    // Combined section 1 + section 2 in order (AFP1, tag 1 ..., tag 2 ...).
+    let mut both = sec2.clone();
+    both.fighters[1].slide_total_ticks = 12;
+    both.fighters[1].slide_ticks_left = 6;
+    both.fighters[1].slide_keep_q8 = 192;
+    let both_trailer: Vec<u8> = vec![
+        b'A', b'F', b'P', b'1',
+        1, 2,
+        0, 0, 0,
+        12, 6, 0xC0, 0x01,
+        2, 2,
+        1, 2, 0x80, 0x02, 0x80, 0xF8, 10, 5, 1,
+        0, 0, 0, 0, 0, 0, 0,
+    ];
+    let both_bytes = StateHash::canonical_bytes(&both);
+    assert_eq!(&both_bytes[base_bytes.len()..], both_trailer.as_slice());
+
+    // Legacy snapshot JSON without the 7 launch fields deserializes cleanly to defaults.
+    let mut v = serde_json::to_value(&base).unwrap();
+    for f in v["fighters"].as_array_mut().unwrap() {
+        let obj = f.as_object_mut().unwrap();
+        for key in [
+            "launch_active",
+            "juggle_count",
+            "launch_gravity",
+            "bounce_y",
+            "wall_splat_ticks",
+            "wall_hold_left",
+            "secondary_used",
+        ] {
+            obj.remove(key);
+        }
+    }
+    let decoded: GameSnapshot = serde_json::from_value(v).unwrap();
+    assert_eq!(StateHash::canonical_bytes(&decoded), base_bytes);
+}
+
+#[test]
+fn wp4_launch_validation_native_and_embedded() {
+    use fight_core::{
+        DEFAULT_LAUNCH_GRAVITY_STEP, FighterLoadError, LaunchProfile, LaunchVector,
+    };
+    use serde_json::json;
+
+    let (dir, fighter_bytes, sheet_bytes) = load_solis_raw_files();
+    let base: serde_json::Value = serde_json::from_slice(&fighter_bytes).unwrap();
+    let moves = base["moves"].as_array().unwrap();
+    let normal_idx = moves
+        .iter()
+        .position(|m| {
+            m["projectile"].is_null()
+                && m["guard"].as_str() != Some("throw")
+                && m["knockdown"].as_bool() != Some(true)
+                && m["hits"].is_null()
+                && m["active"].as_i64().unwrap_or(0) >= 2
+                && m["hitstun"].as_i64().unwrap_or(0) > 0
+        })
+        .expect("normal multi-active move");
+    let proj_idx = moves.iter().position(|m| !m["projectile"].is_null()).expect("projectile move");
+    let throw_idx =
+        moves.iter().position(|m| m["guard"].as_str() == Some("throw")).expect("throw move");
+
+    // Default absent launch is None.
+    let (nat, emb) = load_both_paths(&base, &sheet_bytes, &dir);
+    assert_eq!(nat.unwrap().moves[normal_idx].launch, None);
+    assert_eq!(emb.unwrap().moves[normal_idx].launch, None);
+
+    // Valid move-level launch with defaults + boundary values, and explicit null.
+    let mut valid_defaults = base.clone();
+    valid_defaults["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -3072}});
+    let (nat, emb) = load_both_paths(&valid_defaults, &sheet_bytes, &dir);
+    let (nat, emb) = (nat.unwrap(), emb.unwrap());
+    assert_eq!(
+        nat.moves[normal_idx].launch,
+        Some(LaunchProfile {
+            ground: Some(LaunchVector { x: 0, y: -3072 }),
+            air: None,
+            gravity: None,
+            gravity_step: DEFAULT_LAUNCH_GRAVITY_STEP,
+            bounce_y: 0,
+            wall_splat_ticks: 0,
+        })
+    );
+    assert_eq!(nat, emb);
+
+    let mut valid_full = base.clone();
+    valid_full["moves"][normal_idx]["launch"] = json!({
+        "ground": {"x": 2048, "y": -1024},
+        "air": {"x": 512, "y": -1536},
+        "gravity": 160,
+        "gravityStep": 0,
+        "bounceY": -1536,
+        "wallSplatTicks": 0
+    });
+    let (nat, emb) = load_both_paths(&valid_full, &sheet_bytes, &dir);
+    let (nat, emb) = (nat.unwrap(), emb.unwrap());
+    assert_eq!(
+        nat.moves[normal_idx].launch,
+        Some(LaunchProfile {
+            ground: Some(LaunchVector { x: 2048, y: -1024 }),
+            air: Some(LaunchVector { x: 512, y: -1536 }),
+            gravity: Some(160),
+            gravity_step: 0,
+            bounce_y: -1536,
+            wall_splat_ticks: 0,
+        })
+    );
+    assert_eq!(nat, emb);
+
+    // Valid per-hit launch with wallSplatTicks + max gravity/gravityStep, and explicit null.
+    let mut valid_hits = base.clone();
+    valid_hits["moves"][normal_idx]["launch"] = json!(null);
+    valid_hits["moves"][normal_idx]["hits"] = json!([
+        {
+            "activeFrame": 0, "damage": 30, "hitstun": 10, "blockstun": 8, "hitstop": 4,
+            "launch": {
+                "air": {"x": 256, "y": -1280},
+                "gravity": 384,
+                "gravityStep": 128,
+                "bounceY": 0,
+                "wallSplatTicks": 12
+            }
+        },
+        {
+            "activeFrame": 1, "damage": 40, "hitstun": 12, "blockstun": 8, "hitstop": 4,
+            "launch": null
+        }
+    ]);
+    let (nat, emb) = load_both_paths(&valid_hits, &sheet_bytes, &dir);
+    let (nat, emb) = (nat.unwrap(), emb.unwrap());
+    assert_eq!(nat.moves[normal_idx].launch, None);
+    assert_eq!(
+        nat.moves[normal_idx].hits[0].launch,
+        Some(LaunchProfile {
+            ground: None,
+            air: Some(LaunchVector { x: 256, y: -1280 }),
+            gravity: Some(384),
+            gravity_step: 128,
+            bounce_y: 0,
+            wall_splat_ticks: 12,
+        })
+    );
+    assert_eq!(nat.moves[normal_idx].hits[1].launch, None);
+    assert_eq!(nat, emb);
+
+    // Earlier per-hit launch is allowed even when move has knockdown: true (final hit has no launch).
+    let mut valid_early_kd = valid_hits.clone();
+    valid_early_kd["moves"][normal_idx]["knockdown"] = json!(true);
+    let (nat, emb) = load_both_paths(&valid_early_kd, &sheet_bytes, &dir);
+    assert!(nat.is_ok() && emb.is_ok());
+
+    // Semantic validation failures (InvalidLaunchProfile) on both native and embedded paths.
+    let ok_launch = json!({"ground": {"x": 512, "y": -2048}});
+    let invalid_cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        ("neither_vec", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({}))),
+        ("x_neg", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": -1, "y": -2048}}))),
+        ("x_hi", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 2049, "y": -2048}}))),
+        ("y_lo", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"air": {"x": 0, "y": -3073}}))),
+        ("y_hi", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"air": {"x": 0, "y": -1023}}))),
+        ("grav_lo", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "gravity": 159}))),
+        ("grav_hi", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "gravity": 385}))),
+        ("step_neg", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "gravityStep": -1}))),
+        ("step_hi", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "gravityStep": 129}))),
+        ("bounce_lo", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "bounceY": -1537}))),
+        ("bounce_hi", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "bounceY": -767}))),
+        ("bounce_pos", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "bounceY": 1}))),
+        ("wall_neg", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "wallSplatTicks": -1}))),
+        ("wall_hi", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "wallSplatTicks": 13}))),
+        ("both_sec", Box::new(move |v| v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 0, "y": -2048}, "bounceY": -768, "wallSplatTicks": 1}))),
+        ("proj", Box::new(move |v| v["moves"][proj_idx]["launch"] = ok_launch.clone())),
+        ("throw", Box::new(move |v| v["moves"][throw_idx]["launch"] = json!({"ground": {"x": 512, "y": -2048}}))),
+        ("hitstun_zero", Box::new(move |v| {
+            v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 512, "y": -2048}});
+            v["moves"][normal_idx]["hitstun"] = json!(0);
+        })),
+        ("hit_hitstun_zero", Box::new(move |v| {
+            v["moves"][normal_idx]["hits"] = json!([
+                {"activeFrame": 0, "damage": 30, "hitstun": 0, "blockstun": 8, "hitstop": 4, "launch": {"ground": {"x": 512, "y": -2048}}}
+            ]);
+        })),
+        ("final_hit_inherits_zero_hitstun", Box::new(move |v| {
+            v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 512, "y": -2048}});
+            v["moves"][normal_idx]["hits"] = json!([
+                {"activeFrame": 0, "damage": 20, "hitstun": 8, "blockstun": 6, "hitstop": 4},
+                {"activeFrame": 1, "damage": 30, "hitstun": 0, "blockstun": 6, "hitstop": 4}
+            ]);
+        })),
+        ("final_kd_move", Box::new(move |v| {
+            v["moves"][normal_idx]["launch"] = json!({"ground": {"x": 512, "y": -2048}});
+            v["moves"][normal_idx]["knockdown"] = json!(true);
+        })),
+        ("final_kd_hit", Box::new(move |v| {
+            v["moves"][normal_idx]["knockdown"] = json!(true);
+            v["moves"][normal_idx]["hits"] = json!([
+                {"activeFrame": 0, "damage": 20, "hitstun": 8, "blockstun": 6, "hitstop": 4},
+                {"activeFrame": 1, "damage": 30, "hitstun": 10, "blockstun": 6, "hitstop": 4, "launch": {"ground": {"x": 512, "y": -2048}}}
+            ]);
+        })),
+    ];
+    for (label, mutate) in invalid_cases {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        let (nat, emb) = load_both_paths(&bad, &sheet_bytes, &dir);
+        for res in [nat, emb] {
+            match res {
+                Err(FighterLoadError::InvalidLaunchProfile(msg)) => {
+                    assert!(msg.contains("solis"), "{label}: {msg}");
+                }
+                other => panic!("{label}: expected InvalidLaunchProfile, got {other:?}"),
+            }
+        }
+    }
+
+    // Unknown members, missing pair members, and fractional numbers rejected at decode.
+    for (label, val) in [
+        ("unknown_profile", json!({"ground": {"x": 512, "y": -2048}, "extra": 1})),
+        ("unknown_vec", json!({"ground": {"x": 512, "y": -2048, "z": 0}})),
+        ("missing_x", json!({"ground": {"y": -2048}})),
+        ("missing_y", json!({"air": {"x": 512}})),
+        ("frac_x", json!({"ground": {"x": 512.5, "y": -2048}})),
+        ("frac_y", json!({"ground": {"x": 512, "y": -2048.25}})),
+        ("frac_grav", json!({"ground": {"x": 512, "y": -2048}, "gravity": 256.5})),
+        ("frac_step", json!({"ground": {"x": 512, "y": -2048}, "gravityStep": 16.5})),
+        ("frac_bounce", json!({"ground": {"x": 512, "y": -2048}, "bounceY": -1024.5})),
+        ("frac_wall", json!({"ground": {"x": 512, "y": -2048}, "wallSplatTicks": 4.5})),
+    ] {
+        let mut bad = base.clone();
+        bad["moves"][normal_idx]["launch"] = val;
+        let (nat, emb) = load_both_paths(&bad, &sheet_bytes, &dir);
+        assert!(matches!(nat, Err(FighterLoadError::DecodeFailed(_))), "{label}");
+        assert!(matches!(emb, Err(FighterLoadError::DecodeFailed(_))), "{label}");
+    }
+}

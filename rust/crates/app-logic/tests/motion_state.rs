@@ -371,6 +371,7 @@ fn presentation_preserves_mirrored_baseline_bytes() {
             hitstun: jab.hitstun,
             blockstun: jab.blockstun,
             hitstop: jab.hitstop,
+            launch: None,
         }];
         let steps = jab.startup + 1;
         let y = Fixed::new(-20 * Fixed::SCALE - def.gravity * steps * (steps + 1) / 2);
@@ -507,4 +508,163 @@ fn configured_slide_corner_recoil_is_rendered_from_resolved_positions() {
             );
         }
     }
+}
+#[test]
+fn wp4_launch_defaults_and_serde() {
+    let def_state = MotionRenderState::default();
+    assert!(!def_state.launch_active);
+    assert_eq!(def_state.wall_hold_left, 0);
+
+    let mut val = serde_json::to_value(def_state).unwrap();
+    let obj = val.as_object_mut().unwrap();
+    obj.remove("wall_hold_left");
+    obj.remove("launch_active");
+    let decoded: MotionRenderState = serde_json::from_value(val).unwrap();
+    assert_eq!(decoded, def_state);
+
+    let active = MotionRenderState {
+        launch_active: true,
+        wall_hold_left: 5,
+        ..def_state
+    };
+    let rt: MotionRenderState =
+        serde_json::from_str(&serde_json::to_string(&active).unwrap()).unwrap();
+    assert_eq!(rt, active);
+
+    let mut bout = Bout::new(44);
+    for tick in 0..40 {
+        let (_, p2, _) = bout.step(Direction::Neutral, if tick == 0 { LP } else { 0 });
+        assert!(!p2.launch_active, "legacy tick {tick}");
+        assert_eq!(p2.wall_hold_left, 0, "legacy tick {tick}");
+    }
+}
+
+#[test]
+fn wp4_launch_presentation_wall_hold_mirror_serials_and_frozen_poses() {
+    let root = ContentPaths::repo_root();
+    let (left, right) = fight_core::StageBoundsLoader::play_bounds("stage1", &root).unwrap();
+    assert_eq!(left, -right);
+
+    let mut wall_def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let lp = wall_def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+    lp.hitstop = 4;
+    lp.hitstun = 15;
+    lp.launch = Some(fight_core::LaunchProfile {
+        ground: Some(fight_core::LaunchVector { x: 1536, y: -2048 }),
+        air: Some(fight_core::LaunchVector { x: 1024, y: -1536 }),
+        gravity: Some(256),
+        gravity_step: 32,
+        bounce_y: 0,
+        wall_splat_ticks: 4,
+    });
+
+    type Sample = (MotionRenderState, String, i32, i32, i32);
+    let mut traces: Vec<Vec<Sample>> = Vec::new();
+    for mirror in [false, true] {
+        let case = format!("wp4 wall mirror={mirror}");
+        let mut bout = Bout::with_setup(wall_def.clone(), [right - 84, right - 40], mirror, None);
+        let mut trace = Vec::new();
+        let mut hitstop_contact: Option<(MotionRenderState, String, i32, i32, i32)> = None;
+        let mut hitstop_frozen = 0;
+        let mut wall_hold_pos: Option<(i32, i32)> = None;
+        let mut wall_hold_seen = Vec::new();
+        let mut saw_fall_pose = false;
+        let mut prev_hitstop = 0;
+
+        for tick in 0..80 {
+            let p1 = InputFrame::new(Direction::Neutral, if tick == 0 { LP } else { 0 });
+            let p2_dir = if bout.snap.fighters[1].launch_active {
+                if mirror { Direction::Left } else { Direction::Right }
+            } else {
+                Direction::Neutral
+            };
+            let (_, p2_m, hitstop) = bout.step_pair([p1, InputFrame::new(p2_dir, 0)], &case);
+            let r = bout.builder.build(&bout.snap, "stage1", 1.0 / 60.0);
+            let f2 = &r.fighters[1];
+            assert_eq!(p2_m.launch_active, bout.snap.fighters[1].launch_active);
+            assert_eq!(p2_m.wall_hold_left, bout.snap.fighters[1].wall_hold_left);
+
+            let sample = (p2_m, f2.pose_key.clone(), f2.pose_tick, f2.sim_x_raw, f2.sim_y_raw);
+            if p2_m.launch_active {
+                assert_eq!(p2_m.phase, MotionPhase::Hitstun, "{case} tick {tick}");
+                assert_eq!(p2_m.walk_speed, 0, "{case} no walk cycle in flight tick {tick}");
+            }
+            if hitstop > 0 && hitstop_contact.is_none() {
+                hitstop_contact = Some(sample.clone());
+            } else if prev_hitstop > 0 {
+                assert_eq!(sample, *hitstop_contact.as_ref().unwrap(), "{case} hitstop freeze");
+                hitstop_frozen += 1;
+            }
+            if p2_m.wall_hold_left > 0 {
+                assert!(p2_m.launch_active);
+                assert_eq!(f2.pose_key, "hit_0", "{case} wall hold pose");
+                assert_eq!(f2.pose_tick, 0, "{case} wall hold frozen pose_tick");
+                assert_eq!(p2_m.rise_speed, 0, "{case} wall hold zero vertical speed");
+                let pos = (f2.sim_x_raw, f2.sim_y_raw);
+                match wall_hold_pos {
+                    None => wall_hold_pos = Some(pos),
+                    Some(prev) => assert_eq!(pos, prev, "{case} wall hold frozen pos"),
+                }
+                wall_hold_seen.push(p2_m.wall_hold_left);
+            } else if wall_hold_pos.is_some() && p2_m.launch_active && p2_m.rise_speed < 0 {
+                assert_eq!(f2.pose_key, "jump_3", "{case} falling pose after wall hold");
+                saw_fall_pose = true;
+            }
+            trace.push(sample);
+            prev_hitstop = hitstop;
+        }
+
+        assert_eq!(hitstop_frozen, 4, "{case} hitstop freeze ticks");
+        assert_eq!(wall_hold_seen, vec![4, 3, 2, 1], "{case} wall hold countdown");
+        assert!(saw_fall_pose, "{case} expected falling pose after wall hold");
+        assert!(!bout.snap.fighters[1].launch_active);
+        assert_eq!(bout.snap.fighters[1].wall_hold_left, 0);
+        traces.push(trace);
+    }
+
+    for (tick, (a, b)) in traces[0].iter().zip(&traces[1]).enumerate() {
+        assert_eq!(a.0, b.0, "mirrored motion tick {tick}");
+        assert_eq!((&a.1, a.2), (&b.1, b.2), "mirrored pose tick {tick}");
+        assert_eq!(b.3, -a.3, "mirrored sim_x_raw tick {tick}");
+        assert_eq!(b.4, a.4, "mirrored sim_y_raw tick {tick}");
+    }
+
+    // Reaction serial increments on relaunch while airborne in launch Hitstun.
+    let mut relaunch_def = MatchSimulationFactory::load_fighter("kestrel", &root);
+    let lp = relaunch_def.moves.iter_mut().find(|m| m.id == "norm_lp").unwrap();
+    lp.hitstop = 0;
+    lp.hitstun = 15;
+    lp.frames.hit = vec![fight_core::Hitbox::new(-16, -200, 96, 220); lp.frames.hit.len()];
+    lp.launch = Some(fight_core::LaunchProfile {
+        ground: Some(fight_core::LaunchVector { x: 0, y: -2560 }),
+        air: Some(fight_core::LaunchVector { x: 0, y: -1536 }),
+        gravity: Some(160),
+        gravity_step: 32,
+        bounce_y: 0,
+        wall_splat_ticks: 0,
+    });
+    let mut bout = Bout::with_setup(relaunch_def, [-22, 22], false, None);
+    let mut first_serial = None;
+    let mut relaunch_serial = None;
+    for tick in 0..45 {
+        let btn = if tick == 0 || tick == 14 { LP } else { 0 };
+        let p2_dir = if first_serial.is_some() { Direction::Right } else { Direction::Neutral };
+        let (_, p2, _) = bout.step_pair(
+            [InputFrame::new(Direction::Neutral, btn), InputFrame::new(p2_dir, 0)],
+            "relaunch",
+        );
+        if p2.launch_active {
+            assert_eq!(p2.phase, MotionPhase::Hitstun);
+            assert_eq!(p2.walk_speed, 0);
+            if first_serial.is_none() {
+                first_serial = Some(p2.serial);
+            } else if tick >= 14 && p2.serial != first_serial.unwrap() && relaunch_serial.is_none() {
+                assert_eq!(p2.serial, first_serial.unwrap().wrapping_add(1));
+                assert_eq!(p2.tick, 0);
+                assert_eq!(p2.rise_speed, 1536);
+                relaunch_serial = Some(p2.serial);
+            }
+        }
+    }
+    assert!(relaunch_serial.is_some(), "expected relaunch to bump reaction serial");
 }
