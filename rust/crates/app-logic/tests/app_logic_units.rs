@@ -252,10 +252,10 @@ fn match_factory_loads_all_four_stages_with_exact_walls_and_unchanged_spawns() {
     let root = ContentPaths::repo_root();
     let kestrel = MatchSimulationFactory::load_fighter("kestrel", &root);
     let expected_walls = [
-        ("stage1", (-172, 172)),
-        ("stage2", (-192, 192)),
-        ("stage3", (-184, 184)),
-        ("stage4", (-196, 196)),
+        ("stage1", (-188, 188)),
+        ("stage2", (-208, 208)),
+        ("stage3", (-200, 200)),
+        ("stage4", (-212, 212)),
     ];
 
     for (stage_id, (left, right)) in expected_walls {

@@ -562,10 +562,16 @@ fn framed_camera_keeps_apex_jumps_below_hud_for_all_fighters() {
             let def = fight_core::FighterLoader::load_embedded_fighter(fighter_id)
                 .expect("embedded fighter");
             let fighter_apex = jump_apex_raw(def.jump_velocity_y, def.gravity);
-            assert!(
-                fighter_apex >= shipped_apex_raw,
-                "{fighter_id} jump exceeds the tested shipped apex"
-            );
+            match fighter_id {
+                "ilse" | "vesper" => assert_eq!(
+                    fighter_apex, wp8_apex_raw,
+                    "{fighter_id} jump does not match the tested WP-8 apex"
+                ),
+                _ => assert!(
+                    fighter_apex >= shipped_apex_raw,
+                    "{fighter_id} jump exceeds the tested shipped apex"
+                ),
+            }
             for (height_name, apex_raw) in heights
                 .into_iter()
                 .chain([("fighter_shipped_jump", fighter_apex)])
