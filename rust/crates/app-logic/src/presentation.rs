@@ -453,6 +453,19 @@ struct MotionTrack {
     move_id: String,
     state_tick: i32,
     snapshot_tick: i32,
+    travel_tick: i32,
+    initialized: bool,
+    previous_x_raw: i32,
+    previous_slide: [i32; 4], // pushback_remaining, slide_total_ticks, slide_ticks_left, slide_keep_q8
+    prior_freeze: bool,
+    travel_raw: i32,
+    travel_target_raw: i32,
+    travel_valid: bool,
+    fighter_id: String,
+    round_number: i32,
+    last_state_tick: i32,
+    last_kind: fight_core::FighterStateKind,
+    last_move_id: String,
 }
 
 /// Turns simulation state into [`MotionRenderState`], looking frame data up by roster id.
@@ -516,6 +529,63 @@ impl MotionTracker {
         left.max(0)
     }
 
+    #[allow(dead_code)]
+    fn travel_spec(fighter: &FighterState, def: Option<&FighterDef>) -> (i32, i64) {
+        let Some(def) = def else {
+            return (0, 0);
+        };
+        if fighter.launch_active || fighter.position.y.raw < 0 {
+            return (0, 0);
+        }
+        match fighter.kind {
+            FighterStateKind::WalkForward | FighterStateKind::WalkBack => {
+                let v = i64::from(fighter.velocity.x.raw);
+                let mut commanded = if fighter.facing_right { 1_i64 } else { -1_i64 };
+                if fighter.kind == FighterStateKind::WalkBack {
+                    commanded = -commanded;
+                }
+                if v * commanded < 0 {
+                    (36864, 0)
+                } else {
+                    (36864, v)
+                }
+            }
+            FighterStateKind::DashForward | FighterStateKind::DashBack => {
+                let target = GroundMotion::dash_travel_target(fighter.kind, def)
+                    .clamp(0, i64::from(i32::MAX)) as i32;
+                (target, i64::from(fighter.velocity.x.raw))
+            }
+            FighterStateKind::AttackStartup
+            | FighterStateKind::AttackActive
+            | FighterStateKind::AttackRecovery => {
+                let Some(move_def) = def
+                    .moves
+                    .iter()
+                    .find(|m| m.id == fighter.active_move_id)
+                else {
+                    return (0, 0);
+                };
+                let Some(target) = GroundMotion::lunge_travel_target(move_def) else {
+                    return (0, 0);
+                };
+                let target = target.clamp(0, i64::from(i32::MAX)) as i32;
+                let has_authored_x = usize::try_from(fighter.state_tick)
+                    .ok()
+                    .and_then(|idx| move_def.velocities.get(idx))
+                    .is_some_and(|sample| sample.x != 0);
+                let v = if !has_authored_x
+                    || GroundMotion::is_teleport_sample(move_def, fighter.state_tick)
+                {
+                    0
+                } else {
+                    i64::from(fighter.velocity.x.raw)
+                };
+                (target, v)
+            }
+            _ => (0, 0),
+        }
+    }
+
     fn serial(&mut self, slot: usize, phase: MotionPhase, snapshot: &GameSnapshot) -> u32 {
         let fighter = &snapshot.fighters[slot];
         let Some(track) = self.tracks.get_mut(slot) else {
@@ -548,10 +618,96 @@ impl MotionTracker {
         track.serial
     }
 
+    fn travel(&mut self, slot: usize, snapshot: &GameSnapshot, changed: bool) -> (i32, i32, bool) {
+        if slot >= 2 {
+            return (0, 0, false);
+        }
+        let fighter = &snapshot.fighters[slot];
+        let id = snapshot.fighter_ids.get(slot).cloned().unwrap_or_default();
+        let def = snapshot
+            .fighter_ids
+            .get(slot)
+            .and_then(|fighter_id| self.definitions.get(fighter_id));
+        let has_def = def.is_some();
+        let (target, v) = Self::travel_spec(fighter, def);
+        let walking = matches!(
+            Self::phase(fighter.kind),
+            MotionPhase::WalkForward | MotionPhase::WalkBack
+        );
+        let track = &mut self.tracks[slot];
+        if track.initialized
+            && snapshot.tick == track.travel_tick
+            && id == track.fighter_id
+            && snapshot.rules.round_number == track.round_number
+            && fighter.position.x.raw == track.previous_x_raw
+            && fighter.kind == track.last_kind
+            && fighter.state_tick == track.last_state_tick
+            && fighter.active_move_id == track.last_move_id
+        {
+            return (track.travel_raw, track.travel_target_raw, track.travel_valid);
+        }
+        let consecutive = i64::from(snapshot.tick) == i64::from(track.travel_tick) + 1;
+        if !track.initialized {
+            track.travel_raw = 0;
+            track.travel_valid =
+                target > 0 && (fighter.state_tick == 0 || (walking && fighter.state_tick == 1));
+        } else if !consecutive
+            || id != track.fighter_id
+            || snapshot.rules.round_number != track.round_number
+            || !has_def
+        {
+            track.travel_raw = 0;
+            track.travel_valid = false;
+        } else {
+            if changed {
+                track.travel_raw = 0;
+                track.travel_valid = target > 0;
+            }
+            if target == 0 {
+                track.travel_valid = false;
+            }
+            if track.travel_valid && !track.prior_freeze {
+                let a = track.previous_slide;
+                let prev = fight_core::FighterState {
+                    pushback_remaining: a[0],
+                    slide_total_ticks: a[1],
+                    slide_ticks_left: a[2],
+                    slide_keep_q8: a[3],
+                    ..Default::default()
+                };
+                let s = i64::from(GroundMotion::slide_step_for(&prev));
+                let dx = i64::from(fighter.position.x.raw) - i64::from(track.previous_x_raw);
+                let credit = GroundMotion::travel_credit(v, s, dx);
+                track.travel_raw =
+                    (i64::from(track.travel_raw) + credit).clamp(0, i64::from(i32::MAX)) as i32;
+            }
+        }
+        track.initialized = true;
+        track.travel_tick = snapshot.tick;
+        track.previous_x_raw = fighter.position.x.raw;
+        track.previous_slide = [
+            fighter.pushback_remaining,
+            fighter.slide_total_ticks,
+            fighter.slide_ticks_left,
+            fighter.slide_keep_q8,
+        ];
+        track.prior_freeze = snapshot.rules.hitstop_remaining > 0;
+        track.fighter_id = id;
+        track.round_number = snapshot.rules.round_number;
+        track.last_state_tick = fighter.state_tick;
+        track.last_kind = fighter.kind;
+        track.last_move_id.clone_from(&fighter.active_move_id);
+        track.travel_target_raw = target;
+        (track.travel_raw, track.travel_target_raw, track.travel_valid)
+    }
+
     fn motion(&mut self, slot: usize, snapshot: &GameSnapshot) -> MotionRenderState {
         let fighter = &snapshot.fighters[slot];
         let phase = Self::phase(fighter.kind);
+        let prev_serial = self.tracks.get(slot).map(|t| t.serial);
         let serial = self.serial(slot, phase, snapshot);
+        let changed = prev_serial != Some(serial);
+        let (travel_raw, travel_target_raw, travel_valid) = self.travel(slot, snapshot, changed);
         let def = snapshot
             .fighter_ids
             .get(slot)
@@ -580,6 +736,9 @@ impl MotionTracker {
             }),
             wall_hold_left: fighter.wall_hold_left,
             launch_active: fighter.launch_active,
+            travel_raw,
+            travel_target_raw,
+            travel_valid,
         }
     }
 }

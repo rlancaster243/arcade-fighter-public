@@ -111,6 +111,15 @@ pub struct MotionRenderState {
     /// True while an active launch reaction owns the fighter motion.
     #[serde(default)]
     pub launch_active: bool,
+    /// Nonnegative accumulated credited travel in Q8 px for walks, dashes, and grounded lunges.
+    #[serde(default)]
+    pub travel_raw: i32,
+    /// Target travel distance in Q8 px (one default stride for walks).
+    #[serde(default)]
+    pub travel_target_raw: i32,
+    /// True when `travel_raw` and `travel_target_raw` carry valid tracking for this motion.
+    #[serde(default)]
+    pub travel_valid: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

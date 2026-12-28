@@ -96,7 +96,27 @@ const fn knows_frames(m: &MotionRenderState) -> bool {
     m.startup + m.active + m.recovery > 0
 }
 
-fn strike_fraction(m: &MotionRenderState, k: StrikeKeys) -> f32 {
+fn lunge_progress(m: &MotionRenderState) -> f32 {
+    if m.phase == MotionPhase::Strike && m.travel_valid && m.travel_target_raw > 0 {
+        let travel = (m.travel_raw as f32 / m.travel_target_raw as f32).clamp(0., 1.);
+        (0.5 * snap(m) + 0.5 * travel).min(0.95)
+    } else {
+        snap(m)
+    }
+}
+
+fn supports_lunge(clip: &str) -> bool {
+    matches!(
+        clip,
+        "box_01" | "box_02" | "box_03" | "front_kick_01" | "front_kick_02" | "slash" | "chop"
+            | "cast_a_spell" | "Left_Jab_from_Guard" | "Right_Uppercut_from_Guard"
+            | "Simple_Kick" | "Lunge_Roundhouse_Kick_inplace" | "Triple_Combo_Attack"
+            | "Charged_Ground_Slam" | "Charged_Spell_Cast" | "mage_soell_cast"
+            | "Punch_Forward_with_Both_Fists" | "Punch_Combo_3"
+    )
+}
+
+fn strike_fraction(m: &MotionRenderState, k: StrikeKeys, lunge: bool) -> f32 {
     /// Part of a landed throw spent holding on before letting go.
     const GRIP: f32 = 0.35;
     if m.phase == MotionPhase::Throwing {
@@ -110,7 +130,7 @@ fn strike_fraction(m: &MotionRenderState, k: StrikeKeys) -> f32 {
     let active = m.tick - m.startup;
     let recovery = active - m.active;
     if active < 0 {
-        lerp(k.windup, k.contact, snap(m))
+        lerp(k.windup, k.contact, if lunge { lunge_progress(m) } else { snap(m) })
     } else if recovery < 0 {
         lerp(k.contact, k.follow, ratio(active as f32, m.active))
     } else {
@@ -124,7 +144,7 @@ pub(super) fn strike_extension(m: &MotionRenderState) -> Option<f32> {
     match m.phase {
         MotionPhase::Strike | MotionPhase::Throwing if knows_frames(m) => {
             let unit = keys(0., 1., 1., 1., 0.);
-            Some(strike_fraction(m, unit))
+            Some(strike_fraction(m, unit, true))
         }
         _ => None,
     }
@@ -132,14 +152,50 @@ pub(super) fn strike_extension(m: &MotionRenderState) -> Option<f32> {
 
 /// Meters the Tripo3D walk clip covers: four steps by a fighter of average height.
 const WALK_CLIP_METERS: f32 = 3.;
+/// Default walk stride in Q8 raw units per clip cycle (`3 * 48 * 256`).
+const DEFAULT_WALK_STRIDE_RAW: i64 = 3 * 48 * 256;
 /// Clip fraction per tick above which steps blur together.
 const MAX_WALK_RATE: f32 = 0.0175;
 /// Speed at which every fighter leaves the floor, in Q8 px per tick.
 const LAUNCH_SPEED: f32 = 3584.;
 
+fn walk_stride_raw(fighter_id: &str) -> i64 {
+    match fighter_id {
+        "kestrel" => 34099,
+        "bruno" => 34789,
+        "ilse" => 35535,
+        "rook" => 33812,
+        "solis" => 35005,
+        "vance" => 32271,
+        "vesper" => 33843,
+        "kuroi" => 32864,
+        _ => DEFAULT_WALK_STRIDE_RAW,
+    }
+}
+
 /// The fraction of `clip` to show, or `None` to let the manifest's own playback speed decide.
 /// `ticks` is the motion's age; see [`Motion::ticks`].
+#[cfg(test)]
 pub(super) fn clip_fraction(clip: &str, m: &MotionRenderState, ticks: f32) -> Option<f32> {
+    clip_fraction_with_stride(clip, m, ticks, DEFAULT_WALK_STRIDE_RAW)
+}
+
+/// Like [`clip_fraction`], using the measured per-rig walk stride for valid walking motions.
+pub(super) fn calibrated_clip_fraction(
+    fighter_id: &str,
+    clip: &str,
+    m: &MotionRenderState,
+    ticks: f32,
+) -> Option<f32> {
+    clip_fraction_with_stride(clip, m, ticks, walk_stride_raw(fighter_id))
+}
+
+fn clip_fraction_with_stride(
+    clip: &str,
+    m: &MotionRenderState,
+    ticks: f32,
+    walk_stride_raw: i64,
+) -> Option<f32> {
     use MotionPhase as P;
     if m.launch_active && m.wall_hold_left > 0 {
         return match clip {
@@ -175,7 +231,12 @@ pub(super) fn clip_fraction(clip: &str, m: &MotionRenderState, ticks: f32) -> Op
     }
     Some(match (m.phase, clip) {
         (P::Strike | P::Throwing, _) if knows_frames(m) => {
-            strike_fraction(m, strike_keys(clip, m.heavy))
+            strike_fraction(m, strike_keys(clip, m.heavy), supports_lunge(clip))
+        }
+        (P::WalkForward | P::WalkBack, "walk") if m.travel_valid => {
+            let phase = (m.travel_raw as i64).rem_euclid(walk_stride_raw) as f32
+                / walk_stride_raw as f32;
+            if m.phase == P::WalkBack { 1. - phase } else { phase }
         }
         (P::WalkForward | P::WalkBack, "walk") if m.walk_speed > 0 => {
             let meters = m.walk_speed as f32 / 256. / PIXELS_PER_METER;
@@ -184,7 +245,15 @@ pub(super) fn clip_fraction(clip: &str, m: &MotionRenderState, ticks: f32) -> Op
         }
         // One long stride from the rear leg to the front leg, and the same stride undone. The
         // backdash plants early because its last ticks stand still.
+        (P::DashForward, "walk") if m.travel_valid && m.travel_target_raw > 0 => {
+            let progress = (m.travel_raw as f32 / m.travel_target_raw as f32).clamp(0., 1.);
+            lerp(0.11, 0.37, ease_out(progress))
+        }
         (P::DashForward, "walk") => lerp(0.11, 0.37, ease_out(ratio(ticks, total(m)))),
+        (P::DashBack, "walk") if m.travel_valid && m.travel_target_raw > 0 => {
+            let progress = (m.travel_raw as f32 / m.travel_target_raw as f32).clamp(0., 1.);
+            if progress >= 1. { 0.11 } else { lerp(0.37, 0.11, ease_out(progress)) }
+        }
         (P::DashBack, "walk") => {
             let p = backdash_progress(ticks, m);
             if p >= 1. { 0.11 } else { lerp(0.37, 0.11, ease_out(p)) }
@@ -339,6 +408,10 @@ pub(super) fn advance(
         } else {
             motion.ticks + time.as_ref().map_or(0., |t| t.delta_secs()) * assets_meshy::SIM_TICK_HZ
         };
+        if m.phase == MotionPhase::Strike && knows_frames(m) && m.tick >= m.startup {
+            motion.fade = 0;
+            motion.from.clear();
+        }
     }
 }
 

@@ -105,7 +105,30 @@ Spawn rule: on each active frame index `i` with `0 ≤ i < spawnCount` (`stateTi
 
 ### velocity
 
-Each element is `{ "x": <Q8>, "y": <Q8> }`. When present, the array length must equal `startup + active + recovery`. Element `i` is applied on the settled `stateTick == i`. The tick an attack starts settles at `stateTick` 0 (velocity, invulnerability, and hitboxes for that index apply before the tick advances). Each later tick advances once, then applies that index. `x` is facing-right and is mirrored when the fighter faces left. `y` uses jump sign (negative is up). One large `x` on a single tick is a teleport; several forward samples are a dash. Ground momentum left over from a walk or dash is added on top and wears off within a few ticks. A normal drops its forward samples once it connects, and ignores `velocities` in the air, where it follows the jump.
+Each element is `{ "x": <Q8>, "y": <Q8> }`. When absent or empty, root travel is treated as zero on every tick. When non-empty, the array length must equal `startup + active + recovery` (checked in `i64` before narrowing). Element `i` is applied on the settled `stateTick == i`. The tick an attack starts settles at `stateTick` 0 (velocity, invulnerability, and hitboxes for that index apply before the tick advances). Each later tick advances once, then applies that index. `x` is facing-right and is mirrored when the fighter faces left. `y` uses jump sign (negative is up). One large `x` on a single tick (`|x| > 8192` raw with zero-`x` neighbors) is a teleport; consecutive large samples are a dash or lunge. Ground momentum left over from a walk or dash is added on top and wears off within a few ticks. A normal drops its forward samples once it connects, and ignores `velocities` in the air, where it follows the jump.
+
+#### Root travel authoring (`schemaVersion: 1`)
+
+Moves reuse `velocities` unchanged as the per-tick root displacement curve; there is no runtime scripting or second root channel. Author new curves offline (for example with `FighterValidator::bake_root_travel`) and bake the resulting samples directly into `velocities`:
+
+1. Start at local cumulative target `(0, 0)` and authored velocity `(0, 0)` before tick 0.
+2. On each tick `i`, apply that tick's operations in order:
+   - **Set `[vx, vy]`** replaces the current authored velocity.
+   - **Add `[dvx, dvy]`** adds to the current authored velocity for tick `i` and subsequent ticks.
+   - **Offset `[ox, oy]`** adds a one-tick displacement to tick `i` without changing the authored velocity.
+3. Compute each tick's cumulative local Q8 target in `i64` with checked arithmetic, then take successive differences from the initial `(0, 0)` to produce `{ "x", "y" }`.
+4. Newly baked curves must have length `1..=600` (or be empty) and keep every baked sample within `-32768..=32768` raw (`±128` px/tick). Legacy empty arrays and intentional teleports remain valid on load.
+
+Example (4-tick lunge): tick 0 `Set([512, 0])`, tick 1 `Add([256, 0])`, tick 2 `Offset([256, 0])`, tick 3 `Set([0, 0])` produces cumulative X targets `[512, 1280, 2304, 2304]` and baked `velocities`:
+
+```json
+[
+  { "x": 512, "y": 0 },
+  { "x": 768, "y": 0 },
+  { "x": 1024, "y": 0 },
+  { "x": 0, "y": 0 }
+]
+```
 
 ### counter
 

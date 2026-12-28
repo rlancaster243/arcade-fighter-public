@@ -3750,3 +3750,192 @@ mod wp4_launch_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wp5_travel_tests {
+    use super::*;
+    use fight_core::{
+        FighterLoader, FighterValidator, FrameVelocity, RootTravelOp, SheetFrameJSON, SlideProfile,
+        VelocityJSON,
+    };
+
+    #[test]
+    fn wp5_travel_wall_pin_with_opposing_slide_at_both_walls() {
+        for dir in [1_i32, -1] {
+            for room in [32_i32, 0] {
+                for configured in [false, true] {
+                    let mut def = load("kestrel");
+                    let idx = def.moves.iter().position(|m| m.id == "sp_rime_lk").unwrap();
+                    def.moves[idx].input_kind = MoveInputKind::Special;
+                    for v in &mut def.moves[idx].velocities {
+                        *v = FrameVelocity { x: 512, y: 0 };
+                    }
+                    def.moves[idx].frames.hit.clear();
+                    def.moves[idx].hits.clear();
+                    let (left, right) =
+                        StageBoundsLoader::play_bounds("stage1", &ContentPaths::repo_root()).unwrap();
+                    let (mut sim, mut snap) = common::roster_match(&def, &def, 1);
+                    let facing_right = dir > 0;
+                    let local = BoxMath::mirror_x(def.pushbox, facing_right);
+                    let wall = if dir > 0 {
+                        right * PX - (local.x + local.w) * PX
+                    } else {
+                        left * PX - local.x * PX
+                    };
+                    let start = wall - dir * room;
+                    snap.fighters[0].position.x = Fixed::new(start);
+                    snap.fighters[0].facing_right = facing_right;
+                    snap.fighters[1].position.x = Fixed::new(-dir * 100 * PX);
+                    snap.fighters[1].facing_right = !facing_right;
+                    FighterStateMachine::begin_attack(&mut snap.fighters[0], &def.moves[idx]);
+                    snap.fighters[0].momentum_x = 0;
+                    if configured {
+                        snap.fighters[0].pushback_remaining = -dir * 128;
+                        FighterStateMachine::set_slide_profile(
+                            &mut snap.fighters[0],
+                            SlideProfile { ticks: 1, keep_q8: 128 },
+                        );
+                    } else {
+                        snap.fighters[0].pushback_remaining = -dir * 128;
+                    }
+                    let s = GroundMotion::slide_step_for(&snap.fighters[0]);
+                    assert_eq!(s, -dir * 128);
+                    sim.step(&[NEUTRAL, NEUTRAL], &mut snap);
+                    let f = &snap.fighters[0];
+                    let v = i64::from(f.velocity.x.raw);
+                    assert_eq!(v, i64::from(dir * 512));
+                    assert_eq!(v + i64::from(s), i64::from(dir * 384));
+                    let dx = i64::from(f.position.x.raw) - i64::from(start);
+                    assert_eq!(dx, i64::from(dir * room));
+                    assert_eq!(
+                        GroundMotion::travel_credit(v, i64::from(s), dx),
+                        i64::from(room),
+                        "dir {dir}, room {room}, configured {configured}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn wp5_travel_core_helpers_match_dash_and_lunge_curves() {
+        let def = load("kestrel");
+        for kind in [Kind::DashForward, Kind::DashBack] {
+            let samples = GroundMotion::dash_samples(kind, &def);
+            assert_eq!(samples.len() as i32, GroundMotion::dash_ticks(kind, &def));
+            for (t, s) in samples.iter().enumerate() {
+                assert_eq!(*s, GroundMotion::dash_speed(kind, t as i32, &def));
+            }
+            let sum: i64 = samples.iter().map(|s| i64::from(*s).abs()).sum();
+            assert_eq!(GroundMotion::dash_travel_target(kind, &def), sum);
+        }
+        let mut m = def.moves.iter().find(|m| m.id == "norm_lp").unwrap().clone();
+        let expected: i64 = m.velocities[..=m.startup as usize]
+            .iter()
+            .map(|v| i64::from(v.x).abs())
+            .sum();
+        assert_eq!(GroundMotion::lunge_travel_target(&m), Some(expected));
+        m.velocities[0].x = -100;
+        m.velocities[1].x = 100;
+        assert_eq!(GroundMotion::lunge_travel_target(&m), None);
+        m.velocities.clear();
+        assert_eq!(GroundMotion::lunge_travel_target(&m), None);
+
+        let ilse = load("ilse");
+        let teleport = ilse.moves.iter().find(|m| m.id == "sp_vesper_lk").unwrap();
+        assert!(GroundMotion::is_teleport_sample(teleport, 3));
+        assert_eq!(GroundMotion::lunge_travel_target(teleport), None);
+
+        // Same-direction slide is deducted; slide-only and reverse movement get no credit.
+        assert_eq!(GroundMotion::travel_credit(512, 128, 640), 512);
+        assert_eq!(GroundMotion::travel_credit(512, 128, 300), 172);
+        assert_eq!(GroundMotion::travel_credit(0, 128, 128), 0);
+        assert_eq!(GroundMotion::travel_credit(512, 0, -64), 0);
+        assert_eq!(GroundMotion::travel_credit(-512, -128, -300), 172);
+    }
+    #[test]
+    fn wp5_travel_velocity_loading_and_baking_in_both_validators() {
+        let dir = ContentPaths::fighter_directory("ilse", &ContentPaths::repo_root());
+        let original = FighterLoader::load_fighter_json(&dir).unwrap();
+        let sheet_data = std::fs::read(dir.join(&original.sheet_meta)).unwrap();
+        let sheet_value: serde_json::Value = serde_json::from_slice(&sheet_data).unwrap();
+        let sheet_array = if sheet_value.is_array() {
+            sheet_value
+        } else {
+            sheet_value["frames"].clone()
+        };
+        let sheet: Vec<SheetFrameJSON> = serde_json::from_value(sheet_array).unwrap();
+
+        let ops = vec![
+            vec![RootTravelOp::Set([512, 0])],
+            vec![RootTravelOp::Add([256, 0])],
+            vec![RootTravelOp::Offset([256, 0])],
+            vec![RootTravelOp::Set([0, 0])],
+        ];
+        let baked = FighterValidator::bake_root_travel("ilse", "ilse_norm_lp", 4, &ops).unwrap();
+        assert_eq!(
+            baked.iter().map(|v| (v.x, v.y)).collect::<Vec<_>>(),
+            vec![(512, 0), (768, 0), (1024, 0), (0, 0)]
+        );
+        assert!(FighterValidator::bake_root_travel("ilse", "m", 0, &[]).unwrap().is_empty());
+        let err = FighterValidator::bake_root_travel(
+            "ilse",
+            "bad",
+            1,
+            &[vec![RootTravelOp::Set([40000, 0])]],
+        )
+        .unwrap_err();
+        assert!(err.contains("ilse") && err.contains("bad") && err.contains("velocities[0]"));
+        assert!(FighterValidator::bake_root_travel("ilse", "bad", 3, &ops).is_err());
+        assert!(FighterValidator::bake_root_travel(
+            "ilse",
+            "bad",
+            1,
+            &[vec![RootTravelOp::Set([i64::MAX, 0]), RootTravelOp::Add([1, 0])]]
+        )
+        .is_err());
+
+        for case in 0..5 {
+            let mut json = FighterLoader::load_fighter_json(&dir).unwrap();
+            let idx = json.moves.iter().position(|m| m.id == "ilse_norm_lp").unwrap();
+            let total = (json.moves[idx].startup + json.moves[idx].active + json.moves[idx].recovery)
+                as usize;
+            match case {
+                0 => json.moves[idx].velocities = None,
+                1 => json.moves[idx].velocities = Some(Vec::new()),
+                2 => {
+                    let mut v: Vec<VelocityJSON> =
+                        (0..total).map(|_| VelocityJSON { x: 0, y: 0 }).collect();
+                    for (i, b) in baked.iter().enumerate() {
+                        v[i] = VelocityJSON { x: b.x, y: b.y };
+                    }
+                    json.moves[idx].velocities = Some(v);
+                }
+                3 => {
+                    let mut v: Vec<VelocityJSON> =
+                        (0..total).map(|_| VelocityJSON { x: 0, y: 0 }).collect();
+                    v[1].x = 9216;
+                    json.moves[idx].velocities = Some(v);
+                }
+                _ => json.moves[idx].velocities = Some(vec![VelocityJSON { x: 1, y: 0 }]),
+            }
+            let native = FighterValidator::validate(&json, &sheet, &dir);
+            let embedded = FighterValidator::validate_embedded(&json, &sheet);
+            if case == 4 {
+                assert!(native.is_err());
+                assert!(embedded.is_err());
+                continue;
+            }
+            let native = native.unwrap();
+            let embedded = embedded.unwrap();
+            assert_eq!(native.schema_version, 1);
+            assert_eq!(embedded.schema_version, 1);
+            let a = &native.moves[idx].velocities;
+            assert_eq!(a, &embedded.moves[idx].velocities);
+            match case {
+                0 | 1 => assert!(a.is_empty()),
+                2 => assert_eq!(&a[..4], &baked[..]),
+                _ => assert_eq!(a[1].x, 9216),
+            }
+        }
+    }
+}

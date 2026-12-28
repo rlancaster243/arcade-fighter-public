@@ -6,7 +6,7 @@ use render_api::{FighterRenderState, FighterSkinId};
 #[derive(Component)]
 pub(super) struct Fighter {
     pub(super) slot: u8,
-    id: String,
+    pub(super) id: String,
     skin: FighterSkinId,
     textures: Option<[Handle<Image>; 3]>,
     tint: Option<Color>,
@@ -31,7 +31,7 @@ impl Fighter {
 
 /// Clip bundles still waiting to be bound to the rig.
 #[derive(Component)]
-pub(super) struct Bundles(Vec<(String, Handle<Gltf>)>);
+pub(super) struct Bundles(pub(super) Vec<(String, Handle<Gltf>)>);
 
 /// Every clip bundle of a fighter, kept for when its scene respawns.
 #[derive(Component)]
@@ -91,13 +91,14 @@ fn textures(
     ])
 }
 
-fn placement(f: &FighterRenderState, entry: Option<&FighterAssetEntry>) -> Transform {
+pub(super) fn placement(f: &FighterRenderState, entry: Option<&FighterAssetEntry>) -> Transform {
     let yaw = entry.map_or(
         if f.facing_right { 1. } else { -1. } * std::f32::consts::FRAC_PI_2,
         |e| facing_yaw_rad(e, f.facing_right),
     );
     Transform::from_translation(
-        world(f.scene_x, f.scene_y) + Vec3::Y * entry.map_or(0., |e| e.feet_offset_y),
+        Vec3::new(f.sim_x_raw as f32, -(f.sim_y_raw as f32), 0.0) / (256.0 * PIXELS_PER_METER)
+            + Vec3::Y * entry.map_or(0., |e| e.feet_offset_y),
     )
     .with_rotation(Quat::from_rotation_y(yaw))
     .with_scale(Vec3::splat(entry.map_or(1., |e| e.scale)))
@@ -195,17 +196,17 @@ pub(super) fn sync(
     }
 }
 
-struct Clip {
+pub(super) struct Clip {
     source: String,
-    name: String,
+    pub(super) name: String,
     handle: Handle<AnimationClip>,
-    node: AnimationNodeIndex,
+    pub(super) node: AnimationNodeIndex,
 }
 
 #[derive(Component)]
 pub(super) struct Playback {
     pub(super) slot: u8,
-    clips: Vec<Clip>,
+    pub(super) clips: Vec<Clip>,
     /// `(hips_entity, rest_up_coord, z_is_up)`: Meshy Hips are Y-up in local space;
     /// Tripo3D Mixamo Hips live under a rotated Root node so local +Z is world +Y.
     hips: Option<(Entity, f32, bool)>,
@@ -390,7 +391,9 @@ pub(super) fn sample(
         // The timing tables describe the mapped clip, not a stand-in for one still loading.
         let synced = motion
             .filter(|_| clip.name == mapping.clip_name)
-            .and_then(|m| motion::clip_fraction(&clip.name, &f.motion, m.ticks));
+            .and_then(|m| {
+                motion::calibrated_clip_fraction(&f.fighter_id, &clip.name, &f.motion, m.ticks)
+            });
         let time = if let Some(fraction) = synced {
             fraction * asset.duration()
         } else {
