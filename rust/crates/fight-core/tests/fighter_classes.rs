@@ -904,6 +904,50 @@ fn polish_fix1_low_strikes_counter_sp_guard_protocol_and_evasion_keeps_invuln() 
             }
         }
         assert!(triggered, "{attacker_id} {move_id} did not trigger the sp_guard_protocol counter");
+
+        let mut early_ticks = Vec::new();
+        let rook_motion = [(2, 0), (1, 0), (4, LP)];
+        let low_motion = [(2, 0), (1, 0), (4, button)];
+        for lead in 0..16i32 {
+            for dist in (14..40).step_by(4) {
+                let (mut sim, mut snap) = common::roster_match(&rook, &attacker, 1);
+                snap.fighters[0].position.x = fight_core::Fixed::from_pixels(-dist);
+                snap.fighters[1].position.x = fight_core::Fixed::from_pixels(dist);
+                for step in 0..60i32 {
+                    let rook_idx = step - lead;
+                    let p1 = if (0..3).contains(&rook_idx) {
+                        pad(rook_motion[rook_idx as usize].0, rook_motion[rook_idx as usize].1)
+                    } else {
+                        neutral
+                    };
+                    let p2 = if (0..3).contains(&step) {
+                        pad(low_motion[step as usize].0, low_motion[step as usize].1)
+                    } else {
+                        neutral
+                    };
+                    let before_rook_tick = snap.fighters[0].state_tick;
+                    let before_rook_move = snap.fighters[0].active_move_id.clone();
+                    let before_attacker_move = snap.fighters[1].active_move_id.clone();
+                    sim.step(&[p1, p2], &mut snap);
+                    if before_rook_move == "sp_guard_protocol"
+                        && before_attacker_move == move_id
+                        && snap.fighters[0].active_move_id == "rook_norm_hp"
+                    {
+                        assert!(
+                            before_rook_tick >= counter.start_tick
+                                && before_rook_tick < counter.end_tick,
+                            "{attacker_id} {move_id} counter outside window at rook tick {before_rook_tick}"
+                        );
+                        early_ticks.push(before_rook_tick);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            early_ticks.iter().any(|&t| (4..=6).contains(&t)),
+            "{attacker_id} {move_id} did not trigger sp_guard_protocol counter on rook ticks 4..=6 (ticks: {early_ticks:?})"
+        );
     }
 
     for (fighter_id, move_id, button, invuln) in [

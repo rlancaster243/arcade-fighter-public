@@ -621,9 +621,8 @@ pub(super) fn anchor_support_foot(
 
         let win_start = (m.startup - 2).max(0);
         let win_end = m.startup + 2;
-        let ease_in = (win_start - 2).max(0);
         let ease_out = win_end + 2;
-        if m.tick < ease_in || m.tick > ease_out {
+        if m.tick < win_start || m.tick > ease_out {
             a.side = None;
             a.last_ik = None;
             continue;
