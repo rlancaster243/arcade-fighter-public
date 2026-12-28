@@ -1050,3 +1050,49 @@ fn wp6_multi_box_and_whiff_recovery_keep_motion_state_pure_and_deterministic() {
         assert!(saw_recovery, "gap {gap}: move never entered recovery");
     }
 }
+
+#[test]
+fn polish_snapshot_builder_keeps_canonical_state_hash_and_greybox_pure() {
+    let root = ContentPaths::repo_root();
+    for (p1, p2) in [("kestrel", "bruno"), ("greybox", "greybox")] {
+        let d1 = MatchSimulationFactory::load_fighter(p1, &root);
+        let d2 = MatchSimulationFactory::load_fighter(p2, &root);
+
+        let (mut sim_r, _) =
+            MatchSimulationFactory::make(p1, &d1, p2, &d2, "stage1", &root).unwrap();
+        let mut snap_r = MatchSimulationFactory::match_snapshot(
+            1,
+            &d1,
+            &d2,
+            vec![p1.into(), p2.into()],
+        );
+        let (mut sim_h, _) =
+            MatchSimulationFactory::make(p1, &d1, p2, &d2, "stage1", &root).unwrap();
+        let mut snap_h = MatchSimulationFactory::match_snapshot(
+            1,
+            &d1,
+            &d2,
+            vec![p1.into(), p2.into()],
+        );
+
+        let mut builder = RenderSnapshotBuilder::new().with_definitions(
+            app_logic::menus::FighterDefinitionMap::keyed_by_roster_pick(p1, &d1, p2, &d2),
+        );
+
+        for tick in 0..30 {
+            let inputs = if tick == 5 {
+                [InputFrame::new(Direction::Neutral, LP), InputFrame::new(Direction::Neutral, 0)]
+            } else {
+                [InputFrame::new(Direction::Neutral, 0), InputFrame::new(Direction::Neutral, 0)]
+            };
+            sim_r.step(&inputs, &mut snap_r);
+            sim_h.step(&inputs, &mut snap_h);
+            let _ = builder.build(&snap_r, "stage1", 1.0 / 60.0);
+            assert_eq!(
+                fight_core::StateHash::canonical_bytes(&snap_r),
+                fight_core::StateHash::canonical_bytes(&snap_h),
+                "{p1} vs {p2} at tick {tick}"
+            );
+        }
+    }
+}

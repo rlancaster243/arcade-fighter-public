@@ -706,6 +706,9 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
             );
             wp6_verify_shipped_rig_boxes(&def, m, &poses, snap.fighters[0].position, moves == 0);
             let checked = wp8_verify_actual_move_boxes(&def, m, &poses, snap.fighters[0].position);
+            assert!(checked > 0, "{id} {}: all 83 moves must have verified shipped hurtboxes", m.id);
+            let drift_px = wp8_drift.unwrap_or_else(|| panic!("{id} {}: support foot unverified", m.id));
+            assert!(drift_px <= 2.0, "{id} {}: support-foot drift {drift_px:.4} px exceeds 2.0 px", m.id);
             if std::env::var_os("WP8_RIG_EVIDENCE").is_some() {
                 println!(
                     "WP8RIG {{\"fighter\":{id:?},\"move\":{:?},\"clip\":{clip:?},\"clipContactTick\":{contact},\"supportFoot\":{support:?},\"supportFootDriftPx\":{},\"shippedBoxTicksChecked\":{checked}}}",
@@ -798,6 +801,8 @@ fn shipped_rigs_reach_full_extension_as_their_hitboxes_go_live() {
         fighters += 1;
     }
     println!("fighters checked: {fighters}, moves checked: {moves}, clips resolved: {clips}, stance-foot unverified: {unverified}");
+    assert_eq!(moves, 83, "expected all 83 shipped moves");
+    assert_eq!(unverified, 0, "all 83 moves must have verified support-foot intervals");
     assert_eq!(fighters, 8);
     assert_eq!(moves, 83);
     assert_eq!(clips, moves);
@@ -1440,6 +1445,11 @@ struct Wp5Sample {
     left: Vec3,
     right: Vec3,
     eligible: bool,
+        motion_tick: i32,
+        teleport: bool,
+        airborne: bool,
+        intentional_slide: bool,
+        sim_x_raw: i32,
 }
 
 /// Measures supporting-foot world X on an already loaded shipped rig, driven by the real simulation.
@@ -1462,8 +1472,8 @@ fn wp5_measure_shipped_rig_travel(
         let back = if facing_right { Direction::Left } else { Direction::Right };
         for scenario in &scenarios {
             let walking = scenario.starts_with("walk_");
-            // Measure walking in both directions; other motions are sampled facing right.
-            if !facing_right && !walking {
+            // Measure walking and moves in both directions; dashes are sampled facing right.
+            if !facing_right && !walking && scenario.starts_with("dash_") {
                 continue;
             }
             let make = || MatchSimulationFactory::make(id, def, id, def, "stage1", &root).unwrap().0;
@@ -1582,17 +1592,22 @@ fn wp5_measure_shipped_rig_travel(
                 let joints = stage.joints();
                 let teleport = move_def.is_some_and(|mv| GroundMotion::is_teleport_sample(mv, m.tick));
                 let intentional_slide = matches!(m.phase, MotionPhase::DashForward | MotionPhase::DashBack);
+                let airborne = live.fighters[0].position.y.raw != 0 || live.fighters[0].launch_active;
                 // Measure every planted interval of the move, from startup through recovery.
                 let eligible = !teleport
                     && !intentional_slide
                     && weight >= 1.
-                    && live.fighters[0].position.y.raw == 0
-                    && !live.fighters[0].launch_active
+                    && !airborne
                     && !m.phase.is_struck();
                 samples.push(Wp5Sample {
                     left: joints["LeftFoot"],
                     right: joints["RightFoot"],
                     eligible,
+                    motion_tick: m.tick as i32,
+                    teleport,
+                    airborne,
+                    intentional_slide,
+                    sim_x_raw: live.fighters[0].position.x.raw,
                 });
                 let x = live.fighters[0].position.x.raw.abs();
                 let gap = (live.fighters[1].position.x.raw - live.fighters[0].position.x.raw).abs();
@@ -1649,14 +1664,73 @@ fn wp5_measure_shipped_rig_travel(
             } else {
                 "ok"
             };
-            println!(
-                "WP5-FEET {id} {scenario} {clip} facing={side} travel_valid={valid} intervals={intervals} over_2px={over} max_px={worst:.3} status={status}"
-            );
-            if walking {
-                assert!(valid, "{id} {scenario}: walking travel invalid");
-                assert!(intervals > 0, "{id} {scenario}: no planted walking interval");
+            if facing_right || walking {
+                println!(
+                    "WP5-FEET {id} {scenario} {clip} facing={side} travel_valid={valid} intervals={intervals} over_2px={over} max_px={worst:.3} status={status}"
+                );
             }
-            measured += intervals;
+            if let Some(mv) = move_def {
+                let win_lo = (mv.startup as i32 - 2).max(0);
+                let win_hi = mv.startup as i32 + 2;
+                let win_samples: Vec<&Wp5Sample> = samples
+                    .iter()
+                    .filter(|s| s.motion_tick >= win_lo && s.motion_tick <= win_hi)
+                    .collect();
+                let tp = win_samples.iter().filter(|s| s.teleport).count();
+                let air = win_samples.iter().filter(|s| s.airborne).count();
+                let root_travel_px = if win_samples.len() >= 2 {
+                    let min_x = win_samples.iter().map(|s| s.sim_x_raw).min().unwrap();
+                    let max_x = win_samples.iter().map(|s| s.sim_x_raw).max().unwrap();
+                    (max_x - min_x) as f32 / 256.0
+                } else {
+                    0.0
+                };
+                let sl = win_samples
+                    .windows(2)
+                    .filter(|w| {
+                        w[0].intentional_slide
+                            || w[1].intentional_slide
+                            || (w[1].sim_x_raw - w[0].sim_x_raw).abs() > 3 * 256
+                    })
+                    .count();
+                let mut w_worst: Option<f32> = None;
+                let mut wstart = 0;
+                while wstart < win_samples.len() {
+                    let Some(idx) = support(win_samples[wstart]) else {
+                        wstart += 1;
+                        continue;
+                    };
+                    let base_y = foot(win_samples[wstart], idx).y;
+                    let mut wend = wstart + 1;
+                    while wend < win_samples.len()
+                        && support(win_samples[wend]) == Some(idx)
+                        && (foot(win_samples[wend], idx).y - base_y).abs() <= height * 0.025
+                    {
+                        wend += 1;
+                    }
+                    if wend - wstart >= 2 {
+                        let xs: Vec<f32> =
+                            win_samples[wstart..wend].iter().map(|s| foot(s, idx).x).collect();
+                        let px = (xs.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                            - xs.iter().copied().fold(f32::INFINITY, f32::min))
+                            * 48.;
+                        assert!(px.is_finite());
+                        w_worst = Some(w_worst.map_or(px, |cur| cur.max(px)));
+                    }
+                    wstart = wend;
+                }
+                let w_drift = w_worst.map_or_else(|| "null".to_string(), |w_px| format!("{w_px:.4}"));
+                println!(
+                    "POLISH-LIVE-FEET {id} {scenario} {clip} facing={side} window_drift_px={w_drift} root_travel_px={root_travel_px:.4} teleports={tp} airborne={air} slides={sl}"
+                );
+            }
+            if facing_right || walking {
+                if walking {
+                    assert!(valid, "{id} {scenario}: walking travel invalid");
+                    assert!(intervals > 0, "{id} {scenario}: no planted walking interval");
+                }
+                measured += intervals;
+            }
         }
     }
     assert!(measured > 0, "{id}: no real-rig foot measurements");
@@ -2495,4 +2569,176 @@ fn wp8_camera_gate_frames_every_release_profile_on_every_stage() {
     }
     println!("WP8-CAMERA checked_shaken_frames={checked} max_required_distance_m={max_distance:.4}");
     assert!(checked > 0);
+}
+
+#[test]
+fn polish_two_bone_ik_preserves_bone_lengths_and_hips_for_both_facings_and_axes() {
+    use super::{solve_two_bone_ik, support_foot_weight};
+    let (a, u_t, l_t) = (Vec3::new(0.0, 0.9, 0.0), Vec3::new(0.0, -0.45, 0.0), Vec3::new(0.0, -0.45, 0.0));
+    for facing_right in [true, false] {
+        for parent_rot in [Quat::IDENTITY, Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)] {
+            let u_rot = parent_rot * Quat::from_rotation_z(0.35);
+            let l_rot = u_rot * Quat::from_rotation_z(-0.70);
+            let b = a + u_rot * u_t;
+            let c = b + l_rot * l_t;
+            for dx in [0.15_f32, -0.15_f32] {
+                let target = Vec3::new(c.x + dx, c.y, c.z);
+                let (nu, nl) = solve_two_bone_ik(parent_rot, a, u_rot, b, l_rot, c, target, facing_right).unwrap();
+                let u_w = parent_rot * nu;
+                let l_w = u_w * nl;
+                let b2 = a + u_w * u_t;
+                let c2 = b2 + l_w * l_t;
+                assert!(((b2 - a).length() - 0.45).abs() < 1e-4);
+                assert!(((c2 - b2).length() - 0.45).abs() < 1e-4);
+                assert!((c2 - target).length() < 1e-3);
+            }
+        }
+    }
+    assert!(support_foot_weight(2, 6) == 0.0 && (support_foot_weight(3, 6) - 0.5).abs() < 1e-6 && support_foot_weight(4, 6) == 1.0 && support_foot_weight(8, 6) == 1.0 && (support_foot_weight(9, 6) - 0.5).abs() < 1e-6 && support_foot_weight(10, 6) == 0.0);
+}
+
+struct AnchorRig {
+    app: App,
+    builder: app_logic::RenderSnapshotBuilder,
+    def: fight_core::FighterDef,
+    hips: Entity,
+    left_up: Entity,
+    left_leg: Entity,
+    left_foot: Entity,
+    player: Entity,
+}
+
+impl AnchorRig {
+    fn new() -> Self {
+        let def = app_logic::MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+        let builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
+            app_logic::FighterDefinitionMap::keyed_by_roster_pick("kestrel", &def, "kestrel", &def),
+        );
+        let mut app = App::new();
+        app.add_plugins(bevy::transform::TransformPlugin::default())
+            .insert_resource(LatestRenderSnapshot::default())
+            .insert_resource(MeshyManifestResource::default())
+            .add_systems(PostUpdate, super::anchor_support_foot.before(bevy::transform::TransformSystems::Propagate));
+        let spawn_leg = |w: &mut World, p: Entity| {
+            let up_leg = w.spawn((Transform::from_rotation(Quat::from_rotation_z(0.35)), ChildOf(p))).id();
+            let leg = w.spawn((Transform::from_xyz(0.0, -0.45, 0.0).with_rotation(Quat::from_rotation_z(-0.70)), ChildOf(up_leg))).id();
+            let foot = w.spawn((Transform::from_xyz(0.0, -0.45, 0.0), ChildOf(leg))).id();
+            fighter::LegChain { up_leg, leg, foot }
+        };
+        let w = app.world_mut();
+        let root = w.spawn(Transform::IDENTITY).id();
+        let hips = w.spawn((Transform::from_xyz(0.0, 0.9, 0.0), ChildOf(root))).id();
+        let (left, right) = (spawn_leg(w, hips), spawn_leg(w, hips));
+        let mut pb = fighter::Playback::for_test(0, []);
+        pb.legs = Some(fighter::RigLegs { left, right });
+        let player = w.spawn((AnimationPlayer::default(), pb, super::Motion::default())).id();
+        Self { app, builder, def, hips, left_up: left.up_leg, left_leg: left.leg, left_foot: left.foot, player }
+    }
+
+    fn step_render(&mut self, render: render_api::RenderSnapshot, slide_x: f32) -> (f32, Vec3, Quat) {
+        let w = self.app.world_mut();
+        *w.get_mut::<Transform>(self.left_up).unwrap() =
+            Transform::from_xyz(slide_x, 0.0, 0.0).with_rotation(Quat::from_rotation_z(0.35));
+        *w.get_mut::<Transform>(self.left_leg).unwrap() =
+            Transform::from_xyz(0.0, -0.45, 0.0).with_rotation(Quat::from_rotation_z(-0.70));
+        w.insert_resource(LatestRenderSnapshot(Some(render)));
+        self.app.update();
+        let w = self.app.world();
+        (
+            w.get::<GlobalTransform>(self.left_foot).unwrap().translation().x,
+            w.get::<Transform>(self.hips).unwrap().translation,
+            w.get::<Transform>(self.left_up).unwrap().rotation,
+        )
+    }
+
+    fn step(&mut self, snap: &fight_core::GameSnapshot, slide_x: f32) -> (f32, Vec3, Quat) {
+        let render = self.builder.build(snap, "stage1", 1. / 60.);
+        self.step_render(render, slide_x)
+    }
+}
+
+#[test]
+fn polish_anchor_both_facings_duplicate_and_hitstop() {
+    for facing_right in [true, false] {
+        let (mut rig, mut anchor) = (AnchorRig::new(), None);
+        let mut snap = app_logic::MatchSimulationFactory::match_snapshot(1, &rig.def, &rig.def, vec!["kestrel".into(), "kestrel".into()]);
+        (snap.fighters[0].facing_right, snap.fighters[0].active_move_id) = (facing_right, "norm_lp".into());
+        for t in 2..=6 {
+            (snap.fighters[0].kind, snap.fighters[0].state_tick) = (if t < 4 { fight_core::FighterStateKind::AttackStartup } else { fight_core::FighterStateKind::AttackActive }, t);
+            snap.tick += 1;
+            let (fx, hips, _) = rig.step(&snap, 0.03 * (t - 2) as f32);
+            assert_eq!(hips, Vec3::new(0.0, 0.9, 0.0));
+            if t >= 4 { assert!((fx - *anchor.get_or_insert(fx)).abs() < 0.01); }
+            if t == 4 {
+                let (dup, _, _) = rig.step(&snap, 0.06);
+                snap.rules.hitstop_remaining = 4;
+                let (hs, _, _) = rig.step(&snap, 0.06);
+                snap.rules.hitstop_remaining = 0;
+                assert!((dup - fx).abs() < 1e-5 && (hs - fx).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn polish_anchor_excludes_airborne_dash_reaction_fallback_and_greybox() {
+    let base_rot = Quat::from_rotation_z(0.35);
+    let setup = || {
+        let mut rig = AnchorRig::new();
+        let mut snap = app_logic::MatchSimulationFactory::match_snapshot(1, &rig.def, &rig.def, vec!["kestrel".into(), "kestrel".into()]);
+        snap.fighters[0].active_move_id = "norm_lp".into();
+        for t in 2..=4 {
+            (snap.fighters[0].kind, snap.fighters[0].state_tick) = (if t < 4 { fight_core::FighterStateKind::AttackStartup } else { fight_core::FighterStateKind::AttackActive }, t);
+            snap.tick += 1;
+            rig.step(&snap, 0.03 * (t - 2) as f32);
+        }
+        (snap.tick, snap.fighters[0].state_tick) = (snap.tick + 1, 5);
+        (rig, snap)
+    };
+    let cases: [fn(&mut AnchorRig, &mut fight_core::GameSnapshot) -> Option<render_api::RenderSnapshot>; 5] = [
+        |_, s| { s.fighters[0].position.y = fight_core::Fixed::from_pixels(-20); None },
+        |_, s| { s.fighters[0].kind = fight_core::FighterStateKind::DashForward; None },
+        |_, s| { s.fighters[0].kind = fight_core::FighterStateKind::Hitstun; None },
+        |r, _| { r.app.world_mut().get_mut::<fighter::Playback>(r.player).unwrap().using_fallback = true; None },
+        |r, s| { let mut rnd = r.builder.build(s, "stage1", 1. / 60.); rnd.fighters[0].fighter_id = "greybox".into(); Some(rnd) },
+    ];
+    for case in cases {
+        let (mut rig, mut snap) = setup();
+        let (_, _, rot) = match case(&mut rig, &mut snap) {
+            Some(rnd) => rig.step_render(rnd, 0.09),
+            None => rig.step(&snap, 0.09),
+        };
+        assert!(rot.angle_between(base_rot) < 1e-5);
+    }
+}
+
+#[test]
+fn polish_anchor_resets_on_cancel_seek_round_roster_facing_and_teleport() {
+    fn setup_at_4() -> (AnchorRig, fight_core::GameSnapshot, f32) {
+        let mut rig = AnchorRig::new();
+        let mut snap = app_logic::MatchSimulationFactory::match_snapshot(1, &rig.def, &rig.def, vec!["kestrel".into(), "kestrel".into()]);
+        snap.fighters[0].active_move_id = "norm_lp".into();
+        let mut anchor_x = 0.0;
+        for t in 2..=4 {
+            (snap.fighters[0].kind, snap.fighters[0].state_tick) = (if t < 4 { fight_core::FighterStateKind::AttackStartup } else { fight_core::FighterStateKind::AttackActive }, t);
+            snap.tick += 1;
+            anchor_x = rig.step(&snap, 0.03 * (t - 2) as f32).0;
+        }
+        (rig, snap, anchor_x)
+    }
+    let cases: [(&str, fn(&mut fight_core::GameSnapshot)); 6] = [
+        ("cancel", |s| { s.fighters[0].active_move_id = "norm_hp".into(); s.fighters[0].state_tick = 4; }),
+        ("seek", |s| { s.fighters[0].state_tick = 2; s.fighters[0].kind = fight_core::FighterStateKind::AttackStartup; }),
+        ("round", |s| { s.rules.round_number = 2; s.fighters[0].state_tick = 5; }),
+        ("roster", |s| { s.fighter_ids[0] = "bruno".into(); s.fighters[0].state_tick = 5; }),
+        ("facing", |s| { s.fighters[0].facing_right = !s.fighters[0].facing_right; s.fighters[0].state_tick = 5; }),
+        ("teleport", |s| { s.fighters[0].position.x = fight_core::Fixed::new(s.fighters[0].position.x.raw + 40 * 256); s.fighters[0].state_tick = 5; }),
+    ];
+    for (name, mutate) in cases {
+        let (mut rig, mut snap, anchor) = setup_at_4();
+        mutate(&mut snap);
+        snap.tick += 1;
+        let (fx, _, _) = rig.step(&snap, 0.09);
+        assert!((fx - anchor).abs() > 0.02, "{name}: expected anchor reset (fx={fx}, anchor={anchor})");
+    }
 }
