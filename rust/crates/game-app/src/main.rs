@@ -404,13 +404,9 @@ fn update_prematch_hold(
                 }
                 *total_secs += dt;
 
-                if *no_progress_secs >= 20.0 {
+                if *total_secs >= 120.0 {
                     next_phase = Some(PreMatchPhase::Failed {
-                        reason: "Loading stalled (no progress for 20s).".into(),
-                    });
-                } else if *total_secs >= 90.0 {
-                    next_phase = Some(PreMatchPhase::Failed {
-                        reason: "Loading timed out (90s).".into(),
+                        reason: "Loading timed out (120s).".into(),
                     });
                 }
             }
@@ -773,5 +769,63 @@ mod tests {
             format!("{:?}", snap_immediate.fighters),
             format!("{:?}", snap_held.fighters)
         );
+    }
+
+    #[test]
+    fn preload_debouncer_does_not_publish_intermediate_targets() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(50),
+            ))
+            .init_resource::<PreloadDebouncer>()
+            .init_resource::<FighterPreloadRequest>()
+            .insert_resource(MenuStateResource(MenuShellState {
+                screen: MenuScreen::CharacterSelect(CharacterSelectContext::Arcade {
+                    player_fighter: FighterPick::from_index(0),
+                }),
+                character_cursor: 0,
+                ..Default::default()
+            }))
+            .add_systems(Update, update_fighter_preload);
+
+        let pair = |cursor: usize| {
+            vec![
+                (
+                    FighterPick::from_index(cursor as isize).id,
+                    render_api::FighterSkinId::Primary,
+                ),
+                (
+                    FighterPick::from_index(cursor as isize + 1).id,
+                    render_api::FighterSkinId::Primary,
+                ),
+            ]
+        };
+
+        app.update();
+        for cursor in 1..=3 {
+            app.world_mut()
+                .resource_mut::<MenuStateResource>()
+                .0
+                .character_cursor = cursor;
+            app.update();
+            app.update();
+            let targets = app
+                .world()
+                .resource::<FighterPreloadRequest>()
+                .targets
+                .clone();
+            assert_ne!(targets, pair(1));
+            assert_ne!(targets, pair(2));
+        }
+        for _ in 0..8 {
+            app.update();
+        }
+        let targets = app
+            .world()
+            .resource::<FighterPreloadRequest>()
+            .targets
+            .clone();
+        assert_eq!(targets, pair(3));
     }
 }

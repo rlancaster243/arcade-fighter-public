@@ -24,8 +24,18 @@ export async function onRequest(context) {
     return new Response('Not Found', { status: 404 });
   }
 
-  const acceptEncoding = context.request.headers.get('accept-encoding') || '';
-  const useBrotli = /\bbr\b/i.test(acceptEncoding);
+  const acceptEncoding =
+    context.request.cf && typeof context.request.cf.clientAcceptEncoding === 'string'
+      ? context.request.cf.clientAcceptEncoding
+      : context.request.headers.get('accept-encoding') || '';
+  const useBrotli = acceptEncoding.split(',').some((part) => {
+    const bits = part.trim().split(';').map((bit) => bit.trim().toLowerCase());
+    if (bits[0] !== 'br') {
+      return false;
+    }
+    const q = bits.find((bit) => bit.startsWith('q='));
+    return !q || Number(q.slice(2)) > 0;
+  });
   const encoding = useBrotli ? 'br' : 'gzip';
   const ext = useBrotli ? 'br' : 'gz';
 

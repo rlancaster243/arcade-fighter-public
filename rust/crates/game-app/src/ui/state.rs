@@ -295,9 +295,9 @@ impl BannerCue {
     /// match view is left.
     pub fn duration(self) -> f32 {
         match self {
-            Self::Round(1) => 0.55,
+            Self::Round(1) => 0.80,
             Self::Round(_) | Self::FinalRound => 0.40,
-            Self::Fight { opening: true } => 0.45,
+            Self::Fight { opening: true } => 0.70,
             Self::Fight { opening: false } => 0.30,
             Self::Ko | Self::DoubleKo | Self::TimeOver => 0.40,
             Self::RoundWins(_) | Self::RoundDraw => 0.85,
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn banner_timing_is_brisk() {
         let total = |cues: &[BannerCue]| cues.iter().map(|c| c.duration()).sum::<f32>();
-        assert!(total(&[BannerCue::Round(1), OPENING_FIGHT]) <= 1.001);
+        assert!((total(&[BannerCue::Round(1), OPENING_FIGHT]) - 1.5).abs() < 0.001);
         assert!(
             total(&[
                 BannerCue::Ko,
