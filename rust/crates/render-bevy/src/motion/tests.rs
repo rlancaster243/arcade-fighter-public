@@ -2611,8 +2611,9 @@ struct AnchorRig {
 impl AnchorRig {
     fn new() -> Self {
         let def = app_logic::MatchSimulationFactory::load_fighter("kestrel", &ContentPaths::repo_root());
+        let bruno = app_logic::MatchSimulationFactory::load_fighter("bruno", &ContentPaths::repo_root());
         let builder = app_logic::RenderSnapshotBuilder::new().with_definitions(
-            app_logic::FighterDefinitionMap::keyed_by_roster_pick("kestrel", &def, "kestrel", &def),
+            app_logic::FighterDefinitionMap::keyed_by_roster_pick("kestrel", &def, "bruno", &bruno),
         );
         let mut app = App::new();
         app.add_plugins(bevy::transform::TransformPlugin::default())
@@ -2738,7 +2739,55 @@ fn polish_anchor_resets_on_cancel_seek_round_roster_facing_and_teleport() {
         let (mut rig, mut snap, anchor) = setup_at_4();
         mutate(&mut snap);
         snap.tick += 1;
-        let (fx, _, _) = rig.step(&snap, 0.09);
+        let render = rig.builder.build(&snap, "stage1", 1. / 60.);
+        if name == "roster" {
+            assert_eq!(render.fighters[0].fighter_id, "bruno");
+            assert!(
+                super::knows_frames(&render.fighters[0].motion),
+                "roster case should keep known move frames after switching to bruno"
+            );
+        }
+        let (fx, _, _) = rig.step_render(render, 0.09);
         assert!((fx - anchor).abs() > 0.02, "{name}: expected anchor reset (fx={fx}, anchor={anchor})");
+    }
+}
+
+#[test]
+fn polish_anchor_starts_at_win_start_without_pre_window_capture() {
+    let mut rig = AnchorRig::new();
+    let mut snap = app_logic::MatchSimulationFactory::match_snapshot(
+        1,
+        &rig.def,
+        &rig.def,
+        vec!["kestrel".into(), "kestrel".into()],
+    );
+    snap.fighters[0].active_move_id = "norm_lp".into();
+
+    let mut foot_0 = 0.0;
+    let mut foot_2 = 0.0;
+    for t in 0..=6 {
+        snap.fighters[0].kind = if t < 4 {
+            fight_core::FighterStateKind::AttackStartup
+        } else {
+            fight_core::FighterStateKind::AttackActive
+        };
+        snap.fighters[0].state_tick = t;
+        snap.tick += 1;
+        let (fx, hips, _) = rig.step(&snap, 0.03 * (t - 2) as f32);
+        assert_eq!(hips, Vec3::new(0.0, 0.9, 0.0));
+        if t == 0 {
+            foot_0 = fx;
+        } else if t == 2 {
+            foot_2 = fx;
+            assert!(
+                (foot_2 - foot_0).abs() > 0.04,
+                "tick 2 should not be pulled back to tick 0 foot X (foot_0={foot_0}, foot_2={foot_2})"
+            );
+        } else if t > 2 {
+            assert!(
+                (fx - foot_2).abs() < 0.01,
+                "tick {t} should remain anchored to tick 2 foot X (fx={fx}, foot_2={foot_2})"
+            );
+        }
     }
 }
