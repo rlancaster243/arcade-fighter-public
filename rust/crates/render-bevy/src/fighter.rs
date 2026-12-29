@@ -787,8 +787,6 @@ pub(crate) fn readiness(
     }
     let server = server.unwrap();
     let snap = snap.0.as_ref().unwrap();
-    let prev_loaded = out.loaded_assets;
-    let prev_phase = out.phase;
 
     let mut total: usize = 0;
     let mut loaded: usize = 0;
@@ -871,9 +869,4 @@ pub(crate) fn readiness(
     out.loaded_assets = loaded;
     out.total_assets = total;
     out.failure_reason = if failed { failure_reason } else { None };
-    if loaded > prev_loaded
-        || (next_phase == FighterReadinessPhase::Ready && prev_phase != FighterReadinessPhase::Ready)
-    {
-        out.progress_counter = out.progress_counter.wrapping_add(1);
-    }
 }

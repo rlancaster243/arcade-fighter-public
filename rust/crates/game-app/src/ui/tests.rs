@@ -16,7 +16,7 @@ use render_api::{
 };
 
 use super::hud::{BannerRoot, BannerSubtitle, ComboCallout, ComboText, HudPart, NameClip};
-use super::menus::{FighterPanel, HintBar, MenuModal, RosterCard};
+use super::menus::{FighterPanel, HintBar, MenuModal, RosterCard, StageCard};
 use super::theme::{GOLD, SIDE, SOCKET};
 use super::*;
 
@@ -789,9 +789,15 @@ fn stage_select_fits_mobile_landscape_viewports() {
         ui.frames(30);
         let titles = ui.rects::<MenuTitleText>();
         assert!(!titles.is_empty(), "{w}x{h} stage select missing title");
-        let modals = ui.rects::<MenuModal>();
-        let cards = ui.rects::<RosterCard>();
-        for (label, rects) in [("title", titles), ("modal", modals), ("card", cards)] {
+        let bodies = ui.rects::<MenuBodyText>();
+        assert!(!bodies.is_empty(), "{w}x{h} stage select missing body");
+        let cards = ui.rects::<StageCard>();
+        assert_eq!(
+            cards.len(),
+            app_logic::StageRoster::count(),
+            "{w}x{h} stage select card count mismatch"
+        );
+        for (label, rects) in [("title", titles), ("body", bodies), ("card", cards)] {
             for (idx, rect) in rects.iter().enumerate() {
                 assert!(
                     rect.min.x >= -1.0 && rect.max.x <= w as f32 + 1.0,

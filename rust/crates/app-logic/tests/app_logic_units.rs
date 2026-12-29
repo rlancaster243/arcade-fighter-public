@@ -224,18 +224,20 @@ fn stage_roster_and_live_stage_select_carry_stage_index_into_match() {
         MenuScreen::StageSelect(StageSelectContext::Arcade { .. })
     ));
 
-    // Left wraps 0 -> 3; Right wraps 3 -> 0; Down -> 1; Right -> 2; Up -> 1; Down -> 2.
+    // Left wraps 0 -> 3; Right wraps 3 -> 0; in the 2-column grid Down/Up move one row (+/-2).
     MenuReducer::reduce(&mut state, MenuCommand::Left);
     assert_eq!(state.stage_cursor, 3);
     MenuReducer::reduce(&mut state, MenuCommand::Right);
     assert_eq!(state.stage_cursor, 0);
     MenuReducer::reduce(&mut state, MenuCommand::Down);
-    assert_eq!(state.stage_cursor, 1);
-    MenuReducer::reduce(&mut state, MenuCommand::Right);
     assert_eq!(state.stage_cursor, 2);
+    MenuReducer::reduce(&mut state, MenuCommand::Right);
+    assert_eq!(state.stage_cursor, 3);
     MenuReducer::reduce(&mut state, MenuCommand::Up);
     assert_eq!(state.stage_cursor, 1);
     MenuReducer::reduce(&mut state, MenuCommand::Down);
+    assert_eq!(state.stage_cursor, 3);
+    MenuReducer::reduce(&mut state, MenuCommand::Left);
     assert_eq!(state.stage_cursor, 2);
 
     // Back on Arcade StageSelect keeps chosen P1 fighter and cursor.

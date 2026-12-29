@@ -6,9 +6,7 @@ use super::theme::{EDGE as BORDER, GOLD, INK, PANEL, RED, WHITE};
 pub enum PreMatchPhase {
     Inactive,
     WaitingForFighters {
-        no_progress_secs: f32,
         total_secs: f32,
-        last_progress_counter: u64,
     },
     Failed {
         reason: String,
@@ -143,6 +141,17 @@ pub fn sync_overlay(
         ),
     >,
 ) {
+    let paused = super::state::bridge()
+        .menu
+        .as_ref()
+        .is_some_and(|m| matches!(m.screen, app_logic::MenuScreen::MatchPaused(_)));
+    if paused {
+        for mut node in &mut root {
+            node.display = Display::None;
+        }
+        return;
+    }
+
     match &state.phase {
         PreMatchPhase::WaitingForFighters { .. } => {
             for mut node in &mut root {

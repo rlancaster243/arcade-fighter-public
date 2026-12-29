@@ -93,30 +93,29 @@ cargo run --manifest-path rust/Cargo.toml -p game-app -- --quick-match
 
 ### Build and serve WebAssembly (browser)
 
-Requires the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` (matching workspace `wasm-bindgen`), and Binaryen `wasm-opt`:
+Requires the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` (matching workspace `wasm-bindgen`), Binaryen `wasm-opt`, `gzip`, `node`, and `python3`:
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo build --manifest-path rust/Cargo.toml --target wasm32-unknown-unknown --release -p game-app
+cargo build --manifest-path rust/Cargo.toml --target wasm32-unknown-unknown --release -p game-app --locked
 
-mkdir -p dist
-wasm-bindgen --target web --no-typescript --out-dir dist \
-  rust/target/wasm32-unknown-unknown/release/game-app.wasm
-
-wasm-opt -Oz --strip-debug \
-  --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-  --enable-mutable-globals --enable-simd --enable-reference-types --enable-multivalue \
-  -o dist/game-app_bg.opt.wasm dist/game-app_bg.wasm
-mv dist/game-app_bg.opt.wasm dist/game-app_bg.wasm
-
-cp rust/web/index.html dist/index.html
-mkdir -p dist/assets
-ln -sfn "$(pwd)/Content" dist/assets/content
-# Symlink your Meshy 3D asset pack directory to dist/assets/meshy
-python3 -m http.server 8080 --directory dist
+scripts/package_web.sh \
+  --out-dir dist \
+  --build-dir build-web \
+  --assets-dir /path/to/deployed-assets
 ```
 
-Open `http://127.0.0.1:8080/` (or `http://127.0.0.1:8080/?quick=1` for an immediate match).
+`scripts/package_web.sh` hashes the JS and compressed WASM outputs (Brotli q11 and gzip) and copies `_headers`, `_routes.json`, `Content/`, and the required `--assets-dir` into `dist/`.
+
+To preview locally or deploy to Cloudflare Pages, run Wrangler from the repository root so that `functions/` (including `functions/wasm/[file].js`) is included:
+
+```bash
+wrangler pages dev dist
+# or deploy from the repository root:
+wrangler pages deploy dist
+```
+
+Open the local URL (or append `?quick=1` for an immediate match).
 
 ## Credits & License
 

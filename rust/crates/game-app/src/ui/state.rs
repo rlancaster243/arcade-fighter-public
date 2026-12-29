@@ -534,7 +534,7 @@ impl ArcadeUiState {
             self.bars = [0, 1].map(|s| BarMotion::targets(frame, s));
             self.combos = Default::default();
             self.banner = BannerDirector::default();
-            // Abandoning a match from pause and re-entering resumes it mid-round; no intro then.
+            // Play the opening intro when entering a fresh match.
             if fighting && frame.tick <= 30 {
                 self.banner.start_match(frame);
             }

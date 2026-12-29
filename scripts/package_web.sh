@@ -17,7 +17,7 @@ Usage: package_web.sh [options]
 Options:
   --out-dir <path>      Output directory (default: $REPO_DIR/dist; env: OUT_DIR)
   --build-dir <path>    Intermediate build directory (default: $REPO_DIR/build-web; env: BUILD_DIR)
-  --assets-dir <path>   Optional extra assets directory to copy into $OUT_DIR/assets (env: ASSETS_DIR)
+  --assets-dir <path>   Required extra assets directory to copy into $OUT_DIR/assets (env: ASSETS_DIR)
   --repo-dir <path>     Repository root directory (default: parent of scripts/; env: REPO_DIR)
   --target-dir <path>   Cargo target directory (default: $REPO_DIR/rust/target; env: CARGO_TARGET_DIR)
   -h, --help            Show this help message
@@ -116,13 +116,78 @@ if [[ ! -f "$WASM_IN" ]]; then
   exit 1
 fi
 
+if [[ -z "$ASSETS_DIR" ]]; then
+  echo "ERROR: --assets-dir (or ASSETS_DIR) is required" >&2
+  exit 1
+fi
+
+RESOLVED_PATHS="$(python3 - "$REPO_DIR" "$OUT_DIR" "$ASSETS_DIR" <<'PY'
+import os
+import sys
+
+repo_arg, out_arg, assets_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+if not out_arg:
+    sys.exit("ERROR: OUT_DIR must not be empty")
+repo_real = os.path.realpath(repo_arg)
+out_real = os.path.realpath(out_arg)
+home_env = os.environ.get("HOME") or os.path.expanduser("~")
+home_real = os.path.realpath(home_env) if home_env and home_env != "~" else ""
+
+if out_real == "/":
+    sys.exit("ERROR: refusing OUT_DIR '/': cannot delete root directory")
+if home_real and out_real == home_real:
+    sys.exit(f"ERROR: refusing OUT_DIR '{out_real}': matches HOME")
+if out_real == repo_real or os.path.commonpath([out_real, repo_real]) == out_real:
+    sys.exit(f"ERROR: refusing OUT_DIR '{out_real}': is repository or a parent of repository '{repo_real}'")
+
+if not os.path.isdir(assets_arg):
+    sys.exit(f"ERROR: ASSETS_DIR does not exist or is not a directory: {assets_arg}")
+assets_real = os.path.realpath(assets_arg)
+if os.path.commonpath([out_real, assets_real]) in (out_real, assets_real):
+    sys.exit(f"ERROR: refusing overlapping OUT_DIR '{out_real}' and ASSETS_DIR '{assets_real}'")
+
+marker_expected = "arcade-fighter-web-package-v1"
+marker_path = os.path.join(os.path.dirname(out_real), f".{os.path.basename(out_real)}.af-web-package-marker")
+
+if os.path.exists(out_real) or os.path.exists(out_arg) or os.path.islink(out_arg):
+    if not os.path.isdir(out_real):
+        sys.exit(f"ERROR: OUT_DIR exists and is not a directory: {out_arg}")
+    is_empty = len(os.listdir(out_real)) == 0
+    has_marker = False
+    if os.path.isfile(marker_path):
+        try:
+            has_marker = open(marker_path, "r", encoding="utf-8").read().strip() == marker_expected
+        except OSError:
+            has_marker = False
+    if not is_empty and not has_marker:
+        sys.exit(f"ERROR: refusing to delete non-empty OUT_DIR without package marker: {out_real}")
+
+for label, value in (("OUT_DIR", out_real), ("ASSETS_DIR", assets_real), ("MARKER_FILE", marker_path)):
+    if "\n" in value or "\r" in value:
+        sys.exit(f"ERROR: refusing {label} containing newline characters")
+
+print(out_real)
+print(assets_real)
+print(marker_path)
+PY
+)"
+{
+  IFS= read -r OUT_DIR
+  IFS= read -r ASSETS_DIR
+  IFS= read -r MARKER_FILE
+} <<< "$RESOLVED_PATHS"
+
+if [[ -z "$OUT_DIR" || -z "$ASSETS_DIR" || -z "$MARKER_FILE" ]]; then
+  echo "ERROR: failed to resolve validated paths" >&2
+  exit 1
+fi
+
 rm -rf "$OUT_DIR" "$BUILD_DIR/bindgen"
 mkdir -p "$OUT_DIR" "$BUILD_DIR/bindgen"
+printf '%s\n' "arcade-fighter-web-package-v1" > "$MARKER_FILE"
 
-if [[ -n "$ASSETS_DIR" && -d "$ASSETS_DIR" ]]; then
-  mkdir -p "$OUT_DIR/assets"
-  cp -R "$ASSETS_DIR/." "$OUT_DIR/assets/"
-fi
+mkdir -p "$OUT_DIR/assets"
+cp -R "$ASSETS_DIR/." "$OUT_DIR/assets/"
 
 if [[ ! -d "$REPO_DIR/Content" ]]; then
   echo "ERROR: Content directory not found: $REPO_DIR/Content" >&2

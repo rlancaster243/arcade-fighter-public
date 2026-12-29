@@ -5,9 +5,6 @@
 /assets/*
   Cache-Control: public, max-age=3600
 
-/*.wasm
-  Content-Type: application/wasm
-
 /
   Cache-Control: public, max-age=0, must-revalidate
 

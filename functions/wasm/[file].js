@@ -43,6 +43,7 @@ export async function onRequest(context) {
   const headers = new Headers({
     'Content-Type': 'application/wasm',
     'Content-Encoding': encoding,
+    'X-Wasm-Function': '1',
     Vary: 'Accept-Encoding',
     ETag: etag,
     'Cache-Control': 'public, max-age=31536000, immutable',

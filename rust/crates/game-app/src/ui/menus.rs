@@ -58,6 +58,9 @@ pub struct FocusPop;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RosterCard(#[cfg_attr(not(test), allow(dead_code))] pub usize);
 
+#[derive(Component)]
+pub struct StageCard(#[allow(dead_code)] pub usize);
+
 /// Framed dialog box of the pause, result, and similar screens.
 #[derive(Component)]
 pub struct MenuModal;
@@ -349,6 +352,7 @@ fn stage_select_screen(
                         let stage_num = format!("STAGE 0{}", idx + 1);
 
                         let mut card_cmd = r.spawn((
+                            StageCard(idx),
                             Node {
                                 flex_direction: FlexDirection::Column,
                                 row_gap: px(3.0),
@@ -653,7 +657,6 @@ fn character_select(
         menu,
         &[
             ("LEFT / RIGHT", "FIGHTER"),
-            ("UP / DOWN", "STAGE"),
             ("ENTER / A", "CONFIRM"),
             ("ESC / B", "BACK"),
         ],

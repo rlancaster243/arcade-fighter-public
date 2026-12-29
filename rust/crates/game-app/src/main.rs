@@ -7,8 +7,8 @@ include!(concat!(env!("OUT_DIR"), "/embedded_meshy_manifest.rs"));
 
 use app_logic::{
     ArcadeRunState, CharacterSelectContext, FXEventInbox, FighterDefinitionMap, FighterPick,
-    FighterRoster, MatchMode, MatchSetup, MatchSimulationFactory, MenuReducer, MenuScreen,
-    MenuShellState, MoveMetadataTable, RenderSnapshotBuilder, StageSelectContext,
+    FighterRoster, MatchMode, MatchSetup, MatchSimulationFactory, MenuCommand, MenuReducer,
+    MenuScreen, MenuShellState, MoveMetadataTable, RenderSnapshotBuilder, StageSelectContext,
 };
 use assets_meshy::MeshyManifest;
 use bevy::app::AppExit;
@@ -48,6 +48,7 @@ struct PreloadDebouncer {
 }
 
 struct ActiveMatch {
+    #[allow(dead_code)]
     setup: MatchSetup,
     sim: Simulation,
     snapshot: GameSnapshot,
@@ -113,7 +114,6 @@ fn init_app_state(
     mut commands: Commands,
     config: Res<AppConfig>,
     asset_server: Res<AssetServer>,
-    readiness: Res<FighterReadiness>,
     mut menu: ResMut<MenuStateResource>,
     mut active_match: ResMut<ActiveMatchResource>,
     mut latest: ResMut<LatestRenderSnapshot>,
@@ -154,11 +154,7 @@ fn init_app_state(
         if config.quick_match {
             bank.preload_combat_clips(&asset_server);
             active_match.active = Some(m);
-            prematch.phase = PreMatchPhase::WaitingForFighters {
-                no_progress_secs: 0.0,
-                total_secs: 0.0,
-                last_progress_counter: readiness.progress_counter(),
-            };
+            prematch.phase = PreMatchPhase::WaitingForFighters { total_secs: 0.0 };
         } else {
             snap.stage_id = STAGE_IDS[menu.0.stage_cursor % STAGE_IDS.len()].to_string();
             snap.fighters.clear();
@@ -251,7 +247,6 @@ fn handle_menu_and_transitions(
     config: Res<AppConfig>,
     asset_server: Res<AssetServer>,
     audio_unlock: Res<AudioUnlockState>,
-    readiness: Res<FighterReadiness>,
     mut menu: ResMut<MenuStateResource>,
     mut active_match: ResMut<ActiveMatchResource>,
     mut latest: ResMut<LatestRenderSnapshot>,
@@ -302,15 +297,13 @@ fn handle_menu_and_transitions(
         }
     }
 
-    // Start a fresh match whenever transitioning into `InMatch` from a non-paused screen.
+    // Start a fresh match on every entry into `InMatch` from a menu; keep the current match
+    // and pre-match phase when already in `InMatch` or resuming from `MatchPaused`.
     if let MenuScreen::InMatch(setup) = menu.0.screen.clone() {
         let came_from_pause = matches!(prev_screen, MenuScreen::MatchPaused(_));
-        let needs_new_match = active_match.active.is_none()
-            || (!came_from_pause
-                && active_match
-                    .active
-                    .as_ref()
-                    .is_none_or(|a| a.setup != setup || a.snapshot.rules.match_over));
+        let came_from_in_match = matches!(prev_screen, MenuScreen::InMatch(_));
+        let needs_new_match =
+            active_match.active.is_none() || (!came_from_pause && !came_from_in_match);
         if needs_new_match {
             active_match.match_counter += 1;
             let seed = 0xA11CE_u64.wrapping_add(active_match.match_counter.wrapping_mul(31));
@@ -323,11 +316,7 @@ fn handle_menu_and_transitions(
                             .build(&started.snapshot, &started.stage_id, 1.0 / 60.0),
                     );
                     active_match.active = Some(started);
-                    prematch.phase = PreMatchPhase::WaitingForFighters {
-                        no_progress_secs: 0.0,
-                        total_secs: 0.0,
-                        last_progress_counter: readiness.progress_counter(),
-                    };
+                    prematch.phase = PreMatchPhase::WaitingForFighters { total_secs: 0.0 };
                 }
                 Err(err) => {
                     MenuReducer::abort_failed_match_start(&mut menu.0, err);
@@ -358,6 +347,7 @@ fn handle_menu_and_transitions(
 fn update_prematch_hold(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    gamepads: Query<&Gamepad>,
     mut menu: ResMut<MenuStateResource>,
     readiness: Res<FighterReadiness>,
     mut prematch: ResMut<PreMatchState>,
@@ -374,14 +364,9 @@ fn update_prematch_hold(
     }
 
     let mut next_phase: Option<PreMatchPhase> = None;
-    let mut go_back_to_stage_select = false;
 
     match &mut prematch.phase {
-        PreMatchPhase::WaitingForFighters {
-            no_progress_secs,
-            total_secs,
-            last_progress_counter,
-        } => {
+        PreMatchPhase::WaitingForFighters { total_secs } => {
             if readiness.has_failed() {
                 next_phase = Some(PreMatchPhase::Failed {
                     reason: readiness
@@ -394,16 +379,7 @@ fn update_prematch_hold(
                     remaining_secs: 1.5,
                 });
             } else {
-                let dt = time.delta_secs();
-                let counter = readiness.progress_counter();
-                if counter != *last_progress_counter {
-                    *last_progress_counter = counter;
-                    *no_progress_secs = 0.0;
-                } else {
-                    *no_progress_secs += dt;
-                }
-                *total_secs += dt;
-
+                *total_secs += time.delta_secs();
                 if *total_secs >= 120.0 {
                     next_phase = Some(PreMatchPhase::Failed {
                         reason: "Loading timed out (120s).".into(),
@@ -418,19 +394,13 @@ fn update_prematch_hold(
             }
         }
         PreMatchPhase::Failed { .. } => {
-            if keys.just_pressed(KeyCode::Enter)
-                || keys.just_pressed(KeyCode::Space)
-                || keys.just_pressed(KeyCode::KeyR)
-                || keys.just_pressed(KeyCode::KeyJ)
-            {
+            let cmds = collect_menu_commands(&keys, &gamepads);
+            if cmds.contains(&MenuCommand::Confirm) {
                 retry.0 = retry.0.wrapping_add(1);
-                next_phase = Some(PreMatchPhase::WaitingForFighters {
-                    no_progress_secs: 0.0,
-                    total_secs: 0.0,
-                    last_progress_counter: readiness.progress_counter(),
-                });
-            } else if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Backspace) {
-                go_back_to_stage_select = true;
+                next_phase = Some(PreMatchPhase::WaitingForFighters { total_secs: 0.0 });
+            } else if cmds.contains(&MenuCommand::Back) {
+                MenuReducer::back_to_stage_select(&mut menu.0);
+                next_phase = Some(PreMatchPhase::Inactive);
             }
         }
         PreMatchPhase::Live | PreMatchPhase::Inactive => {}
@@ -438,24 +408,6 @@ fn update_prematch_hold(
 
     if let Some(phase) = next_phase {
         prematch.phase = phase;
-    }
-
-    if go_back_to_stage_select {
-        if let MenuScreen::InMatch(setup) = menu.0.screen.clone() {
-            let ctx = if setup.mode == MatchMode::Arcade {
-                StageSelectContext::Arcade {
-                    p1: setup.p1.clone(),
-                    cpu: setup.p2.clone(),
-                }
-            } else {
-                StageSelectContext::Versus {
-                    p1: setup.p1.clone(),
-                    p2: setup.p2.clone(),
-                }
-            };
-            menu.0.screen = MenuScreen::StageSelect(ctx);
-            prematch.phase = PreMatchPhase::Inactive;
-        }
     }
 }
 
@@ -705,7 +657,7 @@ mod tests {
             vec![p1_pick.id.clone(), p2_pick.id.clone()],
         );
 
-        let (mut sim_held, _) = MatchSimulationFactory::make(
+        let (sim_held, _) = MatchSimulationFactory::make(
             &p1_pick.id,
             &p1_def,
             &p2_pick.id,
@@ -714,7 +666,7 @@ mod tests {
             &repo_root,
         )
         .expect("held match sim");
-        let mut snap_held = MatchSimulationFactory::match_snapshot(
+        let snap_held = MatchSimulationFactory::match_snapshot(
             seed,
             &p1_def,
             &p2_def,
@@ -736,29 +688,140 @@ mod tests {
             sim_immediate.step(&pair, &mut snap_immediate);
         }
 
-        // Simulate a 90-frame pre-match hold (0 sim steps while waiting/intro).
-        let mut prematch = PreMatchState {
-            phase: PreMatchPhase::WaitingForFighters {
-                no_progress_secs: 0.0,
-                total_secs: 0.0,
-                last_progress_counter: 0,
-            },
+        // Run the real `update_prematch_hold` and `step_fixed_sim` systems in a headless App.
+        let setup = MatchSetup {
+            mode: MatchMode::Versus,
+            p1: p1_pick.clone(),
+            p2: p2_pick.clone(),
+            stage_index: 0,
+            arcade_run: None,
+            difficulty: Difficulty::Normal,
+        };
+        let defs = FighterDefinitionMap::roster_ordered(&p1_pick.id, &p1_def, &p2_pick.id, &p2_def);
+        let move_meta = MoveMetadataTable::from_fighter_defs(&defs);
+        let mut builder = RenderSnapshotBuilder::new().with_definitions(
+            FighterDefinitionMap::keyed_by_roster_pick(&p1_pick.id, &p1_def, &p2_pick.id, &p2_def),
+        );
+        let initial_render_snap = builder.build(&snap_held, stage_id, 1.0 / 60.0);
+        let mut empty_render_snap = initial_render_snap.clone();
+        empty_render_snap.fighters.clear();
+
+        let held_active = ActiveMatch {
+            setup: setup.clone(),
+            sim: sim_held,
+            snapshot: snap_held,
+            stage_id: stage_id.to_string(),
+            builder,
+            sfx_inbox: FXEventInbox::new(),
+            move_meta,
+            ai_p2: None,
+            ai_rng: SeededRNG::new(seed),
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ArcadeRenderPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<Image>()
+        .init_asset::<bevy::gltf::Gltf>()
+        .init_asset::<AnimationClip>()
+        .init_asset::<AnimationGraph>()
+        .init_asset::<AudioSource>()
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_resource(MeshyAssetRootResource(None))
+        .insert_resource(LatestRenderSnapshot(Some(empty_render_snap)))
+        .insert_resource(MenuStateResource(MenuShellState {
+            screen: MenuScreen::InMatch(setup),
+            ..Default::default()
+        }))
+        .insert_resource(ActiveMatchResource {
+            active: Some(held_active),
+            match_counter: 1,
+        })
+        .insert_resource(PreMatchState {
+            phase: PreMatchPhase::WaitingForFighters { total_secs: 0.0 },
             loaded_assets: 0,
             total_assets: 2,
-        };
-        for _ in 0..90 {
-            if prematch.sim_allowed() {
-                panic!("simulation must not step during pre-match hold");
+        })
+        .init_resource::<MatchInputState>()
+        .init_resource::<AudioUnlockState>()
+        .insert_resource(SfxBank::load_from_content(&repo_root.join("Content")))
+        .add_systems(Update, update_prematch_hold)
+        .add_systems(FixedUpdate, step_fixed_sim);
+
+        // Hold in WaitingForFighters while no fighter snapshot is published (readiness Idle).
+        for _ in 0..5 {
+            app.update();
+            app.world_mut().run_schedule(FixedUpdate);
+            assert!(matches!(
+                app.world().resource::<PreMatchState>().phase,
+                PreMatchPhase::WaitingForFighters { .. }
+            ));
+            assert_eq!(
+                app.world()
+                    .resource::<ActiveMatchResource>()
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .tick,
+                0
+            );
+        }
+
+        // Publish fighter snapshot so ArcadeRenderPlugin marks fighters Ready -> OpeningIntro.
+        app.world_mut().resource_mut::<LatestRenderSnapshot>().0 = Some(initial_render_snap);
+        app.update();
+        app.update();
+        assert!(matches!(
+            app.world().resource::<PreMatchState>().phase,
+            PreMatchPhase::OpeningIntro { .. }
+        ));
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(
+            app.world()
+                .resource::<ActiveMatchResource>()
+                .active
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .tick,
+            0
+        );
+
+        // Advance past the 1.5 s opening intro so update_prematch_hold transitions to Live.
+        for _ in 0..20 {
+            app.update();
+            if app.world().resource::<PreMatchState>().sim_allowed() {
+                break;
             }
         }
-        prematch.phase = PreMatchPhase::Live;
-        assert!(prematch.sim_allowed());
+        assert!(app.world().resource::<PreMatchState>().sim_allowed());
 
-        // Now step the held simulation with the exact same 120 input frames.
+        // Step the real step_fixed_sim system with the exact same 120 input frames.
         for pair in &recorded_inputs {
-            sim_held.step(pair, &mut snap_held);
+            {
+                let mut input = app.world_mut().resource_mut::<MatchInputState>();
+                input.p1_frame = pair[0];
+                input.p2_frame = pair[1];
+            }
+            app.world_mut().run_schedule(FixedUpdate);
         }
 
+        let snap_held = &app
+            .world()
+            .resource::<ActiveMatchResource>()
+            .active
+            .as_ref()
+            .unwrap()
+            .snapshot;
         assert_eq!(snap_immediate.tick, snap_held.tick);
         assert_eq!(snap_immediate.rules.match_over, snap_held.rules.match_over);
         assert_eq!(
@@ -769,6 +832,163 @@ mod tests {
             format!("{:?}", snap_immediate.fighters),
             format!("{:?}", snap_held.fighters)
         );
+    }
+
+    #[test]
+    fn reentering_same_unfinished_match_starts_fresh_wait_while_pause_resume_keeps_state() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let setup = MatchSetup {
+            mode: MatchMode::Arcade,
+            p1: FighterPick::from_index(0),
+            p2: FighterPick::from_index(1),
+            stage_index: 0,
+            arcade_run: Some(ArcadeRunState::new()),
+            difficulty: Difficulty::Normal,
+        };
+        let config = AppConfig {
+            assets_dir: None,
+            content_dir: repo_root.join("Content"),
+            repo_root: repo_root.clone(),
+            quick_match: false,
+            initial_p1: None,
+            initial_p2: None,
+            initial_stage: None,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<AudioSource>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(config)
+            .init_resource::<AudioUnlockState>()
+            .init_resource::<FighterReadiness>()
+            .init_resource::<FighterLoadRetry>()
+            .insert_resource(MenuStateResource(MenuShellState {
+                screen: MenuScreen::StageSelect(StageSelectContext::Arcade {
+                    p1: setup.p1.clone(),
+                    cpu: setup.p2.clone(),
+                }),
+                stage_cursor: 0,
+                ..Default::default()
+            }))
+            .init_resource::<ActiveMatchResource>()
+            .init_resource::<LatestRenderSnapshot>()
+            .init_resource::<PreMatchState>()
+            .insert_resource(SfxBank::load_from_content(&repo_root.join("Content")))
+            .add_systems(
+                Update,
+                (handle_menu_and_transitions, update_prematch_hold).chain(),
+            );
+
+        let press = |app: &mut App, key: KeyCode| {
+            let mut k = ButtonInput::<KeyCode>::default();
+            k.press(key);
+            *app.world_mut().resource_mut::<ButtonInput<KeyCode>>() = k;
+            app.update();
+            *app.world_mut().resource_mut::<ButtonInput<KeyCode>>() = ButtonInput::default();
+        };
+
+        // Confirm from StageSelect -> starts fresh match and WaitingForFighters.
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.world().resource::<MenuStateResource>().0.screen,
+            MenuScreen::InMatch(_)
+        ));
+        assert!(matches!(
+            app.world().resource::<PreMatchState>().phase,
+            PreMatchPhase::WaitingForFighters { .. }
+        ));
+
+        // Simulate live match at tick 42.
+        app.world_mut().resource_mut::<PreMatchState>().phase = PreMatchPhase::Live;
+        app.world_mut()
+            .resource_mut::<ActiveMatchResource>()
+            .active
+            .as_mut()
+            .unwrap()
+            .snapshot
+            .tick = 42;
+
+        // Pause -> Resume must keep tick 42 and PreMatchPhase::Live.
+        press(&mut app, KeyCode::Escape);
+        assert!(matches!(
+            app.world().resource::<MenuStateResource>().0.screen,
+            MenuScreen::MatchPaused(_)
+        ));
+        press(&mut app, KeyCode::Escape);
+        assert!(matches!(
+            app.world().resource::<MenuStateResource>().0.screen,
+            MenuScreen::InMatch(_)
+        ));
+        assert_eq!(app.world().resource::<PreMatchState>().phase, PreMatchPhase::Live);
+        assert_eq!(
+            app.world()
+                .resource::<ActiveMatchResource>()
+                .active
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .tick,
+            42
+        );
+
+        // Quit from pause to MainMenu -> Inactive, then re-enter the same match -> fresh match & wait.
+        press(&mut app, KeyCode::Escape);
+        press(&mut app, KeyCode::ArrowDown);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.world().resource::<MenuStateResource>().0.screen,
+            MenuScreen::MainMenu
+        ));
+        assert_eq!(
+            app.world().resource::<PreMatchState>().phase,
+            PreMatchPhase::Inactive
+        );
+
+        // Re-enter the exact same setup via StageSelect -> Confirm.
+        app.world_mut().resource_mut::<MenuStateResource>().0.screen =
+            MenuScreen::StageSelect(StageSelectContext::Arcade {
+                p1: setup.p1.clone(),
+                cpu: setup.p2.clone(),
+            });
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.world().resource::<MenuStateResource>().0.screen,
+            MenuScreen::InMatch(_)
+        ));
+        assert!(matches!(
+            app.world().resource::<PreMatchState>().phase,
+            PreMatchPhase::WaitingForFighters { .. }
+        ));
+        assert_eq!(
+            app.world()
+                .resource::<ActiveMatchResource>()
+                .active
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .tick,
+            0
+        );
+
+        // Back from Failed -> StageSelect via MenuReducer, then re-enter -> fresh WaitingForFighters.
+        app.world_mut().resource_mut::<PreMatchState>().phase = PreMatchPhase::Failed {
+            reason: "load error".into(),
+        };
+        press(&mut app, KeyCode::Escape);
+        assert!(matches!(
+            app.world().resource::<MenuStateResource>().0.screen,
+            MenuScreen::StageSelect(_)
+        ));
+        assert_eq!(
+            app.world().resource::<PreMatchState>().phase,
+            PreMatchPhase::Inactive
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.world().resource::<PreMatchState>().phase,
+            PreMatchPhase::WaitingForFighters { .. }
+        ));
     }
 
     #[test]

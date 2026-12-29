@@ -317,12 +317,22 @@ impl MenuReducer {
                 _ => {}
             },
             MenuScreen::StageSelect(ctx) => match command {
-                MenuCommand::Left | MenuCommand::Up => {
+                MenuCommand::Left => {
                     state.stage_cursor =
                         (state.stage_cursor + StageRoster::count() - 1) % StageRoster::count();
                 }
-                MenuCommand::Right | MenuCommand::Down => {
+                MenuCommand::Right => {
                     state.stage_cursor = (state.stage_cursor + 1) % StageRoster::count();
+                }
+                MenuCommand::Up => {
+                    let count = StageRoster::count();
+                    let step = 2.min(count);
+                    state.stage_cursor = (state.stage_cursor + count - step) % count;
+                }
+                MenuCommand::Down => {
+                    let count = StageRoster::count();
+                    let step = 2.min(count);
+                    state.stage_cursor = (state.stage_cursor + step) % count;
                 }
                 MenuCommand::Confirm => {
                     let stage_index = state.stage_cursor % StageRoster::count();
@@ -456,6 +466,23 @@ impl MenuReducer {
                     state.cursor = 0;
                 }
             }
+        }
+    }
+
+    pub fn back_to_stage_select(state: &mut MenuShellState) {
+        if let MenuScreen::InMatch(setup) = state.screen.clone() {
+            let ctx = match setup.mode {
+                MatchMode::Arcade => StageSelectContext::Arcade {
+                    p1: setup.p1,
+                    cpu: setup.p2,
+                },
+                MatchMode::Versus => StageSelectContext::Versus {
+                    p1: setup.p1,
+                    p2: setup.p2,
+                },
+            };
+            state.screen = MenuScreen::StageSelect(ctx);
+            state.cursor = 0;
         }
     }
 

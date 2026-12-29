@@ -36,7 +36,6 @@ pub struct FighterReadiness {
     pub(crate) phase: FighterReadinessPhase,
     pub(crate) loaded_assets: usize,
     pub(crate) total_assets: usize,
-    pub(crate) progress_counter: u64,
     pub(crate) failure_reason: Option<String>,
 }
 
@@ -63,10 +62,6 @@ impl FighterReadiness {
 
     pub fn total_assets(&self) -> usize {
         self.total_assets
-    }
-
-    pub fn progress_counter(&self) -> u64 {
-        self.progress_counter
     }
 }
 
