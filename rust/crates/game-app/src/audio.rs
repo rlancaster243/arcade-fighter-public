@@ -31,7 +31,8 @@ struct AudioClipEntry {
 
 #[derive(Debug, Clone)]
 pub struct LoadedSfxClip {
-    pub handle: Handle<AudioSource>,
+    pub uri: String,
+    pub handle: Option<Handle<AudioSource>>,
     pub gain: f32,
     pub looping: bool,
 }
@@ -84,7 +85,7 @@ pub struct SfxBank {
 pub struct AmbientStageAudio;
 
 impl SfxBank {
-    fn from_manifest_bytes(bytes: &[u8], asset_server: &AssetServer) -> Self {
+    fn from_manifest_bytes(bytes: &[u8]) -> Self {
         let Ok(parsed) = serde_json::from_slice::<AudioManifestFile>(bytes) else {
             return Self::default();
         };
@@ -92,12 +93,12 @@ impl SfxBank {
         let mut clips = HashMap::new();
         for entry in parsed.clips {
             let uri = format!("content://Audio/{}", entry.file);
-            let handle: Handle<AudioSource> = asset_server.load(uri);
             let gain = (entry.gain_q8.clamp(0, 512) as f32) / 256.0;
             clips.insert(
                 entry.id,
                 LoadedSfxClip {
-                    handle,
+                    uri,
+                    handle: None,
                     gain,
                     looping: entry.looping,
                 },
@@ -110,11 +111,11 @@ impl SfxBank {
         }
     }
 
-    pub fn load_from_content(content_dir: &Path, asset_server: &AssetServer) -> Self {
+    pub fn load_from_content(content_dir: &Path) -> Self {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = content_dir;
-            Self::from_manifest_bytes(EMBEDDED_AUDIO_MANIFEST, asset_server)
+            Self::from_manifest_bytes(EMBEDDED_AUDIO_MANIFEST)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -123,13 +124,38 @@ impl SfxBank {
             let Ok(bytes) = fs::read(&manifest_path) else {
                 return Self::default();
             };
-            Self::from_manifest_bytes(&bytes, asset_server)
+            Self::from_manifest_bytes(&bytes)
+        }
+    }
+
+    pub fn ensure_loaded(
+        &mut self,
+        clip_id: &str,
+        asset_server: &AssetServer,
+    ) -> Option<Handle<AudioSource>> {
+        let clip = self.clips.get_mut(clip_id)?;
+        Some(
+            clip.handle
+                .get_or_insert_with(|| asset_server.load(clip.uri.clone()))
+                .clone(),
+        )
+    }
+
+    /// Lazily kicks off asset loads for all non-looping combat clips so they are
+    /// ready before the first hit. Stage-specific looping ambient clips (such as
+    /// `ambient_bells`) remain unloaded until their stage is actually active.
+    pub fn preload_combat_clips(&mut self, asset_server: &AssetServer) {
+        for clip in self.clips.values_mut() {
+            if !clip.looping && clip.handle.is_none() {
+                clip.handle = Some(asset_server.load(clip.uri.clone()));
+            }
         }
     }
 
     pub fn play_clip(
-        &self,
+        &mut self,
         commands: &mut Commands,
+        asset_server: &AssetServer,
         clip_id: &str,
         master_volume: f32,
         audio_unlocked: bool,
@@ -137,15 +163,18 @@ impl SfxBank {
         if !audio_unlocked {
             return;
         }
-        let Some(clip) = self.clips.get(clip_id) else {
+        let Some(gain) = self.clips.get(clip_id).map(|clip| clip.gain) else {
             return;
         };
-        let linear = (clip.gain * master_volume).clamp(0.0, 2.0);
+        let linear = (gain * master_volume).clamp(0.0, 2.0);
         if linear <= 0.001 {
             return;
         }
+        let Some(handle) = self.ensure_loaded(clip_id, asset_server) else {
+            return;
+        };
         commands.spawn((
-            AudioPlayer::new(clip.handle.clone()),
+            AudioPlayer::new(handle),
             PlaybackSettings {
                 mode: PlaybackMode::Despawn,
                 volume: Volume::Linear(linear),
@@ -190,9 +219,11 @@ pub fn clip_id_for_event(
 }
 
 /// Spawns or swaps looping stage ambient audio (e.g. `ambient_bells` on `stage2`).
+#[allow(clippy::too_many_arguments)]
 pub fn sync_stage_ambient(
     commands: &mut Commands,
     bank: &mut SfxBank,
+    asset_server: &AssetServer,
     ambient_query: &Query<Entity, With<AmbientStageAudio>>,
     stage_id: Option<&str>,
     master_volume: f32,
@@ -212,14 +243,21 @@ pub fn sync_stage_ambient(
     bank.active_ambient_stage = desired.clone();
 
     if desired.as_deref() == Some("stage2") {
-        if let Some(clip) = bank.clips.get("ambient_bells") {
-            let linear = (clip.gain * master_volume * 0.65).clamp(0.0, 1.5);
-            if linear > 0.001 {
+        let Some((gain, looping)) = bank
+            .clips
+            .get("ambient_bells")
+            .map(|clip| (clip.gain, clip.looping))
+        else {
+            return;
+        };
+        let linear = (gain * master_volume * 0.65).clamp(0.0, 1.5);
+        if linear > 0.001 {
+            if let Some(handle) = bank.ensure_loaded("ambient_bells", asset_server) {
                 commands.spawn((
                     AmbientStageAudio,
-                    AudioPlayer::new(clip.handle.clone()),
+                    AudioPlayer::new(handle),
                     PlaybackSettings {
-                        mode: if clip.looping {
+                        mode: if looping {
                             PlaybackMode::Loop
                         } else {
                             PlaybackMode::Once
@@ -243,7 +281,27 @@ mod tests {
         ComboScaling, ContentPaths, GameEvent, GameEventKind, GameSnapshot, PlayerSlot,
     };
 
-    use super::clip_id_for_event;
+    use super::{SfxBank, clip_id_for_event};
+
+    #[test]
+    fn manifest_parses_all_clips_lazily_without_eager_handles() {
+        let bytes = include_bytes!("../../../../Content/Audio/manifest.json");
+        let bank = SfxBank::from_manifest_bytes(bytes);
+        assert_eq!(bank.clips.len(), 11);
+        for (id, clip) in &bank.clips {
+            assert!(
+                clip.handle.is_none(),
+                "clip {id} should not eagerly load a Handle<AudioSource>"
+            );
+            assert!(
+                clip.uri.starts_with("content://Audio/"),
+                "clip {id} has unexpected uri {}",
+                clip.uri
+            );
+        }
+        assert!(bank.clips["ambient_bells"].looping);
+        assert!(!bank.clips["hit_light"].looping);
+    }
 
     #[test]
     fn hit_sound_follows_strength_not_scaled_damage() {

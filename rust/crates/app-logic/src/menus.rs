@@ -137,6 +137,18 @@ pub enum CharacterSelectContext {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StageSelectContext {
+    Arcade {
+        p1: FighterPick,
+        cpu: FighterPick,
+    },
+    Versus {
+        p1: FighterPick,
+        p2: FighterPick,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SettingsPane {
     #[default]
@@ -152,6 +164,7 @@ pub enum MenuScreen {
     ArcadeLadder,
     VersusSetup,
     CharacterSelect(CharacterSelectContext),
+    StageSelect(StageSelectContext),
     InMatch(MatchSetup),
     MatchPaused(MatchSetup),
     Result(MatchResultSummary),
@@ -261,13 +274,6 @@ impl MenuReducer {
                 MenuCommand::Right => {
                     state.character_cursor = (state.character_cursor + 1) % FighterRoster::count();
                 }
-                MenuCommand::Up => {
-                    state.stage_cursor =
-                        (state.stage_cursor + StageRoster::count() - 1) % StageRoster::count();
-                }
-                MenuCommand::Down => {
-                    state.stage_cursor = (state.stage_cursor + 1) % StageRoster::count();
-                }
                 MenuCommand::Back => {
                     state.screen = MenuScreen::MainMenu;
                     state.cursor = 0;
@@ -277,14 +283,9 @@ impl MenuReducer {
                     match ctx {
                         CharacterSelectContext::Arcade { .. } => {
                             let opp = FighterPick::from_index((pick.roster_index + 1) as isize);
-                            let run = ArcadeRunState::new();
-                            state.screen = MenuScreen::InMatch(MatchSetup {
-                                mode: MatchMode::Arcade,
+                            state.screen = MenuScreen::StageSelect(StageSelectContext::Arcade {
                                 p1: pick,
-                                p2: opp,
-                                stage_index: state.stage_cursor % StageRoster::count(),
-                                arcade_run: Some(run),
-                                difficulty: ArcadeRunState::difficulty_for_opponent(0),
+                                cpu: opp,
                             });
                             state.cursor = 0;
                         }
@@ -305,11 +306,45 @@ impl MenuReducer {
                             ..
                         } => {
                             let p1_pick = p1.unwrap_or_else(|| FighterPick::from_index(0));
-                            state.screen = MenuScreen::InMatch(MatchSetup {
-                                mode: MatchMode::Versus,
+                            state.screen = MenuScreen::StageSelect(StageSelectContext::Versus {
                                 p1: p1_pick,
                                 p2: pick,
-                                stage_index: state.stage_cursor % StageRoster::count(),
+                            });
+                            state.cursor = 0;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            MenuScreen::StageSelect(ctx) => match command {
+                MenuCommand::Left | MenuCommand::Up => {
+                    state.stage_cursor =
+                        (state.stage_cursor + StageRoster::count() - 1) % StageRoster::count();
+                }
+                MenuCommand::Right | MenuCommand::Down => {
+                    state.stage_cursor = (state.stage_cursor + 1) % StageRoster::count();
+                }
+                MenuCommand::Confirm => {
+                    let stage_index = state.stage_cursor % StageRoster::count();
+                    match ctx {
+                        StageSelectContext::Arcade { p1, cpu } => {
+                            let run = ArcadeRunState::new();
+                            state.screen = MenuScreen::InMatch(MatchSetup {
+                                mode: MatchMode::Arcade,
+                                p1,
+                                p2: cpu,
+                                stage_index,
+                                arcade_run: Some(run),
+                                difficulty: ArcadeRunState::difficulty_for_opponent(0),
+                            });
+                            state.cursor = 0;
+                        }
+                        StageSelectContext::Versus { p1, p2 } => {
+                            state.screen = MenuScreen::InMatch(MatchSetup {
+                                mode: MatchMode::Versus,
+                                p1,
+                                p2,
+                                stage_index,
                                 arcade_run: None,
                                 difficulty: Difficulty::Normal,
                             });
@@ -317,6 +352,26 @@ impl MenuReducer {
                         }
                     }
                 }
+                MenuCommand::Back => match ctx {
+                    StageSelectContext::Arcade { p1, .. } => {
+                        state.character_cursor = p1.roster_index;
+                        state.screen =
+                            MenuScreen::CharacterSelect(CharacterSelectContext::Arcade {
+                                player_fighter: p1,
+                            });
+                        state.cursor = 0;
+                    }
+                    StageSelectContext::Versus { p1, p2 } => {
+                        state.character_cursor = p2.roster_index;
+                        state.screen =
+                            MenuScreen::CharacterSelect(CharacterSelectContext::Versus {
+                                selecting: PlayerSlot::P2,
+                                p1: Some(p1),
+                                p2: Some(p2),
+                            });
+                        state.cursor = 0;
+                    }
+                },
                 _ => {}
             },
             MenuScreen::InMatch(setup) => {

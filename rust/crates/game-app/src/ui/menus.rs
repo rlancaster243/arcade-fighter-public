@@ -3,7 +3,7 @@
 
 use app_logic::{
     ArcadeRunState, CharacterSelectContext, FighterRoster, MatchMode, MatchResultSummary,
-    MatchSetup, MenuScreen, MenuShellState, SettingsPane,
+    MatchSetup, MenuScreen, MenuShellState, SettingsPane, StageRoster, StageSelectContext,
 };
 use bevy::prelude::*;
 use fight_core::{Difficulty, MatchRules, PlayerSlot};
@@ -93,6 +93,7 @@ pub fn headline(menu: &MenuShellState) -> &'static str {
                 PlayerSlot::P2 => "P2 CHOOSE YOUR FIGHTER",
             }
         }
+        MenuScreen::StageSelect(_) => "CHOOSE STAGE",
         MenuScreen::MatchPaused(_) => "PAUSED",
         MenuScreen::Result(_) => "MATCH RESULT",
         MenuScreen::Settings(_) => "SETTINGS",
@@ -119,6 +120,7 @@ pub fn description(menu: &MenuShellState) -> String {
                 .tagline
                 .into_owned()
         }
+        MenuScreen::StageSelect(_) => stage_name_for_index(menu.stage_cursor).into(),
         MenuScreen::MatchPaused(_) => item(&PAUSE_ITEMS),
         MenuScreen::Result(_) => item(&RESULT_ITEMS),
         MenuScreen::Settings(_) => "Current settings and default controls.".into(),
@@ -207,6 +209,7 @@ fn scrim_alpha(screen: &MenuScreen) -> f32 {
     match screen {
         MenuScreen::Title => 0.28,
         MenuScreen::MainMenu | MenuScreen::CharacterSelect(_) => 0.38,
+        MenuScreen::StageSelect(_) => 0.34,
         MenuScreen::Result(_) => 0.30,
         MenuScreen::InMatch(_) => 0.0,
         _ => 0.55,
@@ -238,6 +241,7 @@ fn build_screen(
             MenuScreen::Title => title_screen(p, menu),
             MenuScreen::MainMenu => main_menu(p, menu),
             MenuScreen::CharacterSelect(ctx) => character_select(p, menu, ctx, asset_server),
+            MenuScreen::StageSelect(ctx) => stage_select_screen(p, menu, ctx),
             MenuScreen::MatchPaused(setup) => pause_screen(p, menu, setup),
             MenuScreen::Result(summary) => result_screen(p, menu, summary),
             MenuScreen::Settings(pane) => settings_screen(p, menu, *pane),
@@ -246,6 +250,145 @@ fn build_screen(
             MenuScreen::RematchPrompt(setup) => rematch_screen(p, menu, setup),
             MenuScreen::InMatch(_) => {}
         });
+}
+
+fn stage_select_screen(
+    p: &mut ChildSpawnerCommands,
+    menu: &MenuShellState,
+    ctx: &StageSelectContext,
+) {
+    let (mode_label, p1, opp_label, opp) = match ctx {
+        StageSelectContext::Arcade { p1, cpu } => ("ARCADE", p1, "CPU", cpu),
+        StageSelectContext::Versus { p1, p2 } => ("VERSUS", p1, "P2", p2),
+    };
+    let p1_profile = fighter_profile(&p1.id);
+    let opp_profile = fighter_profile(&opp.id);
+    let p1_name: &str = &p1_profile.name;
+    let opp_name: &str = &opp_profile.name;
+    let count = StageRoster::count().max(1);
+    let selected = menu.stage_cursor % count;
+
+    p.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::Center,
+        row_gap: px(8.0),
+        padding: UiRect::axes(px(12.0), px(4.0)),
+        max_width: px(560.0),
+        ..default()
+    })
+    .with_children(|col| {
+        col.spawn((
+            MenuTitleText,
+            Text::new(headline(menu)),
+            TextFont::from_font_size(20.0),
+            TextColor(GOLD),
+        ));
+
+        col.spawn((
+            MenuBodyText,
+            Text::new(description(menu)),
+            TextFont::from_font_size(14.0),
+            TextColor(Color::srgb(0.84, 0.87, 0.92)),
+        ));
+
+        col.spawn((
+            Node {
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                padding: UiRect::axes(px(10.0), px(4.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..row(8.0)
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(EDGE),
+        ))
+        .with_children(|r| {
+            badge(r, mode_label, 11.0, EDGE, WHITE);
+            badge(r, "P1", 11.0, GOLD, INK);
+            r.spawn(label(p1_name, 14.0, WHITE));
+            r.spawn(label("VS", 12.0, GOLD));
+            badge(r, opp_label, 11.0, RED, WHITE);
+            r.spawn(label(opp_name, 14.0, WHITE));
+        });
+
+        col.spawn(Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: px(8.0),
+            ..default()
+        })
+        .with_children(|grid| {
+            for (row_idx, chunk) in StageRoster::ENTRIES.chunks(2).enumerate() {
+                grid.spawn(Node {
+                    justify_content: JustifyContent::Center,
+                    ..row(10.0)
+                })
+                .with_children(|r| {
+                    for (col_idx, _entry) in chunk.iter().enumerate() {
+                        let idx = row_idx * 2 + col_idx;
+                        let is_selected = idx == selected;
+                        let border_w = if is_selected { 2.5 } else { 1.0 };
+                        let bg = if is_selected {
+                            Color::srgba(0.22, 0.18, 0.08, 0.92)
+                        } else {
+                            PANEL
+                        };
+                        let border_col = if is_selected { GOLD } else { EDGE };
+                        let num_col = if is_selected {
+                            GOLD
+                        } else {
+                            Color::srgb(0.68, 0.72, 0.78)
+                        };
+                        let name_col = if is_selected {
+                            WHITE
+                        } else {
+                            Color::srgb(0.84, 0.86, 0.90)
+                        };
+                        let stage_num = format!("STAGE 0{}", idx + 1);
+
+                        let mut card_cmd = r.spawn((
+                            Node {
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(3.0),
+                                width: px(224.0),
+                                padding: UiRect::axes(px(12.0), px(7.0)),
+                                border: UiRect::all(px(border_w)),
+                                border_radius: BorderRadius::all(px(6.0)),
+                                ..default()
+                            },
+                            BackgroundColor(bg),
+                            BorderColor::all(border_col),
+                        ));
+                        if is_selected {
+                            card_cmd.insert(FocusPop);
+                        }
+                        card_cmd.with_children(|c| {
+                            c.spawn(Node {
+                                align_items: AlignItems::Center,
+                                justify_content: JustifyContent::SpaceBetween,
+                                ..row(6.0)
+                            })
+                            .with_children(|top| {
+                                top.spawn(label(stage_num.as_str(), 11.0, num_col));
+                                if is_selected {
+                                    badge(top, "SELECTED", 10.0, GOLD, INK);
+                                }
+                            });
+                            c.spawn(label(stage_name_for_index(idx), 15.0, name_col));
+                        });
+                    }
+                });
+            }
+        });
+
+        col.spawn(label(
+            "LEFT/RIGHT/UP/DOWN: STAGE  ENTER: FIGHT  ESC: BACK",
+            12.0,
+            Color::srgb(0.76, 0.80, 0.86),
+        ));
+    });
 }
 
 fn title_screen(p: &mut ChildSpawnerCommands, menu: &MenuShellState) {

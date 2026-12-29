@@ -1,0 +1,27 @@
+/*.glb
+  Content-Type: model/gltf-binary
+  Cache-Control: public, max-age=3600
+
+/assets/*
+  Cache-Control: public, max-age=3600
+
+/*.wasm
+  Content-Type: application/wasm
+
+/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/game-app.*.js
+  Content-Type: application/javascript; charset=utf-8
+  Cache-Control: public, max-age=31536000, immutable
+
+/game-app_bg.*.wasm.br
+  Content-Type: application/octet-stream
+  Cache-Control: public, max-age=31536000, immutable
+
+/game-app_bg.*.wasm.gz
+  Content-Type: application/gzip
+  Cache-Control: public, max-age=31536000, immutable

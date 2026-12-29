@@ -967,3 +967,63 @@ fn wp5_travel_subpixel_placement_on_both_sides_of_zero() {
         }
     }
 }
+
+#[test]
+fn empty_snapshot_spawns_no_fighters_and_readiness_is_idle() {
+    let mut app = App::new();
+    app.add_plugins((
+        bevy::MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        ArcadeRenderPlugin,
+    ));
+    app.init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<Image>()
+        .init_asset::<bevy::gltf::Gltf>()
+        .init_asset::<AnimationClip>()
+        .init_asset::<AnimationGraph>();
+
+    let mut snap = snapshot();
+    snap.stage_id = "rooftop".into();
+    snap.fighters = Vec::new();
+    app.insert_resource(LatestRenderSnapshot(Some(snap)));
+
+    app.update();
+
+    assert_eq!(
+        app.world().resource::<FighterReadiness>().phase(),
+        FighterReadinessPhase::Idle
+    );
+    let fighter_count = app
+        .world_mut()
+        .query::<&fighter::Fighter>()
+        .iter(app.world())
+        .count();
+    assert_eq!(fighter_count, 0);
+}
+
+#[test]
+fn no_meshy_root_marks_fighters_ready_immediately() {
+    let mut app = App::new();
+    app.add_plugins((
+        bevy::MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        ArcadeRenderPlugin,
+    ));
+    app.init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<Image>()
+        .init_asset::<bevy::gltf::Gltf>()
+        .init_asset::<AnimationClip>()
+        .init_asset::<AnimationGraph>();
+
+    let snap = snapshot();
+    assert_eq!(snap.fighters.len(), 2);
+    app.insert_resource(MeshyAssetRootResource(None));
+    app.insert_resource(LatestRenderSnapshot(Some(snap)));
+
+    app.update();
+
+    assert!(app.world().resource::<FighterReadiness>().all_ready());
+}
+

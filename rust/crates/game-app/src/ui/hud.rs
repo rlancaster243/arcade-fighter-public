@@ -631,10 +631,12 @@ pub fn sync_hud(
             HudPart::CrestPortrait(s) => {
                 if let Some(server) = asset_server.as_deref() {
                     let fid = frame.sides[s].fighter_id.as_str();
-                    if let Some(mut img) = image_node {
-                        if loaded_portraits[s].as_deref() != Some(fid) {
-                            img.image = server.load(format!("content://UI/portraits/{fid}.png"));
-                            loaded_portraits[s] = Some(fid.to_string());
+                    if !fid.is_empty() {
+                        if let Some(mut img) = image_node {
+                            if loaded_portraits[s].as_deref() != Some(fid) {
+                                img.image = server.load(format!("content://UI/portraits/{fid}.png"));
+                                loaded_portraits[s] = Some(fid.to_string());
+                            }
                         }
                     }
                     // `Inherited`, not `Visible`: `Visible` ignores the hidden HUD container and
@@ -741,7 +743,7 @@ pub fn sync_combos(
 fn banner_color(cue: BannerCue) -> Color {
     match cue {
         BannerCue::Ko | BannerCue::DoubleKo | BannerCue::TimeOver => RED,
-        BannerCue::Wins(slot) => SIDE[usize::from(slot).min(1)],
+        BannerCue::Wins(slot) | BannerCue::RoundWins(slot) => SIDE[usize::from(slot).min(1)],
         _ => GOLD,
     }
 }
@@ -795,7 +797,7 @@ pub fn sync_banner(
         }
     }
     let sub = match (cue, &ui.frame) {
-        (BannerCue::Wins(slot), Some(f)) => {
+        (BannerCue::Wins(slot) | BannerCue::RoundWins(slot), Some(f)) => {
             fighter_profile(&f.sides[usize::from(slot).min(1)].fighter_id)
                 .name
                 .into_owned()
