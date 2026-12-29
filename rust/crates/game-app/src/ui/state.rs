@@ -268,6 +268,8 @@ pub enum BannerCue {
     Ko,
     DoubleKo,
     TimeOver,
+    RoundWins(u8),
+    RoundDraw,
     Wins(u8),
     Draw,
 }
@@ -281,21 +283,24 @@ impl BannerCue {
             Self::Ko => "K.O.".into(),
             Self::DoubleKo => "DOUBLE K.O.".into(),
             Self::TimeOver => "TIME OVER".into(),
+            Self::RoundWins(slot) => format!("P{} WINS ROUND", slot + 1),
+            Self::RoundDraw => "ROUND DRAW".into(),
             Self::Wins(slot) => format!("P{} WINS!", slot + 1),
             Self::Draw => "DRAW GAME".into(),
         }
     }
 
     /// Seconds on screen. The fighters are live behind every banner, so cues stay brief: 1.0s for
-    /// the match intro, 1.4s for a whole round transition. Match verdicts stay up until the match
-    /// view is left.
+    /// the match intro, <= 2.0s for a whole round transition. Match verdicts stay up until the
+    /// match view is left.
     pub fn duration(self) -> f32 {
         match self {
-            Self::Round(1) => 0.55,
-            Self::Round(_) | Self::FinalRound => 0.45,
-            Self::Fight { opening: true } => 0.45,
-            Self::Fight { opening: false } => 0.40,
-            Self::Ko | Self::DoubleKo | Self::TimeOver => 0.55,
+            Self::Round(1) => 0.80,
+            Self::Round(_) | Self::FinalRound => 0.40,
+            Self::Fight { opening: true } => 0.70,
+            Self::Fight { opening: false } => 0.30,
+            Self::Ko | Self::DoubleKo | Self::TimeOver => 0.40,
+            Self::RoundWins(_) | Self::RoundDraw => 0.85,
             Self::Wins(_) | Self::Draw => f32::INFINITY,
         }
     }
@@ -390,8 +395,16 @@ impl BannerDirector {
                 self.play([finish, verdict]);
             } else if now.round_number > last.round.round_number {
                 let finish = self.round_finish(&last, frame);
+                let p1_delta = now.p1_rounds_won.saturating_sub(last.round.p1_rounds_won);
+                let p2_delta = now.p2_rounds_won.saturating_sub(last.round.p2_rounds_won);
+                let round_verdict = match (p1_delta, p2_delta) {
+                    (1, 0) => BannerCue::RoundWins(0),
+                    (0, 1) => BannerCue::RoundWins(1),
+                    _ => BannerCue::RoundDraw,
+                };
                 self.play([
                     finish,
+                    round_verdict,
                     Self::round_cue(now),
                     BannerCue::Fight { opening: false },
                 ]);
@@ -521,7 +534,7 @@ impl ArcadeUiState {
             self.bars = [0, 1].map(|s| BarMotion::targets(frame, s));
             self.combos = Default::default();
             self.banner = BannerDirector::default();
-            // Abandoning a match from pause and re-entering resumes it mid-round; no intro then.
+            // Play the opening intro when entering a fresh match.
             if fighting && frame.tick <= 30 {
                 self.banner.start_match(frame);
             }
@@ -736,12 +749,22 @@ mod tests {
         b.observe(&frame(900, 2, (1, 0)));
         assert_eq!(
             drain(&mut b),
-            [BannerCue::Ko, BannerCue::Round(2), NEXT_FIGHT]
+            [
+                BannerCue::Ko,
+                BannerCue::RoundWins(0),
+                BannerCue::Round(2),
+                NEXT_FIGHT,
+            ]
         );
         b.observe(&frame(1800, 3, (1, 1)));
         assert_eq!(
             drain(&mut b),
-            [BannerCue::Ko, BannerCue::FinalRound, NEXT_FIGHT]
+            [
+                BannerCue::Ko,
+                BannerCue::RoundWins(1),
+                BannerCue::FinalRound,
+                NEXT_FIGHT,
+            ]
         );
     }
 
@@ -884,10 +907,120 @@ mod tests {
     #[test]
     fn banner_timing_is_brisk() {
         let total = |cues: &[BannerCue]| cues.iter().map(|c| c.duration()).sum::<f32>();
-        assert!(total(&[BannerCue::Round(1), OPENING_FIGHT]) <= 1.001);
-        assert!(total(&[BannerCue::Ko, BannerCue::Round(2), NEXT_FIGHT]) <= 1.401);
+        assert!((total(&[BannerCue::Round(1), OPENING_FIGHT]) - 1.5).abs() < 0.001);
+        assert!(
+            total(&[
+                BannerCue::Ko,
+                BannerCue::RoundWins(0),
+                BannerCue::Round(2),
+                NEXT_FIGHT,
+            ]) <= 2.001
+        );
+        assert!(
+            total(&[
+                BannerCue::DoubleKo,
+                BannerCue::RoundDraw,
+                BannerCue::FinalRound,
+                NEXT_FIGHT,
+            ]) <= 2.001
+        );
         assert_eq!(BannerCue::Ko.text(), "K.O.");
         assert_eq!(BannerCue::DoubleKo.text(), "DOUBLE K.O.");
+        assert_eq!(BannerCue::RoundWins(0).text(), "P1 WINS ROUND");
+        assert_eq!(BannerCue::RoundWins(1).text(), "P2 WINS ROUND");
+        assert_eq!(BannerCue::RoundDraw.text(), "ROUND DRAW");
+    }
+
+    #[test]
+    fn banner_shows_p1_round_winner_cue_on_ko() {
+        let mut b = BannerDirector::default();
+        b.start_match(&frame(0, 1, (0, 0)));
+        b.observe(&frame(900, 2, (1, 0)));
+        let cues = drain(&mut b);
+        assert_eq!(
+            cues,
+            [
+                BannerCue::Ko,
+                BannerCue::RoundWins(0),
+                BannerCue::Round(2),
+                NEXT_FIGHT,
+            ]
+        );
+        assert!(b.current().is_none());
+        assert_eq!(BannerCue::RoundWins(0).text(), "P1 WINS ROUND");
+        let dur = BannerCue::RoundWins(0).duration();
+        assert!(dur.is_finite() && dur >= 0.8);
+        assert!(cues.iter().map(|c| c.duration()).sum::<f32>() <= 2.0);
+    }
+
+    #[test]
+    fn banner_shows_p2_round_winner_cue_on_ko() {
+        let mut b = BannerDirector::default();
+        b.start_match(&frame(0, 1, (0, 0)));
+        b.observe(&frame(900, 2, (0, 1)));
+        let cues = drain(&mut b);
+        assert_eq!(
+            cues,
+            [
+                BannerCue::Ko,
+                BannerCue::RoundWins(1),
+                BannerCue::Round(2),
+                NEXT_FIGHT,
+            ]
+        );
+        assert!(b.current().is_none());
+        assert_eq!(BannerCue::RoundWins(1).text(), "P2 WINS ROUND");
+        let dur = BannerCue::RoundWins(1).duration();
+        assert!(dur.is_finite() && dur >= 0.8);
+        assert!(cues.iter().map(|c| c.duration()).sum::<f32>() <= 2.0);
+    }
+
+    #[test]
+    fn banner_shows_round_winner_cue_on_timeout_between_rounds() {
+        let mut b = BannerDirector::default();
+        b.start_match(&frame(0, 1, (0, 0)));
+        let mut late = frame(5880, 1, (0, 0));
+        late.hud.timer_seconds = 1;
+        b.observe(&late);
+        late.tick = 5939;
+        b.observe(&late);
+        b.observe(&frame(5940, 2, (1, 0)));
+        let cues = drain(&mut b);
+        assert_eq!(
+            cues,
+            [
+                BannerCue::TimeOver,
+                BannerCue::RoundWins(0),
+                BannerCue::Round(2),
+                NEXT_FIGHT,
+            ]
+        );
+        assert!(b.current().is_none());
+        let dur = BannerCue::RoundWins(0).duration();
+        assert!(dur.is_finite() && dur >= 0.8);
+        assert!(cues.iter().map(|c| c.duration()).sum::<f32>() <= 2.0);
+    }
+
+    #[test]
+    fn banner_shows_round_draw_cue_on_double_ko_between_rounds() {
+        let mut b = BannerDirector::default();
+        b.start_match(&frame(0, 1, (0, 0)));
+        b.observe(&frame(900, 2, (0, 0)));
+        let cues = drain(&mut b);
+        assert_eq!(
+            cues,
+            [
+                BannerCue::DoubleKo,
+                BannerCue::RoundDraw,
+                BannerCue::Round(2),
+                NEXT_FIGHT,
+            ]
+        );
+        assert!(b.current().is_none());
+        assert_eq!(BannerCue::RoundDraw.text(), "ROUND DRAW");
+        let dur = BannerCue::RoundDraw.duration();
+        assert!(dur.is_finite() && dur >= 0.8);
+        assert!(cues.iter().map(|c| c.duration()).sum::<f32>() <= 2.0);
     }
 
     #[test]

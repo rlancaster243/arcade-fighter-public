@@ -13,3 +13,5 @@ DerivedData/
 xcuserdata/
 __pycache__/
 rust/target/
+dist/
+build-web/

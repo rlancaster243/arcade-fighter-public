@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use app_logic::{
     AppPreferences, CharacterSelectContext, FighterPick, FighterRoster, MatchMode,
-    MatchResultSummary, MatchSetup, SettingsPane,
+    MatchResultSummary, MatchSetup, SettingsPane, StageSelectContext,
 };
 use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
 use bevy::time::TimeUpdateStrategy;
@@ -16,7 +16,7 @@ use render_api::{
 };
 
 use super::hud::{BannerRoot, BannerSubtitle, ComboCallout, ComboText, HudPart, NameClip};
-use super::menus::{FighterPanel, HintBar, MenuModal, RosterCard};
+use super::menus::{FighterPanel, HintBar, MenuModal, RosterCard, StageCard};
 use super::theme::{GOLD, SIDE, SOCKET};
 use super::*;
 
@@ -707,6 +707,10 @@ fn every_screen_renders_with_supported_glyphs() {
             p1: None,
             p2: None,
         }),
+        MenuScreen::StageSelect(StageSelectContext::Arcade {
+            p1: FighterPick::from_index(0),
+            cpu: FighterPick::from_index(1),
+        }),
         MenuScreen::MatchPaused(arcade_setup()),
         MenuScreen::Result(MatchResultSummary {
             setup: arcade_setup(),
@@ -770,6 +774,40 @@ fn character_select_fits_mobile_landscape_viewports() {
                 card.min.y >= -1.0 && card.max.y <= h as f32 + 1.0,
                 "{w}x{h} card {idx} vertical overflow: {card:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn stage_select_fits_mobile_landscape_viewports() {
+    for (w, h) in [(852, 393), (667, 375)] {
+        let screen = MenuScreen::StageSelect(StageSelectContext::Arcade {
+            p1: FighterPick::from_index(0),
+            cpu: FighterPick::from_index(1),
+        });
+        let mut ui = Harness::new(screen, None).with_layout(w, h);
+        ui.frames(30);
+        let titles = ui.rects::<MenuTitleText>();
+        assert!(!titles.is_empty(), "{w}x{h} stage select missing title");
+        let bodies = ui.rects::<MenuBodyText>();
+        assert!(!bodies.is_empty(), "{w}x{h} stage select missing body");
+        let cards = ui.rects::<StageCard>();
+        assert_eq!(
+            cards.len(),
+            app_logic::StageRoster::count(),
+            "{w}x{h} stage select card count mismatch"
+        );
+        for (label, rects) in [("title", titles), ("body", bodies), ("card", cards)] {
+            for (idx, rect) in rects.iter().enumerate() {
+                assert!(
+                    rect.min.x >= -1.0 && rect.max.x <= w as f32 + 1.0,
+                    "{w}x{h} stage select {label} {idx} horizontal overflow: {rect:?}"
+                );
+                assert!(
+                    rect.min.y >= -1.0 && rect.max.y <= h as f32 + 1.0,
+                    "{w}x{h} stage select {label} {idx} vertical overflow: {rect:?}"
+                );
+            }
         }
     }
 }

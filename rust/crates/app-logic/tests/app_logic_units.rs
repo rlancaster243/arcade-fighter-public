@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use app_logic::{
-    CombatPresentation, DirectionComposer, FXClock, FXEventInbox, FightCameraMath, FighterPick,
-    FighterRoster, KeyCode, MatchSimulationFactory, MenuCommand, MenuReducer, MenuScreen,
-    MenuShellState, PlayerKeyBindings, RenderSnapshotBuilder, SpriteSelection, StageRoster,
-    ViewScaleMath, WorldToScene,
+    CharacterSelectContext, CombatPresentation, DirectionComposer, FXClock, FXEventInbox,
+    FightCameraMath, FighterPick, FighterRoster, KeyCode, MatchMode, MatchSimulationFactory,
+    MenuCommand, MenuReducer, MenuScreen, MenuShellState, PlayerKeyBindings,
+    RenderSnapshotBuilder, SpriteSelection, StageRoster, StageSelectContext, ViewScaleMath,
+    WorldToScene,
 };
 use fight_core::{
     Button, ComboScaling, ContentPaths, Direction, FighterState, FighterStateKind, Fixed,
@@ -20,6 +21,8 @@ fn menu_reducer_walks_title_to_arcade_match_and_pause() {
     assert_eq!(state.screen, MenuScreen::MainMenu);
     MenuReducer::reduce(&mut state, MenuCommand::Confirm);
     assert!(matches!(state.screen, MenuScreen::CharacterSelect(_)));
+    MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+    assert!(matches!(state.screen, MenuScreen::StageSelect(_)));
     MenuReducer::reduce(&mut state, MenuCommand::Confirm);
     assert!(matches!(state.screen, MenuScreen::InMatch(_)));
     MenuReducer::reduce(&mut state, MenuCommand::Pause);
@@ -160,12 +163,46 @@ fn confirming_each_cursor_picks_that_fighter_and_the_next_opponent() {
             MenuReducer::reduce(&mut state, MenuCommand::Right);
         }
         MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+        let MenuScreen::StageSelect(StageSelectContext::Arcade { p1, cpu }) = &state.screen else {
+            panic!("{id}: expected StageSelect(Arcade), got {:?}", state.screen);
+        };
+        assert_eq!(p1.id, id);
+        assert_eq!(cpu.id, FighterRoster::ENTRIES[(i + 1) % 8]);
+
+        MenuReducer::reduce(&mut state, MenuCommand::Confirm);
         let MenuScreen::InMatch(setup) = &state.screen else {
             panic!("{id}: expected a match, got {:?}", state.screen);
         };
         assert_eq!(setup.p1.id, id);
         assert_eq!(setup.p2.id, FighterRoster::ENTRIES[(i + 1) % 8]);
     }
+}
+
+#[test]
+fn character_select_up_and_down_leave_stage_cursor_unchanged() {
+    let mut state = character_select();
+    state.stage_cursor = 1;
+    MenuReducer::reduce(&mut state, MenuCommand::Up);
+    assert_eq!(state.stage_cursor, 1);
+    MenuReducer::reduce(&mut state, MenuCommand::Down);
+    assert_eq!(state.stage_cursor, 1);
+    assert!(matches!(state.screen, MenuScreen::CharacterSelect(_)));
+
+    // Also verify during Versus CharacterSelect (both P1 and P2).
+    let mut vs = MenuShellState {
+        screen: MenuScreen::MainMenu,
+        cursor: 1,
+        stage_cursor: 2,
+        ..Default::default()
+    };
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm);
+    MenuReducer::reduce(&mut vs, MenuCommand::Up);
+    MenuReducer::reduce(&mut vs, MenuCommand::Down);
+    assert_eq!(vs.stage_cursor, 2);
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // P1 -> P2
+    MenuReducer::reduce(&mut vs, MenuCommand::Up);
+    MenuReducer::reduce(&mut vs, MenuCommand::Down);
+    assert_eq!(vs.stage_cursor, 2);
 }
 
 #[test]
@@ -178,30 +215,115 @@ fn stage_roster_and_live_stage_select_carry_stage_index_into_match() {
     assert_eq!(StageRoster::id(-1), "stage4");
     assert_eq!(StageRoster::id(4), "stage1");
 
-    // Arcade CharacterSelect: Down cycles stage_cursor through all 4 stages and Confirm uses it.
+    // Arcade CharacterSelect -> StageSelect -> Left/Right/Up/Down cycle stage -> Confirm enters InMatch.
     let mut state = character_select();
-    MenuReducer::reduce(&mut state, MenuCommand::Down);
+    MenuReducer::reduce(&mut state, MenuCommand::Right); // pick index 1 ("bruno")
+    MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+    assert!(matches!(
+        state.screen,
+        MenuScreen::StageSelect(StageSelectContext::Arcade { .. })
+    ));
+
+    // Left wraps 0 -> 3; Right wraps 3 -> 0; in the 2-column grid Down/Up move one row (+/-2).
+    MenuReducer::reduce(&mut state, MenuCommand::Left);
+    assert_eq!(state.stage_cursor, 3);
+    MenuReducer::reduce(&mut state, MenuCommand::Right);
+    assert_eq!(state.stage_cursor, 0);
     MenuReducer::reduce(&mut state, MenuCommand::Down);
     assert_eq!(state.stage_cursor, 2);
+    MenuReducer::reduce(&mut state, MenuCommand::Right);
+    assert_eq!(state.stage_cursor, 3);
+    MenuReducer::reduce(&mut state, MenuCommand::Up);
+    assert_eq!(state.stage_cursor, 1);
+    MenuReducer::reduce(&mut state, MenuCommand::Down);
+    assert_eq!(state.stage_cursor, 3);
+    MenuReducer::reduce(&mut state, MenuCommand::Left);
+    assert_eq!(state.stage_cursor, 2);
+
+    // Back on Arcade StageSelect keeps chosen P1 fighter and cursor.
+    MenuReducer::reduce(&mut state, MenuCommand::Back);
+    assert_eq!(state.character_cursor, 1);
+    let MenuScreen::CharacterSelect(CharacterSelectContext::Arcade { player_fighter }) =
+        &state.screen
+    else {
+        panic!("expected CharacterSelect(Arcade), got {:?}", state.screen);
+    };
+    assert_eq!(player_fighter.id, "bruno");
+
+    // Confirm again -> StageSelect -> Confirm enters InMatch on stage 2.
+    MenuReducer::reduce(&mut state, MenuCommand::Confirm);
+    assert!(matches!(
+        state.screen,
+        MenuScreen::StageSelect(StageSelectContext::Arcade { .. })
+    ));
     MenuReducer::reduce(&mut state, MenuCommand::Confirm);
     let MenuScreen::InMatch(setup) = &state.screen else {
         panic!("expected InMatch, got {:?}", state.screen);
     };
+    assert_eq!(setup.mode, MatchMode::Arcade);
+    assert_eq!(setup.p1.id, "bruno");
+    assert_eq!(setup.p2.id, "ilse");
     assert_eq!(setup.stage_index, 2);
+}
 
-    // VersusSetup: Right cycles stage_cursor and Confirm carries it into Versus P1/P2 -> InMatch.
+#[test]
+fn versus_stage_select_back_preserves_p1_and_p2_then_confirms_into_match() {
     let mut vs = MenuShellState {
-        screen: MenuScreen::VersusSetup,
+        screen: MenuScreen::MainMenu,
+        cursor: 1,
         ..Default::default()
     };
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // Versus CharacterSelect P1
+    MenuReducer::reduce(&mut vs, MenuCommand::Right);
+    MenuReducer::reduce(&mut vs, MenuCommand::Right); // P1 = index 2 ("ilse")
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // Lock P1, move to P2
+
+    MenuReducer::reduce(&mut vs, MenuCommand::Right);
+    MenuReducer::reduce(&mut vs, MenuCommand::Right);
+    MenuReducer::reduce(&mut vs, MenuCommand::Right); // P2 = index 5 ("vance")
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // Open StageSelect
+
+    let MenuScreen::StageSelect(StageSelectContext::Versus { p1, p2 }) = &vs.screen else {
+        panic!("expected StageSelect(Versus), got {:?}", vs.screen);
+    };
+    assert_eq!(p1.id, "ilse");
+    assert_eq!(p2.id, "vance");
+
+    // Pick stage 3 via Left wrap, then go Back to CharacterSelect.
     MenuReducer::reduce(&mut vs, MenuCommand::Left);
     assert_eq!(vs.stage_cursor, 3);
+    MenuReducer::reduce(&mut vs, MenuCommand::Back);
+
+    assert_eq!(vs.character_cursor, 5);
+    let MenuScreen::CharacterSelect(CharacterSelectContext::Versus {
+        selecting: PlayerSlot::P2,
+        p1: Some(locked_p1),
+        ..
+    }) = &vs.screen
+    else {
+        panic!(
+            "expected CharacterSelect(Versus P2 with locked P1), got {:?}",
+            vs.screen
+        );
+    };
+    assert_eq!(locked_p1.id, "ilse");
+
+    // Confirm without moving cursor returns to StageSelect preserving both P1 and P2.
     MenuReducer::reduce(&mut vs, MenuCommand::Confirm);
-    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // P1
-    MenuReducer::reduce(&mut vs, MenuCommand::Confirm); // P2
+    let MenuScreen::StageSelect(StageSelectContext::Versus { p1, p2 }) = &vs.screen else {
+        panic!("expected StageSelect(Versus), got {:?}", vs.screen);
+    };
+    assert_eq!(p1.id, "ilse");
+    assert_eq!(p2.id, "vance");
+
+    // Confirm on StageSelect enters Versus InMatch on stage 3.
+    MenuReducer::reduce(&mut vs, MenuCommand::Confirm);
     let MenuScreen::InMatch(vs_setup) = &vs.screen else {
         panic!("expected Versus InMatch, got {:?}", vs.screen);
     };
+    assert_eq!(vs_setup.mode, MatchMode::Versus);
+    assert_eq!(vs_setup.p1.id, "ilse");
+    assert_eq!(vs_setup.p2.id, "vance");
     assert_eq!(vs_setup.stage_index, 3);
 }
 

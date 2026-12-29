@@ -22,6 +22,57 @@ impl Default for MeshyManifestResource {
 #[derive(Resource, Default, Clone)]
 pub struct MeshyAssetRootResource(pub Option<PathBuf>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FighterReadinessPhase {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+#[derive(Resource, Debug, Clone, Default)]
+pub struct FighterReadiness {
+    pub(crate) phase: FighterReadinessPhase,
+    pub(crate) loaded_assets: usize,
+    pub(crate) total_assets: usize,
+    pub(crate) failure_reason: Option<String>,
+}
+
+impl FighterReadiness {
+    pub fn phase(&self) -> FighterReadinessPhase {
+        self.phase
+    }
+
+    pub fn all_ready(&self) -> bool {
+        self.phase == FighterReadinessPhase::Ready
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.phase == FighterReadinessPhase::Failed
+    }
+
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.failure_reason.as_deref()
+    }
+
+    pub fn loaded_assets(&self) -> usize {
+        self.loaded_assets
+    }
+
+    pub fn total_assets(&self) -> usize {
+        self.total_assets
+    }
+}
+
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct FighterPreloadRequest {
+    pub targets: Vec<(String, render_api::FighterSkinId)>,
+}
+
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct FighterLoadRetry(pub u64);
+
 mod arena;
 mod effects;
 mod fighter;
@@ -38,12 +89,18 @@ impl Plugin for ArcadeRenderPlugin {
         app.init_resource::<LatestRenderSnapshot>()
             .init_resource::<MeshyManifestResource>()
             .init_resource::<MeshyAssetRootResource>()
+            .init_resource::<FighterReadiness>()
+            .init_resource::<FighterPreloadRequest>()
+            .init_resource::<FighterLoadRetry>()
+            .init_resource::<fighter::PreloadedFighterAssets>()
+            .init_resource::<fighter::LastRetryNonce>()
             .add_systems(Startup, arena::camera)
             // Read the complete snapshot after the host's Update systems.
             .add_systems(
                 PostUpdate,
                 (
                     arena::track,
+                    fighter::preload.run_if(resource_exists::<AssetServer>),
                     (arena::stage, fighter::sync, effects::sync)
                         .run_if(resource_exists::<Assets<Mesh>>)
                         .run_if(resource_exists::<Assets<StandardMaterial>>),
@@ -51,6 +108,7 @@ impl Plugin for ArcadeRenderPlugin {
                     fighter::bind
                         .run_if(resource_exists::<Assets<Gltf>>)
                         .run_if(resource_exists::<Assets<AnimationGraph>>),
+                    fighter::readiness,
                     motion::body,
                     motion::advance,
                     fighter::sample.run_if(resource_exists::<Assets<AnimationClip>>),

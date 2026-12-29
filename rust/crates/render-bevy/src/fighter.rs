@@ -646,3 +646,227 @@ pub(super) fn materials(
         }
     }
 }
+
+use bevy::asset::{LoadState, RecursiveDependencyLoadState};
+
+struct PreloadedEntry {
+    _scene: WorldAssetRoot,
+    _clips: Vec<Handle<Gltf>>,
+    _textures: Option<[Handle<Image>; 3]>,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct PreloadedFighterAssets {
+    entries: std::collections::HashMap<(String, FighterSkinId), PreloadedEntry>,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct LastRetryNonce(pub(crate) u64);
+
+pub(crate) fn preload(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    root: Res<MeshyAssetRootResource>,
+    manifest: Res<MeshyManifestResource>,
+    req: Res<FighterPreloadRequest>,
+    retry: Res<FighterLoadRetry>,
+    mut last_retry: ResMut<LastRetryNonce>,
+    mut cache: ResMut<PreloadedFighterAssets>,
+    existing: Query<Entity, With<Fighter>>,
+) {
+    let retrying = retry.0 != last_retry.0;
+    if retrying {
+        last_retry.0 = retry.0;
+        cache.entries.clear();
+        for e in &existing {
+            commands.entity(e).despawn();
+        }
+    }
+    cache.entries.retain(|k, _| req.targets.contains(k));
+    if root.0.is_some() {
+        let mut reloaded = std::collections::HashSet::new();
+        for (id, skin) in &req.targets {
+            let key = (id.clone(), *skin);
+            if cache.entries.contains_key(&key) {
+                continue;
+            }
+            let Some(entry) = manifest.0.fighter(id) else {
+                continue;
+            };
+            let Some(scene_uri) = meshy_asset_uri(root.0.as_deref(), &entry.glb_path) else {
+                continue;
+            };
+            if retrying {
+                if reloaded.insert(scene_uri.clone()) {
+                    server.reload(scene_uri.clone());
+                }
+                for anim_path in &entry.anim_glb_paths {
+                    let Some(uri) = meshy_asset_uri(root.0.as_deref(), anim_path) else {
+                        continue;
+                    };
+                    if reloaded.insert(uri.clone()) {
+                        server.reload(uri);
+                    }
+                }
+                if *skin == FighterSkinId::Alternate {
+                    if let Some(t) = entry.p2_textures.as_ref() {
+                        for tex_path in [&t.basecolor, &t.metallic_roughness, &t.normal] {
+                            let Some(uri) = meshy_asset_uri(root.0.as_deref(), tex_path) else {
+                                continue;
+                            };
+                            if reloaded.insert(uri.clone()) {
+                                server.reload(uri);
+                            }
+                        }
+                    }
+                }
+            }
+            let _scene = meshy::scene(&server, scene_uri);
+            let _clips = entry
+                .anim_glb_paths
+                .iter()
+                .filter_map(|p| {
+                    let uri = meshy_asset_uri(root.0.as_deref(), p)?;
+                    let handle = if p == &entry.glb_path {
+                        server
+                            .load_builder()
+                            .with_settings(meshy::primary_glb_settings)
+                            .load(uri)
+                    } else {
+                        server
+                            .load_builder()
+                            .with_settings(meshy::secondary_anim_glb_settings)
+                            .load(uri)
+                    };
+                    Some(handle)
+                })
+                .collect();
+            let _textures = if *skin == FighterSkinId::Alternate {
+                textures(&server, &root, entry)
+            } else {
+                None
+            };
+            cache.entries.insert(
+                key,
+                PreloadedEntry {
+                    _scene,
+                    _clips,
+                    _textures,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn readiness(
+    server: Option<Res<AssetServer>>,
+    snap: Res<LatestRenderSnapshot>,
+    root: Res<MeshyAssetRootResource>,
+    manifest: Res<MeshyManifestResource>,
+    fighters: Query<(
+        &Fighter,
+        Option<&WorldAssetRoot>,
+        Option<&ClipBundles>,
+        Option<&Bundles>,
+    )>,
+    mut out: ResMut<FighterReadiness>,
+) {
+    if snap.0.as_ref().is_none_or(|s| s.fighters.is_empty()) {
+        out.phase = FighterReadinessPhase::Idle;
+        out.loaded_assets = 0;
+        out.total_assets = 0;
+        out.failure_reason = None;
+        return;
+    }
+    if root.0.is_none() || server.is_none() {
+        out.phase = FighterReadinessPhase::Ready;
+        out.loaded_assets = 0;
+        out.total_assets = 0;
+        out.failure_reason = None;
+        return;
+    }
+    let server = server.unwrap();
+    let snap = snap.0.as_ref().unwrap();
+
+    let mut total: usize = 0;
+    let mut loaded: usize = 0;
+    let mut all_bound = true;
+    let mut failed = false;
+    let mut failure_reason: Option<String> = None;
+
+    for f in &snap.fighters {
+        if manifest.0.fighter(&f.fighter_id).is_none() {
+            continue;
+        }
+        let found = fighters
+            .iter()
+            .find(|(e, _, _, _)| e.slot == f.slot && e.id == f.fighter_id && e.skin == f.skin);
+        let Some((e, scene_root, clip_bundles, bundles)) = found else {
+            total += 1;
+            all_bound = false;
+            continue;
+        };
+
+        if let Some(r) = scene_root {
+            total += 1;
+            match server.get_recursive_dependency_load_state(&r.0) {
+                Some(RecursiveDependencyLoadState::Loaded) => loaded += 1,
+                Some(RecursiveDependencyLoadState::Failed(err)) => {
+                    failed = true;
+                    if failure_reason.is_none() {
+                        failure_reason = Some(format!("{err}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(clips) = clip_bundles {
+            for h in &clips.0 {
+                total += 1;
+                match server.get_load_state(h.1.id()) {
+                    Some(LoadState::Loaded) => loaded += 1,
+                    Some(LoadState::Failed(err)) => {
+                        failed = true;
+                        if failure_reason.is_none() {
+                            failure_reason = Some(format!("{err}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(tex) = &e.textures {
+            for h in tex {
+                total += 1;
+                match server.get_load_state(h.id()) {
+                    Some(LoadState::Loaded) => loaded += 1,
+                    Some(LoadState::Failed(err)) => {
+                        failed = true;
+                        if failure_reason.is_none() {
+                            failure_reason = Some(format!("{err}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(b) = bundles {
+            if !b.0.is_empty() {
+                all_bound = false;
+            }
+        }
+    }
+
+    let next_phase = if failed {
+        FighterReadinessPhase::Failed
+    } else if all_bound && loaded >= total {
+        FighterReadinessPhase::Ready
+    } else {
+        FighterReadinessPhase::Loading
+    };
+
+    out.phase = next_phase;
+    out.loaded_assets = loaded;
+    out.total_assets = total;
+    out.failure_reason = if failed { failure_reason } else { None };
+}

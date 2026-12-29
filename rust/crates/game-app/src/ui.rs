@@ -7,9 +7,12 @@
 
 mod hud;
 mod menus;
+pub mod prematch;
 mod roster;
 mod state;
 mod theme;
+
+pub use prematch::{PreMatchPhase, PreMatchState};
 
 use app_logic::{MenuScreen, MenuShellState};
 use bevy::camera::visibility::VisibilitySystems;
@@ -70,6 +73,7 @@ pub struct MenuBodyText;
 
 pub fn setup_ui_overlay(mut commands: Commands, mut schedules: ResMut<Schedules>) {
     commands.init_resource::<ArcadeUiState>();
+    commands.init_resource::<PreMatchState>();
     detect_touch_controls(commands.reborrow());
     commands
         .spawn((UiOverlayRoot, theme::cover()))
@@ -77,6 +81,7 @@ pub fn setup_ui_overlay(mut commands: Commands, mut schedules: ResMut<Schedules>
             hud::spawn_hud(root);
             menus::spawn_menu_panel(root);
         });
+    commands.run_system_cached(prematch::setup_overlay);
 
     // Only the running schedule is checked out of `Schedules`, so PostUpdate can be extended from
     // Startup and first runs with these systems later in this same frame.
@@ -90,6 +95,7 @@ pub fn setup_ui_overlay(mut commands: Commands, mut schedules: ResMut<Schedules>
             hud::sync_combos,
             hud::sync_banner,
             menus::sync_menu,
+            prematch::sync_overlay,
             hide_hint_bars_under_touch_controls,
             theme::animate_pulses,
         )
@@ -100,10 +106,33 @@ pub fn setup_ui_overlay(mut commands: Commands, mut schedules: ResMut<Schedules>
 }
 
 /// Pulls the view published in Update into `ArcadeUiState` and advances every UI timer.
-fn advance_ui_state(mut ui: ResMut<ArcadeUiState>, time: Res<Time>) {
+fn advance_ui_state(
+    mut ui: ResMut<ArcadeUiState>,
+    time: Res<Time>,
+    prematch: Option<Res<PreMatchState>>,
+    mut was_waiting: Local<bool>,
+) {
     let bridge = state::bridge();
     if let Some(menu) = &bridge.menu {
-        ui.advance(menu, bridge.frame.as_ref(), time.delta_secs());
+        let waiting = prematch.as_ref().is_some_and(|p| {
+            matches!(
+                p.phase,
+                PreMatchPhase::WaitingForFighters { .. } | PreMatchPhase::Failed { .. }
+            )
+        });
+        if waiting {
+            ui.advance(menu, bridge.frame.as_ref(), 0.0);
+            ui.banner = state::BannerDirector::default();
+            *was_waiting = true;
+        } else {
+            ui.advance(menu, bridge.frame.as_ref(), time.delta_secs());
+            if *was_waiting {
+                *was_waiting = false;
+                if let Some(frame) = &bridge.frame {
+                    ui.banner.start_match(frame);
+                }
+            }
+        }
     }
 }
 
